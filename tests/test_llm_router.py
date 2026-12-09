@@ -18,26 +18,46 @@ def _answer(text='{"ok":true}'):
 
 @pytest.mark.parametrize("failures", [1, 2])
 def test_http_fallback_uses_configured_order_and_reports_actual_model(failures):
-    requests, events = [], []
-    expected = ["gpt-6.2-sol", "deepseek-flash", "qwen4-max"][:failures + 1]
+    requests, events, sleeps = [], [], []
+    chain = ["gpt-6.2-sol", "deepseek-flash", "qwen4-max"]
+    expected_models = chain[:failures + 1]
+    expected_calls = [m for m in chain[:failures] for _ in range(3)] + [expected_models[-1]]
 
     def handler(request):
         body = json.loads(request.content)
         assert request.url.path == "/v1/responses"
         assert body["reasoning"] == {"effort": "medium"}
         requests.append(body["model"])
-        return httpx.Response(502) if len(requests) <= failures else _answer()
+        return httpx.Response(502) if len(requests) <= failures * 3 else _answer()
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        result = LLMRouter(load_models_config(), client=client, on_fallback=events.append).call_json(
-            "expand_variants", "system", "user",
-        )
-    assert requests == expected
+        result = LLMRouter(
+            load_models_config(), client=client, on_fallback=events.append, sleep_fn=sleeps.append,
+        ).call_json("expand_variants", "system", "user")
+    assert requests == expected_calls
+    assert sleeps == [1.0, 2.0] * failures
     assert [event["status"] for event in events] == ["502"] * failures
-    assert [event["next_model"] for event in events] == expected[1:]
-    assert result.data == {"ok": True} and result.model == expected[-1]
+    assert [event["next_model"] for event in events] == expected_models[1:]
+    assert result.data == {"ok": True} and result.model == expected_models[-1]
     assert result.fallbacks_used == failures
     assert (result.input_tokens, result.output_tokens) == (10, 4)
+
+
+def test_transient_failure_retries_same_model_before_falling_back():
+    requests, events, sleeps = [], [], []
+
+    def handler(request):
+        requests.append(json.loads(request.content)["model"])
+        return httpx.Response(502) if len(requests) <= 2 else _answer()
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = LLMRouter(
+            load_models_config(), client=client, on_fallback=events.append, sleep_fn=sleeps.append,
+        ).call_json("expand_variants", "system", "user")
+    assert requests == ["gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol"]
+    assert sleeps == [1.0, 2.0]
+    assert events == []
+    assert result.model == "gpt-6.2-sol" and result.fallbacks_used == 0
 
 
 @pytest.mark.parametrize("repair_succeeds", [False, True])
@@ -52,14 +72,31 @@ def test_malformed_json_gets_one_repair_attempt(repair_succeeds):
         return _answer()
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        result = LLMRouter(load_models_config(), client=client).call_json(
+        result = LLMRouter(load_models_config(), client=client, sleep_fn=lambda _: None).call_json(
             "describe_and_summarize", "system", "user",
         )
-    first = "deepseek-flash"
+    first = "gpt-6.2-astra"
     assert [item["model"] for item in requests] == ([first, first] if repair_succeeds else
-                                                    [first, first, "qwen4-max"])
+                                                    [first, first, "gpt-6.2-sol"])
     assert "previous response was invalid JSON" in requests[1]["instructions"]
     assert result.fallbacks_used == (0 if repair_succeeds else 1)
+
+
+def test_describe_and_summarize_full_fallback_order():
+    requests, events = [], []
+
+    def handler(request):
+        model = json.loads(request.content)["model"]
+        requests.append(model)
+        return _answer() if model == "deepseek-flash" else httpx.Response(502)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = LLMRouter(
+            load_models_config(), client=client, on_fallback=events.append, sleep_fn=lambda _: None,
+        ).call_json("describe_and_summarize", "system", "user")
+    assert [e["model"] for e in events] == ["gpt-6.2-astra", "gpt-6.2-sol", "qwen4-max"]
+    assert [e["next_model"] for e in events] == ["gpt-6.2-sol", "qwen4-max", "deepseek-flash"]
+    assert result.model == "deepseek-flash" and result.fallbacks_used == 3
 
 
 def test_all_model_failures_report_http_timeout_and_connection_errors():
@@ -73,8 +110,12 @@ def test_all_model_failures_report_http_timeout_and_connection_errors():
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(LLMError) as err:
-            LLMRouter(load_models_config(), client=client).call_json("repair_candidate", "system", "user")
-    assert [attempt.status for attempt in err.value.attempts] == ["429", "ReadTimeout", "ConnectError"]
+            LLMRouter(load_models_config(), client=client, sleep_fn=lambda _: None).call_json(
+                "repair_candidate", "system", "user",
+            )
+    assert [attempt.status for attempt in err.value.attempts] == (
+        ["429"] * 3 + ["ReadTimeout"] * 3 + ["ConnectError"] * 3
+    )
     assert "untrusted diagnostic" not in str(err.value)
 
 

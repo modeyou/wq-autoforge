@@ -6,7 +6,7 @@ import os
 import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from time import monotonic
+from time import monotonic, sleep as _default_sleep
 
 import httpx
 
@@ -96,11 +96,13 @@ class LLMRouter:
     def __init__(
         self, config: ModelsConfig, *, client: httpx.Client | None = None,
         on_fallback: Callable[[dict], None] | None = None,
+        sleep_fn: Callable[[float], None] = _default_sleep,
     ):
         self.config = config
         self._owns_client = client is None
         self._client = httpx.Client(trust_env=False) if client is None else client
         self._on_fallback = on_fallback
+        self._sleep = sleep_fn
 
     def __enter__(self):
         return self
@@ -183,41 +185,57 @@ class LLMRouter:
             raise LLMError(f"Unknown LLM role: {role!r}")
         started = monotonic()
         attempts = []
-        candidates = self.config.roles[role].candidates
+        role_cfg = self.config.roles[role]
+        candidates = role_cfg.candidates
+        max_tries = role_cfg.max_retries_per_model
+        base_backoff = role_cfg.retry_backoff_seconds
         for index, candidate in enumerate(candidates):
-            try:
+            last_exc: _Failure | None = None
+            for try_idx in range(max_tries):
                 try:
-                    data, raw, usage = self._generate(candidate, system_prompt, user_prompt)
-                except _Failure as exc:
-                    if exc.status not in {"malformed_json", "malformed_envelope"}:
-                        raise
                     try:
-                        data, raw, usage = self._generate(candidate, system_prompt, user_prompt, repair=True)
-                    except _Failure as repair_error:
-                        raise _Failure(
-                            repair_error.status, f"{exc.detail}; JSON repair: {repair_error.detail}",
-                            retryable=repair_error.retryable,
-                        ) from None
-            except _Failure as exc:
-                attempt = LLMAttempt(candidate.provider, candidate.model, exc.status, exc.detail)
-                attempts.append(attempt)
-                if not exc.retryable:
-                    raise LLMError(f"Non-retryable failure for {role}", tuple(attempts)) from None
-                if index + 1 < len(candidates):
-                    next_model = candidates[index + 1]
-                    event = {
-                        "role": role, **asdict(attempt),
-                        "next_model": next_model.model, "next_provider": next_model.provider,
-                    }
-                    _LOG.warning(
-                        "LLM fallback for %s: %s/%s [%s] -> %s/%s", role, candidate.provider,
-                        candidate.model, exc.status, next_model.provider, next_model.model,
-                    )
-                    if self._on_fallback is not None:
-                        self._on_fallback(event)
-                continue
-            return LLMJsonResult(
-                data, raw, candidate.model, candidate.provider, index, *usage,
-                round((monotonic() - started) * 1000),
-            )
+                        data, raw, usage = self._generate(candidate, system_prompt, user_prompt)
+                    except _Failure as exc:
+                        if exc.status not in {"malformed_json", "malformed_envelope"}:
+                            raise
+                        try:
+                            data, raw, usage = self._generate(candidate, system_prompt, user_prompt, repair=True)
+                        except _Failure as repair_error:
+                            raise _Failure(
+                                repair_error.status, f"{exc.detail}; JSON repair: {repair_error.detail}",
+                                retryable=repair_error.retryable,
+                            ) from None
+                except _Failure as exc:
+                    last_exc = exc
+                    attempt = LLMAttempt(candidate.provider, candidate.model, exc.status, exc.detail)
+                    attempts.append(attempt)
+                    if not exc.retryable:
+                        raise LLMError(f"Non-retryable failure for {role}", tuple(attempts)) from None
+                    # Retry transient transport/HTTP failures on the same model before falling back
+                    if exc.status not in {"malformed_json", "malformed_envelope"} and try_idx + 1 < max_tries:
+                        delay = base_backoff * (2 ** try_idx)
+                        _LOG.warning(
+                            "LLM retry %d/%d for %s on %s/%s [%s] after %.1fs",
+                            try_idx + 1, max_tries, role, candidate.provider, candidate.model, exc.status, delay,
+                        )
+                        if delay > 0:
+                            self._sleep(delay)
+                        continue
+                    break
+                return LLMJsonResult(
+                    data, raw, candidate.model, candidate.provider, index, *usage,
+                    round((monotonic() - started) * 1000),
+                )
+            if last_exc is not None and index + 1 < len(candidates):
+                next_model = candidates[index + 1]
+                event = {
+                    "role": role, **asdict(attempts[-1]),
+                    "next_model": next_model.model, "next_provider": next_model.provider,
+                }
+                _LOG.warning(
+                    "LLM fallback for %s: %s/%s [%s] -> %s/%s", role, candidate.provider,
+                    candidate.model, last_exc.status, next_model.provider, next_model.model,
+                )
+                if self._on_fallback is not None:
+                    self._on_fallback(event)
         raise LLMError(f"All candidates failed for {role}", tuple(attempts))

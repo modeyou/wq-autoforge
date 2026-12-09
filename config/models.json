@@ -16,6 +16,8 @@
   },
   "roles": {
     "expand_variants": {
+      "max_retries_per_model": 3,
+      "retry_backoff_seconds": 1.0,
       "candidates": [
         {
           "provider": "tianxi",
@@ -35,6 +37,8 @@
       ]
     },
     "repair_candidate": {
+      "max_retries_per_model": 3,
+      "retry_backoff_seconds": 1.0,
       "candidates": [
         {
           "provider": "tianxi",
@@ -54,10 +58,17 @@
       ]
     },
     "describe_and_summarize": {
+      "max_retries_per_model": 3,
+      "retry_backoff_seconds": 1.0,
       "candidates": [
         {
           "provider": "tianxi",
-          "model": "deepseek-flash",
+          "model": "gpt-6.2-astra",
+          "reasoning_effort": "low"
+        },
+        {
+          "provider": "tianxi",
+          "model": "gpt-6.2-sol",
           "reasoning_effort": "low"
         },
         {
@@ -67,7 +78,7 @@
         },
         {
           "provider": "tianxi",
-          "model": "gpt-6.2-sol",
+          "model": "deepseek-flash",
           "reasoning_effort": "low"
         }
       ]

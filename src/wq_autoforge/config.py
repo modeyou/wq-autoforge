@@ -148,6 +148,8 @@ class ModelCandidate(Config):
 
 class RoleConfig(Config):
     candidates: Annotated[list[ModelCandidate], Field(min_length=1)]
+    max_retries_per_model: Annotated[int, Field(ge=1, le=5)] = 3
+    retry_backoff_seconds: Annotated[float, Field(ge=0, le=30)] = 1.0
 
 
 class ModelsConfig(Config):
