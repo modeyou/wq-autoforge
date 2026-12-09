@@ -1,0 +1,93 @@
+{
+  "daily_sim_limit": 4000,
+  "reserve_sim_buffer": 1000,
+  "max_concurrent_multisim": 2,
+  "track_weights": {
+    "theme": 0.55,
+    "pyramid": 0.35,
+    "super_alpha": 0.1
+  },
+  "webdata_zip_path": "../wqb-share-03/WebData_20260219_V0.10.9.zip",
+  "never_auto_submit": true,
+  "theme": {
+    "prefer_3x": true,
+    "ppa_theme_weight": 0,
+    "require_matches_themes": true,
+    "require_failed_ra_zero": true,
+    "require_single_dataset_for_3x": true,
+    "require_risk_neutralized": false,
+    "star_s_fitness": 3,
+    "star_a_fitness": 2,
+    "star_s_prod_corr": 0.3,
+    "max_prod_corr": 0.7,
+    "max_self_corr": 0.5,
+    "recent_3y_cv_max": 0.4,
+    "decay_ratio_min": 0.5,
+    "turnover_sweet_spot": [
+      0.125,
+      0.14
+    ],
+    "auto_set_properties": true
+  },
+  "pyramid": {
+    "min_sharpe": 1.58,
+    "chn_min_sharpe": 2.08,
+    "chn_min_returns": 0.08,
+    "min_fitness": 1,
+    "min_2y_sharpe": 1.6,
+    "min_margin_bp": 5,
+    "turnover_range": [
+      0.05,
+      0.3
+    ],
+    "require_risk_neutralized": true,
+    "risk_neut_min_sharpe": 1,
+    "risk_neut_min_fitness": 0.7,
+    "risk_neut_min_margin_bp": 5,
+    "max_operators": 7,
+    "ppa_403_fallback_max_operators": 12,
+    "field_count_range": [
+      1,
+      2
+    ],
+    "require_single_dataset": true,
+    "max_pyramids_per_alpha": 2,
+    "pyramid_complete_count": 3,
+    "require_failed_ra_zero": true,
+    "max_prod_corr": 0.7,
+    "max_self_corr": 0.5,
+    "max_mutual_corr": 0.4,
+    "max_trade": "ON",
+    "banned_operators": [
+      "trade_when",
+      "add",
+      "multiply"
+    ],
+    "diversity_review_every_n_batches": 10,
+    "auto_set_properties": true
+  },
+  "super_alpha": {
+    "tier_36": {
+      "min_sharpe": 6,
+      "min_fitness": 6,
+      "max_prod_corr": 0.6
+    },
+    "tier_35": {
+      "min_sharpe": 5,
+      "min_fitness": 5,
+      "max_prod_corr": 0.5
+    },
+    "tier_a": {
+      "max_prod_corr": 0.65,
+      "max_mutual_corr": 0.5
+    },
+    "min_pool_size": 10,
+    "preferred_pool_size": 20,
+    "default_neutralizations": [
+      "SLOW_AND_FAST",
+      "STATISTICAL"
+    ],
+    "decay": 0,
+    "auto_set_properties": true
+  }
+}

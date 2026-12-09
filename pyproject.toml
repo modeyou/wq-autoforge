@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=65", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wq-autoforge"
+version = "0.1.0"
+description = "WorldQuant BRAIN mining and consultant foundation"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["requests", "httpx", "keyring", "msgpack", "pydantic>=2", "fastapi", "uvicorn", "numpy"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

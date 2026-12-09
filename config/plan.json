@@ -1,0 +1,17 @@
+{
+  "version": "1",
+  "updated_at": "2026-12-09T21:00:00+08:00",
+  "daily_report_time_cst": "21:00",
+  "daily_sim_limit": 4000,
+  "track_weights": {
+    "theme": 0.55,
+    "pyramid": 0.35,
+    "super_alpha": 0.1
+  },
+  "active_focus": [
+    "theme",
+    "pyramid",
+    "super_alpha"
+  ],
+  "notes": "Layer 0 foundation and read-only validation."
+}

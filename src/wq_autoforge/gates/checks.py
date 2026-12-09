@@ -1,0 +1,264 @@
+"""WebDataScope counts and deterministic qualification for the three tracks."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import re
+from typing import TYPE_CHECKING, Any
+
+from .ast_corrector import inspect_expression
+
+if TYPE_CHECKING:
+    from ..config import TracksConfig
+
+RA_CHECK_NAMES = frozenset("""
+HIGH_TURNOVER LOW_TURNOVER LOW_FITNESS LOW_RETURNS LOW_SHARPE
+LOW_GLB_AMER_SHARPE LOW_GLB_APAC_SHARPE LOW_GLB_EMEA_SHARPE LOW_ASI_JPN_SHARPE
+IS_LADDER_SHARPE LOW_2Y_SHARPE LOW_SUB_UNIVERSE_SHARPE LOW_ROBUST_UNIVERSE_SHARPE
+LOW_AFTER_COST_ILLIQUID_UNIVERSE_SHARPE LOW_INVESTABILITY_CONSTRAINED_SHARPE
+LOW_ROBUST_UNIVERSE_RETURNS CONCENTRATED_WEIGHT
+""".split())
+PPA_CHECK_NAMES = frozenset("""
+LOW_TURNOVER HIGH_TURNOVER LOW_SUB_UNIVERSE_SHARPE LOW_ROBUST_UNIVERSE_SHARPE
+LOW_ROBUST_UNIVERSE_SHARPE.WITH_RATIO LOW_ROBUST_UNIVERSE_RETURNS
+LOW_INVESTABILITY_CONSTRAINED_SHARPE
+""".split())
+_WARNING_TRAPS = frozenset({"CONCENTRATED_WEIGHT", "LOW_2Y_SHARPE", "LOW_SHARPE", "IS_LADDER_SHARPE"})
+_NON_FAILURE_STATES = {"PASS", "PENDING"}
+
+
+@dataclass(frozen=True)
+class ParsedChecks:
+    failed_ra_count: int
+    failed_ppa_count: int
+    failed_items: list[dict[str, Any]]
+    warning_traps: list[str]
+    matches_themes: bool
+    single_dataset: bool
+    operator_count: int | None
+    two_year_sharpe: float | None
+    risk_neutralized: dict[str, Any] | None
+    themes: list[dict[str, Any]]
+    checks_available: bool
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def parse_alpha_checks(alpha_details: dict[str, Any]) -> ParsedChecks:
+    is_metrics = alpha_details.get("is") or {}
+    checks = is_metrics.get("checks")
+    if checks is not None and (not isinstance(checks, list) or any(
+        not isinstance(row, dict) or not isinstance(row.get("name"), str) for row in checks
+    )):
+        raise ValueError("is.checks must be a list of named check objects")
+    ra_count = ppa_count = 0
+    failed_items = []
+    warning_traps = []
+    theme_matches = []
+    confirmed_match = False
+    two_year_sharpes = []
+    for row in checks or []:
+        name, state = row["name"], row.get("result")
+        is_failure = state not in _NON_FAILURE_STATES
+        value = _number(row.get("value"))
+        ra_fail = name in RA_CHECK_NAMES and is_failure
+        ppa_fail = (name in PPA_CHECK_NAMES and is_failure) or (
+            name == "LOW_SHARPE" and value is not None and value < 1
+        )
+        if ra_fail or ppa_fail:
+            ra_count += ra_fail
+            ppa_count += ppa_fail
+            failed_items.append({**row, "failed_ra": ra_fail, "failed_ppa": ppa_fail})
+        if name in _WARNING_TRAPS and state == "WARNING" and name not in warning_traps:
+            warning_traps.append(name)
+        if name == "LOW_2Y_SHARPE" and value is not None:
+            two_year_sharpes.append(value)
+        if name == "MATCHES_THEMES" and state in {"PASS", "WARNING"}:
+            themes = row.get("themes") or []
+            if not isinstance(themes, list) or any(not isinstance(theme, dict) for theme in themes):
+                raise ValueError("MATCHES_THEMES.themes must be a list of theme objects")
+            theme_matches.extend(themes)
+            confirmed_match |= state == "PASS" or bool(themes)
+
+    classifications = alpha_details.get("classifications") or []
+    single_dataset = any(
+        isinstance(value, str)
+        and re.sub(r"[^A-Z0-9]", "", value.rsplit(":", 1)[-1].upper()) == "SINGLEDATASET"
+        for classification in classifications
+        for value in ((classification.get("id"), classification.get("name"))
+                      if isinstance(classification, dict) else (classification,))
+    )
+    operators = (alpha_details.get("regular") or {}).get("operatorCount")
+    risk_neutralized = is_metrics.get("riskNeutralized")
+    return ParsedChecks(
+        failed_ra_count=ra_count, failed_ppa_count=ppa_count, failed_items=failed_items,
+        warning_traps=warning_traps, matches_themes=confirmed_match, single_dataset=single_dataset,
+        operator_count=operators if type(operators) is int and operators >= 0 else None,
+        two_year_sharpe=min(two_year_sharpes) if two_year_sharpes else None,
+        risk_neutralized=risk_neutralized if isinstance(risk_neutralized, dict) else None,
+        themes=theme_matches, checks_available=bool(checks),
+    )
+
+
+def compute_expected_fitness(sharpe: float, returns: float, turnover: float) -> float:
+    """Expected fitness for nonnegative returns and turnover, supplied as fractions."""
+    if any(_number(value) is None for value in (sharpe, returns, turnover)):
+        raise ValueError("fitness inputs must be finite numbers")
+    if returns < 0 or turnover < 0:
+        raise ValueError("fitness requires nonnegative returns and turnover")
+    return sharpe * math.sqrt(returns / max(turnover, 0.125))
+
+
+def _check_bounds(reasons, name, value, *, lo=None, hi=None) -> None:
+    if (value := _number(value)) is None:
+        reasons.append(f"{name} is missing or invalid")
+    elif lo is not None and value < lo:
+        reasons.append(f"{name} {value:g} is below {lo:g}")
+    elif hi is not None and value > hi:
+        reasons.append(f"{name} {value:g} exceeds {hi:g}")
+
+
+def _check_ra(reasons, checks: ParsedChecks, require_zero: bool) -> None:
+    if require_zero and not checks.checks_available:
+        reasons.append("RA checks are missing")
+    if require_zero and checks.failed_ra_count:
+        reasons.append(f"Failed RA: {checks.failed_ra_count}")
+    if checks.warning_traps:
+        reasons.append(f"WARNING traps: {', '.join(checks.warning_traps)}")
+
+
+def _margin_bp(metrics: dict[str, Any]) -> float | None:
+    margin = _number(metrics.get("margin"))
+    return margin * 10_000 if margin is not None else None
+
+
+def _ppa_theme(theme: dict[str, Any]) -> bool:
+    label = f"{theme.get('type', '')} {theme.get('name', '')}"
+    return bool(re.search(r"\b(?:power[ _-]+pool|ppa)\b", label, re.IGNORECASE))
+
+
+def evaluate_theme_candidate(
+    alpha_details: dict[str, Any], cfg: TracksConfig, *,
+    prod_corr: float | None = None, self_corr: float | None = None, theme_id: str | None = None,
+) -> tuple[bool, str, list[str]]:
+    """Require the platform theme match; 3X and low ProdCorr determine the top tiers."""
+    policy = cfg.theme
+    parsed = parse_alpha_checks(alpha_details)
+    metrics = alpha_details.get("is") or {}
+    reasons: list[str] = []
+    _check_ra(reasons, parsed, policy.require_failed_ra_zero)
+    themes = [theme for theme in parsed.themes if theme_id is None or theme_id == theme.get("id")]
+    weighted_themes = [
+        multiplier * (policy.ppa_theme_weight if _ppa_theme(theme) else 1.0)
+        for theme in themes if (multiplier := _number(theme.get("multiplier"))) is not None
+    ]
+    matches = any(not _ppa_theme(theme) or policy.ppa_theme_weight > 0 for theme in themes)
+    if theme_id is None and not parsed.themes:
+        matches = parsed.matches_themes
+    if policy.require_matches_themes and not matches:
+        reasons.append("No eligible MATCHES_THEMES match")
+    is_3x = max(weighted_themes, default=0.0) >= 3.0
+    if is_3x and policy.require_single_dataset_for_3x and not parsed.single_dataset:
+        reasons.append("3X theme requires a single-dataset classification")
+    if policy.require_risk_neutralized and _number((parsed.risk_neutralized or {}).get("sharpe")) is None:
+        reasons.append("Risk-neutralized metrics are missing")
+    fitness = _number(metrics.get("fitness"))
+    _check_bounds(reasons, "fitness", fitness, lo=policy.star_a_fitness)
+    _check_bounds(reasons, "ProdCorr", prod_corr, lo=-1, hi=policy.max_prod_corr)
+    _check_bounds(reasons, "SelfCorr", self_corr, lo=-1, hi=policy.max_self_corr)
+    if reasons:
+        return False, "REJECT", reasons
+    if fitness >= policy.star_s_fitness and prod_corr <= policy.star_s_prod_corr:
+        return True, "S+" if policy.prefer_3x and is_3x else "S", []
+    return True, "A", []
+
+
+def evaluate_pyramid_candidate(
+    alpha_details: dict[str, Any], cfg: TracksConfig, *, field_count: int | None = None,
+    operators_used: list[str] | None = None, prod_corr: float | None = None,
+    self_corr: float | None = None, mutual_corr: float | None = None, ppa_status: int | None = None,
+) -> tuple[bool, str, list[str]]:
+    """Allow the larger operator budget only with an explicit PPA HTTP 403."""
+    policy = cfg.pyramid
+    parsed = parse_alpha_checks(alpha_details)
+    metrics = alpha_details.get("is") or {}
+    settings = alpha_details.get("settings") or {}
+    reasons: list[str] = []
+    _check_ra(reasons, parsed, policy.require_failed_ra_zero)
+    region = settings.get("region")
+    if not isinstance(region, str) or not region:
+        reasons.append("Region is missing")
+    is_chn = isinstance(region, str) and region.upper() == "CHN"
+    _check_bounds(reasons, "Sharpe", metrics.get("sharpe"), lo=policy.chn_min_sharpe if is_chn else policy.min_sharpe)
+    if is_chn:
+        _check_bounds(reasons, "returns", metrics.get("returns"), lo=policy.chn_min_returns)
+    _check_bounds(reasons, "fitness", metrics.get("fitness"), lo=policy.min_fitness)
+    _check_bounds(reasons, "2Y Sharpe", parsed.two_year_sharpe, lo=policy.min_2y_sharpe)
+    _check_bounds(reasons, "margin (bp)", _margin_bp(metrics), lo=policy.min_margin_bp)
+    turnover_lo, turnover_hi = policy.turnover_range
+    _check_bounds(reasons, "turnover", metrics.get("turnover"), lo=turnover_lo, hi=turnover_hi)
+    if policy.require_risk_neutralized:
+        risk = parsed.risk_neutralized or {}
+        _check_bounds(reasons, "risk-neutralized Sharpe", risk.get("sharpe"), lo=policy.risk_neut_min_sharpe)
+        _check_bounds(reasons, "risk-neutralized fitness", risk.get("fitness"), lo=policy.risk_neut_min_fitness)
+        _check_bounds(reasons, "risk-neutralized margin (bp)", _margin_bp(risk), lo=policy.risk_neut_min_margin_bp)
+    fallback = ppa_status == 403
+    op_limit = policy.ppa_403_fallback_max_operators if fallback else policy.max_operators
+    _check_bounds(reasons, "operator count", parsed.operator_count, lo=0, hi=op_limit)
+    field_lo, field_hi = policy.field_count_range
+    _check_bounds(reasons, "distinct field count", field_count if type(field_count) is int else None,
+                  lo=field_lo, hi=field_hi)
+    if policy.require_single_dataset and not parsed.single_dataset:
+        reasons.append("Single-dataset classification is required")
+    if settings.get("maxTrade") != policy.max_trade:
+        reasons.append(f"maxTrade must be {policy.max_trade}")
+    if policy.banned_operators:
+        if operators_used is None:
+            expr = (alpha_details.get("regular") or {}).get("code")
+            if isinstance(expr, str) and expr.strip():
+                inspection = inspect_expression(expr)
+                if not inspection.ok:
+                    reasons.append(f"Invalid expression: {inspection.errors[0]}")
+                operators_used = inspection.operators_used
+            elif parsed.operator_count != 0:
+                reasons.append("Operator names are missing")
+        banned = sorted(set(operators_used or []) & set(policy.banned_operators))
+        if banned:
+            reasons.append(f"Banned operators: {', '.join(banned)}")
+    for name, value, limit in (
+        ("ProdCorr", prod_corr, policy.max_prod_corr),
+        ("SelfCorr", self_corr, policy.max_self_corr),
+        ("MutualCorr", mutual_corr, policy.max_mutual_corr),
+    ):
+        _check_bounds(reasons, name, value, lo=-1, hi=limit)
+    if reasons:
+        return False, "REJECT", reasons
+    if fallback and parsed.operator_count > policy.max_operators:
+        return True, "A", ["PPA HTTP 403: extended operator allowance"]
+    return True, "S", []
+
+
+def evaluate_super_alpha_candidate(
+    alpha_details: dict[str, Any], cfg: TracksConfig, *,
+    prod_corr: float | None = None, mutual_corr: float | None = None,
+) -> tuple[bool, str, list[str]]:
+    policy = cfg.super_alpha
+    metrics = alpha_details.get("is") or {}
+    reasons: list[str] = []
+    for name in ("sharpe", "fitness"):
+        _check_bounds(reasons, name, metrics.get(name))
+    _check_bounds(reasons, "ProdCorr", prod_corr, lo=-1, hi=1)
+    if reasons:
+        return False, "REJECT", reasons
+    for tier, thresholds in (("36", policy.tier_36), ("35", policy.tier_35)):
+        if (metrics["sharpe"] >= thresholds.min_sharpe and metrics["fitness"] >= thresholds.min_fitness
+                and prod_corr <= thresholds.max_prod_corr):
+            return True, tier, []
+    _check_bounds(reasons, "ProdCorr", prod_corr, lo=-1, hi=policy.tier_a.max_prod_corr)
+    _check_bounds(reasons, "MutualCorr", mutual_corr, lo=-1, hi=policy.tier_a.max_mutual_corr)
+    return (False, "REJECT", reasons) if reasons else (True, "A", [])

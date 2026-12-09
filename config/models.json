@@ -1,0 +1,76 @@
+{
+  "providers": {
+    "tianxi": {
+      "base_url": "http://127.0.0.1:8787/v1",
+      "wire_api": "responses",
+      "api_key_env": "TIANXI_API_KEY",
+      "default_api_key": "local",
+      "timeout_seconds": 90
+    },
+    "deepseek": {
+      "base_url": "https://api.deepseek.com/v1",
+      "wire_api": "chat_completions",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "timeout_seconds": 90
+    }
+  },
+  "roles": {
+    "expand_variants": {
+      "candidates": [
+        {
+          "provider": "tianxi",
+          "model": "gpt-6.2-sol",
+          "reasoning_effort": "medium"
+        },
+        {
+          "provider": "tianxi",
+          "model": "deepseek-flash",
+          "reasoning_effort": "medium"
+        },
+        {
+          "provider": "tianxi",
+          "model": "qwen4-max",
+          "reasoning_effort": "medium"
+        }
+      ]
+    },
+    "repair_candidate": {
+      "candidates": [
+        {
+          "provider": "tianxi",
+          "model": "gpt-6.2-sol",
+          "reasoning_effort": "medium"
+        },
+        {
+          "provider": "tianxi",
+          "model": "deepseek-flash",
+          "reasoning_effort": "medium"
+        },
+        {
+          "provider": "tianxi",
+          "model": "qwen4-max",
+          "reasoning_effort": "medium"
+        }
+      ]
+    },
+    "describe_and_summarize": {
+      "candidates": [
+        {
+          "provider": "tianxi",
+          "model": "deepseek-flash",
+          "reasoning_effort": "low"
+        },
+        {
+          "provider": "tianxi",
+          "model": "qwen4-max",
+          "reasoning_effort": "low"
+        },
+        {
+          "provider": "tianxi",
+          "model": "gpt-6.2-sol",
+          "reasoning_effort": "low"
+        }
+      ]
+    }
+  }
+}

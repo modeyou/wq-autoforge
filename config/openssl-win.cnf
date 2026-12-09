@@ -1,0 +1,21 @@
+# 让 OpenSSL 容忍对端不发送 close_notify 就断开连接。
+#
+# 现象：本机上 TLS 1.3 连接会被中途截断，Python 抛
+#   SSLError(SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] ...'))
+# 连 pypi.org 都能复现，所以不是 BRAIN 的问题，是这台机器的网络栈。
+# OpenSSL 3.x 把"对端未发 close_notify 就关闭"从静默 EOF 改成了报错，
+# 加上这个 Options 就恢复成容忍。
+#
+# 用法：启动服务前设 OPENSSL_CONF 指向本文件（见 .dsh/start-wqb-mcp.cmd）。
+# 优先用它而不是 MaxProtocol=TLSv1.2，因为这样不必降级到 TLS 1.2。
+
+openssl_conf = default_conf
+
+[default_conf]
+ssl_conf = ssl_sect
+
+[ssl_sect]
+system_default = system_default_sect
+
+[system_default_sect]
+Options = IgnoreUnexpectedEOF

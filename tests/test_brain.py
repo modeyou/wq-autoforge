@@ -1,0 +1,251 @@
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import pytest
+import requests
+
+from wq_autoforge.brain import BrainClient, BrainError, BrainHTTPError, CaptchaRequiredError
+from wq_autoforge.brain import client as brain
+from wq_autoforge.filelock import file_lock
+from wq_autoforge.gates.correlation import ProdCorrCooldownError
+
+
+_ORIGIN = "https://wq-test.invalid"
+
+
+def response(status=200, body=None, **headers):
+    result = requests.Response()
+    result.status_code = status
+    result.headers.update(headers)
+    result._content = b"" if body is None else json.dumps(body).encode("utf-8")
+    return result
+
+
+class ScriptedSession(requests.Session):
+    def __init__(self, steps):
+        super().__init__()
+        self.steps = iter(steps)
+        self.calls = []
+        self.cookie = uuid4().hex
+
+    def request(self, method, url, **kwargs):
+        expected_method, expected_path, result = next(self.steps)
+        path = urlsplit(url).path
+        assert (method, path) == (expected_method, expected_path)
+        assert kwargs["allow_redirects"] is False
+        if path == "/authentication" and result.status_code == 201:
+            self.cookies.set("t", self.cookie, domain=urlsplit(url).hostname, secure=True)
+        self.calls.append((method, path, kwargs))
+        return result
+
+
+@pytest.fixture(autouse=True)
+def environment_credentials(monkeypatch):
+    monkeypatch.setenv("BRAIN_EMAIL", uuid4().hex + "@example.invalid")
+    monkeypatch.setenv("BRAIN_PASSWORD", uuid4().hex)
+
+
+def client(tmp_path, *steps, **kwargs):
+    return BrainClient(tmp_path, base_url=_ORIGIN, session=ScriptedSession(steps), **kwargs)
+
+
+def auth():
+    return "POST", "/authentication", response(201)
+
+
+def test_locked_cache_reuse_expiry_and_401(tmp_path):
+    first = client(tmp_path, auth())
+    assert first.authenticate()["reused"] is False
+    cache_path = tmp_path / ".brain_session.json"
+    cached = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert cached["expires_at"] == pytest.approx(brain.time.time() + 10800, abs=3)
+    assert first.session.cookie not in cache_path.read_text(encoding="utf-8")
+
+    second = client(tmp_path, ("GET", "/operators", response(401)), auth(),
+                    ("GET", "/operators", response(body=[])))
+    assert second.authenticate()["reused"] is True
+    assert second.session.cookies.get("t") == first.session.cookie
+    assert second.get_operators() == []
+    assert second.session.cookies.get("t") == second.session.cookie
+    assert [method for method, *_ in second.session.calls] == ["GET", "POST", "GET"]
+
+    replacement = json.loads(cache_path.read_text(encoding="utf-8"))
+    replacement["expires_at"] = 0
+    cache_path.write_text(json.dumps(replacement), encoding="utf-8")
+    third = client(tmp_path, auth())
+    assert third.authenticate()["reused"] is False
+
+
+def test_auth_uses_windows_locker_only_if_env_absent(tmp_path, monkeypatch):
+    monkeypatch.delenv("BRAIN_EMAIL")
+    monkeypatch.delenv("BRAIN_PASSWORD")
+    reads = []
+    values = {name: uuid4().hex for name in ("email", "password")}
+
+    def password(service, name):
+        reads.append((service, name))
+        return values[name]
+
+    monkeypatch.setattr(brain.keyring, "get_password", password)
+    probe = client(tmp_path, auth())
+    probe.authenticate()
+    assert reads == [("wqb-mcp", "email"), ("wqb-mcp", "password")]
+    assert probe.session.calls[0][2]["auth"] == (values["email"], values["password"])
+
+
+@pytest.mark.parametrize("challenge", [
+    response(401, **{"WWW-Authenticate": "persona"}),
+    response(302, Location="/biometrics/continue"),
+    response(429, {"error": {"code": "CAPTCHA_REQUIRED"}}, **{"Retry-After": "0"}),
+    response(200, {"inquiryId": "test"}),
+])
+def test_challenge_hard_stops_any_endpoint(tmp_path, challenge):
+    probe = client(tmp_path, auth(), ("GET", "/operators", challenge))
+    with pytest.raises(CaptchaRequiredError, match="manual"):
+        probe.get_operators()
+    with pytest.raises(CaptchaRequiredError):
+        probe.get_operators()
+    assert len(probe.session.calls) == 2
+
+
+def test_authentication_challenge_does_not_post_twice(tmp_path):
+    probe = client(tmp_path, ("POST", "/authentication", response(401, **{"WWW-Authenticate": "persona"})))
+    with pytest.raises(CaptchaRequiredError):
+        probe.authenticate()
+    with pytest.raises(CaptchaRequiredError):
+        probe.authenticate()
+    assert len(probe.session.calls) == 1
+
+
+def test_get_retry_after_and_pending_recordset(tmp_path, monkeypatch):
+    waits = []
+    monkeypatch.setattr(brain.time, "sleep", waits.append)
+    until = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=10), usegmt=True)
+    probe = client(tmp_path, auth(),
+                   ("GET", "/operators", response(429, **{"Retry-After": "1.25"})),
+                   ("GET", "/operators", response(502, **{"Retry-After": until})),
+                   ("GET", "/operators", response(body=[])),
+                   ("GET", "/alphas/A1/recordsets/pnl", response(200, **{"Retry-After": "0"})),
+                   ("GET", "/alphas/A1/recordsets/pnl", response(body={"records": []})))
+    assert probe.get_operators() == []
+    assert probe.get_alpha_pnl("A1") == {"records": []}
+    assert waits == [1.25, pytest.approx(10, abs=2), 0]
+
+
+def test_get_retries_are_bounded_and_long_retry_after_is_respected(tmp_path, monkeypatch):
+    waits = []
+    monkeypatch.setattr(brain.time, "sleep", waits.append)
+    busy = ("GET", "/operators", response(503, **{"Retry-After": "0"}))
+    probe = client(tmp_path, auth(), *([busy] * 5),
+                   ("GET", "/operators", response(429, **{"Retry-After": "300"})))
+    with pytest.raises(BrainHTTPError) as failed:
+        probe.get_operators()
+    assert failed.value.status_code == 503
+    assert waits == [0] * 4
+    with pytest.raises(BrainHTTPError) as later:
+        probe.get_operators()
+    assert later.value.retry_after == 300
+    assert waits == [0] * 4
+
+
+@pytest.mark.parametrize("status", [401, 429, 502])
+def test_post_simulation_is_never_replayed(tmp_path, status):
+    probe = client(tmp_path, auth(), ("POST", "/simulations", response(status, **{"Retry-After": "0"})))
+    with pytest.raises(BrainHTTPError) as failed:
+        probe.submit_single_simulation("rank(close)", {})
+    assert failed.value.status_code == status
+    assert [method for method, *_ in probe.session.calls] == ["POST", "POST"]
+
+
+def test_platform_read_paths_and_theme_query_encoding(tmp_path):
+    endpoints = [
+        (lambda c: c.get_themes(), "/users/self/themes"),
+        (lambda c: c.get_consultant_summary(), "/users/self/consultant/summary"),
+        (lambda c: c.get_leaderboard(user_id="u1"), "/consultant/boards/leader"),
+        (lambda c: c.get_pyramid_multipliers(), "/users/self/activities/pyramid-multipliers"),
+        (lambda c: c.get_pyramid_alphas(), "/users/self/activities/pyramid-alphas"),
+        (lambda c: c.get_datasets("USA", "TOP3000", theme=True), "/data-sets"),
+        (lambda c: c.get_datafields("USA", "TOP3000", theme="true", dataset_id="ds10"), "/data-fields"),
+        (lambda c: c.get_alpha_details("AbC"), "/alphas/AbC"),
+        (lambda c: c.get_alpha_yearly_stats("AbC"), "/alphas/AbC/recordsets/yearly-stats"),
+        (lambda c: c.get_alpha_pnl("AbC"), "/alphas/AbC/recordsets/pnl"),
+        (lambda c: c.get_performance_comparison("AbC"), "/users/self/alphas/AbC/before-and-after-performance"),
+        (lambda c: c.get_user_alphas(), "/users/self/alphas"),
+        (lambda c: c.get_messages(), "/users/self/messages"),
+        (lambda c: c.get_user_competitions("u1"), "/users/u1/competitions"),
+    ]
+    probe = client(tmp_path, auth(), *(("GET", url, response(body={})) for _, url in endpoints))
+    for invoke, _ in endpoints:
+        assert invoke(probe) == {}
+    params = {path: opts.get("params") for _, path, opts in probe.session.calls}
+    assert params["/data-sets"]["theme"] == params["/data-fields"]["theme"] == "true"
+    assert params["/data-fields"]["dataset.id"] == "ds10"
+    assert params["/users/self/messages"]["limit"] == 30
+    assert params["/consultant/boards/leader"]["user"] == "u1"
+
+
+def test_mocked_simulation_flow_and_properties(tmp_path):
+    mode = {"actions": {"POST": {"simulationMode": {"choices": [{"value": "QUICK"}]}}}}
+    probe = client(tmp_path, auth(),
+                   ("OPTIONS", "/simulations", response(body=mode)),
+                   ("POST", "/simulations", response(201, Location="/simulations/parent")),
+                   ("GET", "/simulations/parent", response(body={"children": ["regular", "failed"]})),
+                   ("GET", "/simulations/regular", response(body={"alpha": "AbC"})),
+                   ("GET", "/alphas/AbC", response(body={"id": "AbC"})),
+                   ("GET", "/simulations/failed", response(body={"status": "ERROR"})),
+                   ("POST", "/simulations", response(201, Location="/simulations/super")),
+                   ("PATCH", "/alphas/AbC", response(204)))
+    location = probe.submit_multi_simulation(["rank(close)", "rank(open)"], {}, simulation_mode="QUICK")
+    results = probe.fetch_multi_simulation_result(location)
+    assert results[0]["alpha"] == {"id": "AbC"}
+    assert results[1]["simulation"]["status"] == "ERROR" and results[1]["alpha"] is None
+    assert probe.submit_single_simulation(settings={}, type="SUPER", selection="1", combo="1") == "/simulations/super"
+    assert probe.set_alpha_properties("AbC", tags=[], description="note", combo_description="combo") is None
+    payloads = [options["json"] for method, _, options in probe.session.calls if "json" in options]
+    assert payloads[0] == [
+        {"type": "REGULAR", "settings": {}, "regular": expr, "simulationMode": "QUICK"}
+        for expr in ("rank(close)", "rank(open)")
+    ]
+    assert payloads[1] == {"type": "SUPER", "settings": {}, "selection": "1", "combo": "1"}
+    assert payloads[2] == {"tags": [], "regular": {"description": "note"}, "combo": {"description": "combo"}}
+
+
+def test_no_request_for_invalid_location_and_unsupported_mode(tmp_path):
+    probe = client(tmp_path, auth(), ("OPTIONS", "/simulations", response(body={})))
+    with pytest.raises(BrainError, match="off-origin"):
+        probe.check_simulation("https://fake.invalid/simulations/parent")
+    assert not probe.session.calls
+    with pytest.raises(BrainError, match="does not advertise"):
+        probe.submit_multi_simulation(["close"], {}, simulation_mode="QUICK")
+    assert [method for method, *_ in probe.session.calls] == ["POST", "OPTIONS"]
+
+
+def test_prodcorr_300_seconds_between_clients_even_when_first_fails(tmp_path):
+    first = client(tmp_path, auth(), ("GET", "/alphas/AbC/correlations/prod", response(502)))
+    with pytest.raises(BrainHTTPError):
+        first.check_prod_correlation("AbC")
+    second = client(tmp_path)
+    with pytest.raises(ProdCorrCooldownError) as blocked:
+        second.check_prod_correlation("abc")
+    assert blocked.value.retry_after == pytest.approx(300, abs=2)
+    assert second.session.calls == []
+
+
+def test_file_lock_contends_between_processes(tmp_path):
+    path = tmp_path / "test.lock"
+    expr = ("from pathlib import Path\nimport sys\nfrom wq_autoforge.filelock import file_lock\n"
+            "with file_lock(Path(sys.argv[1]), timeout=0.1): pass")
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    args = [sys.executable, "-B", "-X", "utf8", "-c", expr, str(path)]
+    with file_lock(path):
+        blocked = subprocess.run(args, env=env, capture_output=True, encoding="utf-8", timeout=10)
+    acquired = subprocess.run(args, env=env, capture_output=True, encoding="utf-8", timeout=10)
+    assert blocked.returncode != 0 and "TimeoutError" in blocked.stderr
+    assert acquired.returncode == 0, acquired.stderr
