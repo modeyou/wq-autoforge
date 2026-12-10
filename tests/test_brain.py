@@ -227,14 +227,14 @@ def test_no_request_for_invalid_location_and_unsupported_mode(tmp_path):
     assert [method for method, *_ in probe.session.calls] == ["POST", "OPTIONS"]
 
 
-def test_prodcorr_300_seconds_between_clients_even_when_first_fails(tmp_path):
+def test_prodcorr_cooldown_between_clients_even_when_first_fails(tmp_path):
     first = client(tmp_path, auth(), ("GET", "/alphas/AbC/correlations/prod", response(502)))
     with pytest.raises(BrainHTTPError):
         first.check_prod_correlation("AbC")
     second = client(tmp_path)
     with pytest.raises(ProdCorrCooldownError) as blocked:
         second.check_prod_correlation("abc")
-    assert blocked.value.retry_after == pytest.approx(300, abs=2)
+    assert blocked.value.retry_after == pytest.approx(15, abs=2)
     assert second.session.calls == []
 
 

@@ -46,14 +46,16 @@ def test_cooldown_reserves_atomically_and_preserves_state(tmp_path, monkeypatch)
     a = corr.ProdCorrRateLimiter(lock, state)
     b = corr.ProdCorrRateLimiter(lock, state)
     a.acquire()
-    stamp[0] += 299.5
+    stamp[0] += 14.5
     with pytest.raises(corr.ProdCorrCooldownError) as blocked:
         b.acquire()
     assert blocked.value.retry_after == 0.5
     assert json.loads(state.read_text(encoding="utf-8"))["last_requested_at"] == 1000.0
     stamp[0] += 0.5
     b.acquire()
-    assert json.loads(state.read_text(encoding="utf-8"))["last_requested_at"] == 1300.0
+    assert json.loads(state.read_text(encoding="utf-8"))["last_requested_at"] == 1015.0
+    b.backoff(40.0)
+    assert a.remaining() == pytest.approx(40.0)
 
 
 def test_cooldown_corrupt_state_fails_closed(tmp_path):

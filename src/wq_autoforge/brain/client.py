@@ -511,11 +511,26 @@ class BrainClient:
                             "alpha": self.get_alpha_details(alpha_id) if alpha_id else None})
         return results
 
+    def _apply_prod_corr_rate_headers(self, response: requests.Response) -> float:
+        rem_raw = response.headers.get("RateLimit-Remaining") or response.headers.get("X-RateLimit-Remaining-Minute")
+        reset_raw = response.headers.get("RateLimit-Reset")
+        try:
+            rem = int(float(rem_raw)) if rem_raw is not None else None
+            reset = float(reset_raw) if reset_raw is not None else None
+        except (TypeError, ValueError):
+            return 0.0
+        if rem is not None and rem <= 5:
+            wait = max(3.0, min(60.0, reset if (reset is not None and math.isfinite(reset) and reset > 0) else 15.0))
+            self._prod_corr.backoff(wait)
+            return wait
+        return 0.0
+
     def check_prod_correlation(self, alpha_id: str) -> dict:
         path = f"/alphas/{_segment(alpha_id)}/correlations/prod"
         self._auth()
         self._prod_corr.acquire()
         response = self._request("GET", path, retry=False)
+        self._apply_prod_corr_rate_headers(response)
         wait = _retry_after(response)
         if not response.content and wait is not None:
             return {"status": "pending", "max": None, "retry_after": wait}
@@ -532,13 +547,14 @@ class BrainClient:
         while remaining > 0:
             started = time.monotonic()
             response = self._request("GET", path, retry=False)
+            rl_wait = self._apply_prod_corr_rate_headers(response)
             body = self._json(response) if response.content else {}
             value = body.get("max") if isinstance(body, dict) else None
             if type(value) in (int, float) and math.isfinite(value):
                 return body
             remaining -= time.monotonic() - started
             retry = _retry_after(response)
-            wait = min(remaining, max(2, min(60, 5 if retry is None else retry)))
+            wait = min(remaining, max(rl_wait, 2, min(60, 5 if retry is None else retry)))
             if wait > 0:
                 sleep_fn(wait)
                 remaining -= wait

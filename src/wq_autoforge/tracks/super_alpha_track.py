@@ -347,11 +347,13 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
             self.scan_elapsed += time.monotonic() - self.scan_started
         report["self_corr_contamination_warning"] = production is not None and abs(production - own) < 0.01
         ok, tier, reasons = evaluate_super_alpha_candidate(alpha, self.cfg, prod_corr=production, mutual_corr=mutual)
-        if tier == "A" and not eligible_a:
-            ok, reasons = False, ["IS metrics below Tier A floor"]
+        if tier == "B" and not eligible_a:
+            ok, reasons = False, ["IS metrics below fallback floor"]
         if not ok:
             self.crowded |= production is not None and 0.50 < production <= 1
             return reject("super_alpha_checks", reasons=reasons, prod_corr=production, mutual_corr=mutual, report=report)
+        if tier == "B" and reasons:
+            report["shortfalls"] = reasons
 
         selection, combo = row["expression"].removeprefix("SELECTION: ").split("\nCOMBO: ", 1)
         selection_desc = f"Select up to {settings['selectionLimit']} components by {selection[:350]}."
@@ -372,7 +374,7 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
                          "green", "candidate")
         if policy.auto_set_properties:
             try:
-                self._brain("set_alpha_properties", aid, color="BLUE" if tier in {"36", "35"} else "GREEN",
+                self._brain("set_alpha_properties", aid, color="BLUE" if tier in {"36", "35"} else "YELLOW",
                             selection_description=selection_desc, combo_description=combo_desc)
                 self.store.mark_candidate_tagged(aid)
             except CaptchaRequiredError:

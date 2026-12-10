@@ -117,7 +117,7 @@ def test_pyramid_evaluates_risk_trade_fields_and_403_budget(regular, cfg):
 
 @pytest.mark.parametrize("sharpe,fitness,prod,mutual,expected", [
     (6, 6, 0.60, None, "36"), (5, 5, 0.50, None, "35"),
-    (5, 5, 0.51, 0.50, "A"), (5, 5, 0.51, 0.501, "REJECT"),
+    (5, 5, 0.51, 0.50, "B"), (5, 5, 0.51, 0.501, "REJECT"),
     (6, 6, 0.66, 0.2, "REJECT"), (6, None, 0.40, 0.2, "REJECT"),
 ])
 def test_super_track_uses_tier_correlation_limits(cfg, sharpe, fitness, prod, mutual, expected):

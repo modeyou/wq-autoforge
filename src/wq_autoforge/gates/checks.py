@@ -396,4 +396,9 @@ def evaluate_super_alpha_candidate(
             return True, tier, []
     _check_bounds(reasons, "ProdCorr", prod_corr, lo=-1, hi=policy.tier_a.max_prod_corr)
     _check_bounds(reasons, "MutualCorr", mutual_corr, lo=-1, hi=policy.tier_a.max_mutual_corr)
-    return (False, "REJECT", reasons) if reasons else (True, "A", [])
+    if reasons:
+        return False, "REJECT", reasons
+    shortfall = (
+        f"Below 35/36 SuperAlpha target (Sh={metrics['sharpe']:.2f}, Fit={metrics['fitness']:.2f}, PC={prod_corr:.3f})"
+    )
+    return True, "B", [shortfall]

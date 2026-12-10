@@ -105,7 +105,7 @@ class ProdCorrCooldownError(RuntimeError):
 
 
 class ProdCorrRateLimiter:
-    def __init__(self, lock_path: Path, state_path: Path, cooldown_seconds: float = 300):
+    def __init__(self, lock_path: Path, state_path: Path, cooldown_seconds: float = 15):
         self.lock_path = Path(lock_path)
         self.state_path = Path(state_path)
         if not isfinite(cooldown_seconds) or cooldown_seconds <= 0:
@@ -119,7 +119,10 @@ class ProdCorrRateLimiter:
             return 0.0
         if not isinstance(data, dict) or "last_requested_at" not in data:
             raise ValueError("Invalid production-correlation cooldown state")
-        return max(0.0, _number(data["last_requested_at"]) + self.cooldown_seconds - time())
+        until = _number(data["last_requested_at"]) + self.cooldown_seconds
+        if "backoff_until" in data and data["backoff_until"] is not None:
+            until = max(until, _number(data["backoff_until"]))
+        return max(0.0, until - time())
 
     def acquire(self) -> None:
         """Reserve one call now, or fail immediately with the remaining cooldown."""
@@ -129,3 +132,18 @@ class ProdCorrRateLimiter:
                 raise ProdCorrCooldownError(remaining)
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_json(self.state_path, {"last_requested_at": time()})
+
+    def backoff(self, seconds: float) -> None:
+        """Extend cooldown when server rate-limit headers indicate low remaining quota."""
+        if not isfinite(seconds) or seconds <= 0:
+            return
+        with file_lock(self.lock_path):
+            now = time()
+            try:
+                data = json.loads(self.state_path.read_text(encoding="utf-8"))
+                last = _number(data["last_requested_at"]) if isinstance(data, dict) and "last_requested_at" in data else now
+                prev = _number(data["backoff_until"]) if isinstance(data, dict) and data.get("backoff_until") is not None else 0.0
+            except (FileNotFoundError, ValueError):
+                last, prev = now, 0.0
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(self.state_path, {"last_requested_at": last, "backoff_until": max(prev, now + seconds)})

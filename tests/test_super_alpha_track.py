@@ -225,6 +225,23 @@ def test_super_alpha_tier_36_qualifies_tags_and_handles_429_and_usa_rule(tmp_pat
     assert notifier.send_card.call_args.args[-1] == "green"
 
 
+def test_super_alpha_below_35_36_is_downgraded_to_b_tier_yellow(tmp_path):
+    store = AutoforgeStore(tmp_path / "test.sqlite")
+    notifier = Mock()
+    brain = FakeSuperBrain(region="ASI", pool_count=22, sharpe=3.37, fitness=2.86, prod_corr=0.59, self_pnl_offset=1)
+    runner = SuperAlphaTrackRunner(
+        store, brain, Mock(), load_tracks_config(), notifier, LocalOSPoolCache(tmp_path / "pnl"),
+    )
+    seed = _seed(store, region="ASI", universe="MINVOL10M")
+    result = runner.run_seed(seed, sleep_fn=lambda _: None)
+    assert result["status"] == "DONE" and result["candidates"] == ["SA1"]
+    cand = store.get_candidate("SA1")
+    assert cand["tier"] == "B"
+    assert cand["robustness_json"]["shortfalls"]
+    assert brain.tagged[0][1]["color"] == "YELLOW"
+    assert notifier.send_card.call_count == 0
+
+
 def test_super_alpha_crowded_pool_rejects_and_emits_ticket(tmp_path):
     store = AutoforgeStore(tmp_path / "test.sqlite")
     notifier = Mock()
