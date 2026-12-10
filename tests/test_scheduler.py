@@ -12,6 +12,7 @@ from wq_autoforge.engine.worker import AutoforgeWorker
 from wq_autoforge.ops.genius_rank import ny_now
 from test_worker_and_daily_brief import root, seed
 
+_BASELINE_TRACKS = load_tracks_config().model_copy(update={"daily_sim_limit": 4000, "reserve_sim_buffer": 1000})
 _BASELINE_PLAN = load_plan().model_copy(update={
     "daily_sim_limit": 4000,
     "track_weights": {"theme": 0.55, "pyramid": 0.35, "super_alpha": 0.10},
@@ -31,13 +32,13 @@ _BASELINE_PLAN = load_plan().model_copy(update={
 ])
 def test_priority_base_then_overflow(theme, pyramid, super_alpha, pending, preferred, supported, expected):
     used = dict(theme=theme, pyramid=pyramid, super_alpha=super_alpha)
-    assert select_next_track(load_tracks_config(), _BASELINE_PLAN, total_used=sum(used.values()), track_used=used,
+    assert select_next_track(_BASELINE_TRACKS, _BASELINE_PLAN, total_used=sum(used.values()), track_used=used,
                              pending_by_track=pending, preferred_track=preferred,
                              **({"supported_tracks": supported} if supported else {})) == expected
 
 
 def test_snapshot_honors_plan_cap_reserve_and_active_focus():
-    tracks = load_tracks_config()
+    tracks = _BASELINE_TRACKS
     plan = _BASELINE_PLAN.model_copy(update={"daily_sim_limit": 2000, "active_focus": ["pyramid"]})
     snapshot = compute_budget_snapshot(tracks, plan, 800, {"theme": 200})
     assert snapshot["track_base_limits"] == {"theme": 550, "pyramid": 350, "super_alpha": 100}
@@ -64,6 +65,7 @@ def test_atomic_track_and_global_caps_and_ny_reset(tmp_path):
 
 def test_worker_dispatch_filter_recovery_overflow_and_hard_stop(root, monkeypatch):
     monkeypatch.setattr("wq_autoforge.engine.worker.CommanderRefiller.maybe_refill", Mock())
+    (root / "config" / "tracks.json").write_text(json.dumps(_BASELINE_TRACKS.model_dump(mode="json")), encoding="utf-8")
     (root / "config" / "plan.json").write_text(json.dumps(_BASELINE_PLAN.model_dump(mode="json")), encoding="utf-8")
     brain = Mock()
     worker = AutoforgeWorker(root, brain_factory=lambda **_: nullcontext(brain), notifier_factory=lambda _: None,

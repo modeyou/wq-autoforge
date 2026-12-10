@@ -56,7 +56,7 @@ def test_worker_hot_budget_and_low_ammo_once(root, monkeypatch):
     }
     plan = root / "config/plan.json"
     data = json.loads(plan.read_text())
-    data["daily_sim_limit"] = 1001
+    data["daily_sim_limit"] = load_tracks_config(root / "config/tracks.json").reserve_sim_buffer + 1
     plan.write_text(json.dumps(data), encoding="utf-8")
     worker.store.increment_daily_sim_count(ny_now().date().isoformat(), 1)
     assert worker.run_once()["status"] == worker.run_once()["status"] == "BUDGET_EXHAUSTED"
