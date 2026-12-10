@@ -175,3 +175,23 @@ def test_full_strong_negative_sharpe_triggers_auto_sign_flip_batch(tmp_path):
     assert out["status"] == "DONE" and out["candidates"]
     assert any(b["phase"] == "FLIP" for b in store.list_batches(out["run_id"]))
     assert store.list_events(event_type="AUTO_SIGN_FLIP")
+
+
+def test_quick_negative_sharpe_promotes_without_double_negation(tmp_path):
+    brain = PyramidBrain()
+
+    def flip_sharpe(alpha):
+        code = (alpha.get("regular") or {}).get("code") or ""
+        if code.startswith("-"):
+            alpha["is"].update(sharpe=-2.40, fitness=-1.20, margin=-0.0005)
+        else:
+            alpha["is"].update(sharpe=2.40, fitness=1.35, margin=0.0008)
+
+    brain.change = flip_sharpe
+    runner, seed, store, _, _, _ = setup_pyramid(tmp_path, brain=brain, router=Router(["-rank(signal)"]))
+    seed["stop_criteria_json"]["quick"] = True
+    out = run_pyramid(runner, seed, max_batches=4)
+    assert out["status"] == "DONE" and out["candidates"]
+    sims = store.list_simulations(out["run_id"])
+    assert not any(s["expression"].startswith("--") or s["expression"].startswith("-(-") for s in sims)
+    assert any(s["expression"] == "rank(signal)" for s in sims)

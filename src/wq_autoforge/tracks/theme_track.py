@@ -404,7 +404,7 @@ class ThemeTrackRunner(RegularTrackRunner):
             if best < threshold:
                 self._event("QUICK_EARLY_STOP", {"best_abs_sharpe": best, "min_quick_sharpe": threshold})
                 return "EXHAUSTED", "QUICK Sharpe below pre-registered floor"
-            promoted = [f"-({expr})" if s <= -threshold else expr
+            promoted = [_flip_sign(expr) if s <= -threshold else expr
                         for expr, s in sorted(scored, key=lambda pair: -abs(pair[1])) if abs(s) >= threshold]
             exprs = self._valid(promoted, "FULL")
             if not exprs:

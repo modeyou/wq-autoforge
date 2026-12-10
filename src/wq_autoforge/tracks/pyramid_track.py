@@ -261,7 +261,7 @@ class PyramidTrackRunner(RegularTrackRunner):
             if best < threshold:
                 self._event("QUICK_EARLY_STOP", {"best_abs_sharpe": best, "min_quick_sharpe": threshold})
                 return "EXHAUSTED", "QUICK Sharpe below pre-registered floor"
-            promoted = [f"-({expr})" if sharpe < 0 else expr
+            promoted = [_flip_sign(expr) if sharpe < 0 else expr
                         for expr, sharpe in sorted(scores, key=lambda item: -abs(item[1]))
                         if abs(sharpe) >= max(1.0, threshold)]
             expressions = self._valid(promoted, "FULL")
