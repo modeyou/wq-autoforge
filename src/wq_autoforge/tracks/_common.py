@@ -253,14 +253,15 @@ class RegularTrackRunner:
         return "\n\n".join(f"{heading}: {' '.join(value.split())[:800]}" for heading, value in zip(
             ("Idea", "Rationale for data used", "Rationale for operators used"), base))
 
-    def _prod_corr(self, alpha_id):
+    def _prod_corr(self, alpha_id, *, sleep_fn=None):
+        wait = sleep_fn or self._wait
         while True:
             try:
-                return self._brain("poll_prod_correlation", alpha_id, sleep_fn=self._wait)
+                return self._brain("poll_prod_correlation", alpha_id, sleep_fn=wait)
             except ProdCorrCooldownError as exc:
                 self._activity(phase="PRODCORR_COOLDOWN")
                 # Recheck control state in short intervals throughout a shared cooldown.
-                self._wait(exc.retry_after + 0.01)
+                wait(exc.retry_after + 0.01)
 
     def run_seed(self, seed: dict, *, max_batches: int = 6, sleep_fn=time.sleep) -> dict:
         if type(max_batches) is not int or max_batches < 1:

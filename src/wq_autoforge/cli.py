@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from wq_autoforge.brain.client import BrainClient, BrainError, CaptchaRequiredError, supports_simulation_mode
 from wq_autoforge.config import load_models_config, load_notify_config, load_plan, load_tracks_config
 from wq_autoforge.db.store import AutoforgeStore
+from wq_autoforge.engine.scheduler import SUPPORTED_WORKER_TRACKS
 from wq_autoforge.gates.operators import OperatorCatalog
 from wq_autoforge.gates.webdata_prior import inventory
 from wq_autoforge.llm.router import LLMError, LLMRouter
@@ -123,9 +124,10 @@ def main(argv: list[str] | None = None) -> int:
     rank.add_argument("--what-if", default="")
     rank.add_argument("--refresh", action="store_true")
     sub.add_parser("daily-brief").add_argument("--refresh-genius", action="store_true")
+    sub.add_parser("account-ops")
     once = sub.add_parser("run-once")
     once.add_argument("--seed-id")
-    once.add_argument("--track", choices=["theme", "pyramid"])
+    once.add_argument("--track", choices=SUPPORTED_WORKER_TRACKS)
     sub.add_parser("worker").add_argument("--poll-interval", type=float, default=15)
     web = sub.add_parser("web")
     web.add_argument("--host", choices=["127.0.0.1"], default="127.0.0.1")
@@ -167,6 +169,8 @@ def _runtime_command(args):
         service = ControlService()
         if args.command == "daily-brief":
             _print_json(service.daily_brief(args.refresh_genius))
+        elif args.command == "account-ops":
+            _print_json(service.account_ops())
         else:
             _print_json(service.genius_rank(season=args.season, what_if=args.what_if,
                                            refresh=args.refresh, cache_only=False))

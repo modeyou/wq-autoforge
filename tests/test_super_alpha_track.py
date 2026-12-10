@@ -1,0 +1,229 @@
+from datetime import date, timedelta
+import math
+from unittest.mock import Mock
+
+import pytest
+
+from wq_autoforge.brain.client import BrainHTTPError
+from wq_autoforge.brain.pnl_cache import LocalOSPoolCache
+from wq_autoforge.config import load_tracks_config
+from wq_autoforge.db.store import AutoforgeStore
+from wq_autoforge.tracks.super_alpha_track import SuperAlphaTrackRunner
+
+
+def _daily_pnl(seed_offset: int = 0) -> list[dict]:
+    rows = []
+    cum = 0.0
+    day = date(2021, 12, 31)
+    idx = 0
+    freq = 0.13 + (seed_offset * 0.071)
+    while day < date(2024, 12, 31):
+        delta = math.sin(idx * freq + seed_offset) + 0.05
+        cum += delta
+        rows.append({"date": day.isoformat(), "pnl": round(cum, 4)})
+        day += timedelta(days=1)
+        idx += 1
+    return rows
+
+
+def _os_rows(region: str, count: int, *, delay: int = 1, prod_corr: float | None = 0.45):
+    return [
+        {
+            "id": f"os_{region}_{i}",
+            "stage": "OS",
+            "status": "ACTIVE",
+            "type": "REGULAR",
+            "prodCorrelation": prod_corr,
+            "dateModified": "2026-10-01T00:00:00Z",
+            "settings": {"region": region, "delay": delay},
+        }
+        for i in range(count)
+    ]
+
+
+class FakeSuperBrain:
+    def __init__(self, *, region="EUR", pool_count=22, sharpe=6.2, fitness=6.1, prod_corr=0.48,
+                 self_pnl_offset=3, fail_429_once=False, usa_zero_prod=False, yearly_404=False):
+        self.region = region
+        self.pool_count = pool_count
+        self.sharpe = sharpe
+        self.fitness = fitness
+        self.prod_corr = prod_corr
+        self.self_pnl_offset = self_pnl_offset
+        self.fail_429_once = fail_429_once
+        self.usa_zero_prod = usa_zero_prod
+        self.yearly_404 = yearly_404
+        self.submissions = []
+        self.tagged = []
+        self._429_done = False
+
+    def get_user_alphas(self, *, limit=50, offset=0, **filters):
+        if offset:
+            return {"count": self.pool_count, "results": []}
+        pc = 0.0 if self.usa_zero_prod else 0.45
+        rows = _os_rows(self.region, self.pool_count, prod_corr=pc)
+        return {"count": len(rows), "results": rows}
+
+    def get_platform_setting_options(self):
+        return {
+            "actions": {
+                "POST": {
+                    "settings": {
+                        "children": {
+                            "neutralization": {
+                                "choices": {
+                                    "instrumentType": {
+                                        "EQUITY": {
+                                            "region": {
+                                                self.region: [
+                                                    {"value": "SLOW_AND_FAST"},
+                                                    {"value": "STATISTICAL"},
+                                                    {"value": "FAST"},
+                                                    {"value": "MARKET"},
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+    def submit_single_simulation(self, *, type, selection, combo, settings):
+        assert type == "SUPER"
+        if self.fail_429_once and not self._429_done:
+            self._429_done = True
+            raise BrainHTTPError("POST", 429, 1.0)
+        idx = len(self.submissions) + 1
+        self.submissions.append({"selection": selection, "combo": combo, "settings": dict(settings)})
+        return f"/simulations/sa_{idx}"
+
+    def check_simulation(self, location):
+        idx = location.rsplit("_", 1)[-1]
+        return {"status": "COMPLETE", "alpha": f"SA{idx}"}
+
+    def get_alpha_details(self, alpha_id):
+        idx = int(alpha_id.removeprefix("SA")) - 1
+        st = self.submissions[idx]["settings"]
+        return {
+            "id": alpha_id,
+            "type": "SUPER",
+            "settings": {"region": st["region"], "universe": st["universe"], "delay": st["delay"]},
+            "is": {
+                "sharpe": self.sharpe,
+                "fitness": self.fitness,
+                "turnover": 0.085,
+                "returns": 0.14,
+                "drawdown": 0.03,
+                "margin": 0.002,
+                "checks": [
+                    {"name": "LOW_SHARPE", "result": "PASS", "value": self.sharpe},
+                    {"name": "LOW_FITNESS", "result": "PASS", "value": self.fitness},
+                    {"name": "HIGH_TURNOVER", "result": "PASS", "value": 0.085},
+                ],
+            },
+        }
+
+    def get_alpha_pnl(self, alpha_id):
+        if alpha_id.startswith("os_"):
+            idx = int(alpha_id.rsplit("_", 1)[-1])
+            return _daily_pnl(idx * 5 + 1)
+        return _daily_pnl(self.self_pnl_offset)
+
+    def get_alpha_yearly_stats(self, alpha_id):
+        if self.yearly_404:
+            raise BrainHTTPError("GET", 404, None)
+        return [
+            {"year": 2022, "sharpe": 5.5, "returns": 0.13},
+            {"year": 2023, "sharpe": 5.8, "returns": 0.14},
+            {"year": 2024, "sharpe": 5.6, "returns": 0.14},
+        ]
+
+    def poll_prod_correlation(self, alpha_id, *, sleep_fn=None):
+        return {"max": self.prod_corr}
+
+    def set_alpha_properties(self, alpha_id, **kwargs):
+        self.tagged.append((alpha_id, kwargs))
+        return {"id": alpha_id}
+
+
+def _seed(store, seed_id="sa-1", *, region="EUR", universe="TOP2500", delay=1, criteria=None):
+    store.upsert_idea_seed(
+        seed_id=seed_id, track="super_alpha", priority=80, region=region, universe=universe, delay=delay,
+        dataset_id="", hypothesis="SUPER grid", prototype_expressions_json=[],
+        stop_criteria_json=criteria or {"max_sims": 1, "neutralizations": ["SLOW_AND_FAST"], "combos": ["equal"]},
+    )
+    return store.claim_next_pending_seed(("super_alpha",), seed_id=seed_id)
+
+
+def test_super_alpha_rejects_region_all(tmp_path):
+    store = AutoforgeStore(tmp_path / "test.sqlite")
+    runner = SuperAlphaTrackRunner(
+        store, FakeSuperBrain(), Mock(), load_tracks_config(), Mock(), LocalOSPoolCache(tmp_path / "pnl"),
+    )
+    seed = _seed(store, region="ALL")
+    with pytest.raises(ValueError, match="region=ALL"):
+        runner.run_seed(seed, sleep_fn=lambda _: None)
+
+
+def test_super_alpha_pool_below_min_emits_replenishment_ticket(tmp_path):
+    store = AutoforgeStore(tmp_path / "test.sqlite")
+    notifier = Mock()
+    brain = FakeSuperBrain(region="EUR", pool_count=8)
+    runner = SuperAlphaTrackRunner(
+        store, brain, Mock(), load_tracks_config(), notifier, LocalOSPoolCache(tmp_path / "pnl"),
+    )
+    seed = _seed(store, region="EUR")
+    result = runner.run_seed(seed, sleep_fn=lambda _: None)
+    assert result["status"] == "EXHAUSTED"
+    assert brain.submissions == []
+    tickets = store.list_events(event_type="SA_POOL_REPLENISHMENT_TICKET")
+    assert len(tickets) == 1 and tickets[0]["payload_json"]["reason"] == "pool_below_min"
+    assert tickets[0]["payload_json"]["suggested_track"] == "pyramid"
+    assert notifier.send_card.call_count == 1
+
+
+def test_super_alpha_tier_36_qualifies_tags_and_handles_429_and_usa_rule(tmp_path):
+    store = AutoforgeStore(tmp_path / "test.sqlite")
+    notifier = Mock()
+    brain = FakeSuperBrain(
+        region="USA", pool_count=22, sharpe=6.4, fitness=6.2, prod_corr=0.45,
+        self_pnl_offset=999, fail_429_once=True, yearly_404=True,
+    )
+    runner = SuperAlphaTrackRunner(
+        store, brain, Mock(), load_tracks_config(), notifier, LocalOSPoolCache(tmp_path / "pnl"),
+    )
+    seed = _seed(store, region="USA", universe="TOP3000")
+    sleeps = []
+    result = runner.run_seed(seed, sleep_fn=sleeps.append)
+    assert result["status"] == "DONE" and result["candidates"] == ["SA1"]
+    assert "(prod_correlation > 0)" in brain.submissions[0]["selection"]
+    assert brain.submissions[0]["settings"]["componentActivation"] == "IS"
+    assert brain.submissions[0]["settings"]["selectionLimit"] == 20
+    assert brain.submissions[0]["settings"]["decay"] == 0
+    assert sleeps and sum(sleeps) >= 1.0
+    cand = store.get_candidate("SA1")
+    assert cand["tier"] == "36" and cand["props_tagged"] == 1 and cand["robustness_verdict"] == "UNAVAILABLE"
+    assert brain.tagged[0][1]["color"] == "BLUE"
+    assert "selection_description" in brain.tagged[0][1] and "combo_description" in brain.tagged[0][1]
+    assert notifier.send_card.call_args.args[-1] == "green"
+
+
+def test_super_alpha_crowded_pool_rejects_and_emits_ticket(tmp_path):
+    store = AutoforgeStore(tmp_path / "test.sqlite")
+    notifier = Mock()
+    # self_pnl_offset=1 matches os_EUR_0 exactly -> local SelfCorr = 1.0 >= 0.70
+    brain = FakeSuperBrain(region="EUR", pool_count=20, sharpe=5.5, fitness=5.3, prod_corr=0.45, self_pnl_offset=1)
+    runner = SuperAlphaTrackRunner(
+        store, brain, Mock(), load_tracks_config(), notifier, LocalOSPoolCache(tmp_path / "pnl"),
+    )
+    seed = _seed(store, region="EUR")
+    result = runner.run_seed(seed, sleep_fn=lambda _: None)
+    assert result["status"] == "EXHAUSTED" and result["candidates"] == []
+    tickets = store.list_events(event_type="SA_POOL_REPLENISHMENT_TICKET")
+    assert len(tickets) == 1 and tickets[0]["payload_json"]["reason"] == "pool_crowded"
+    rejected = store.list_events(event_type="CANDIDATE_REJECTED")
+    assert rejected[0]["payload_json"]["gate"] == "self_corr"

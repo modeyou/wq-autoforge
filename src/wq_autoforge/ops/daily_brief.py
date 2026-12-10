@@ -3,9 +3,10 @@
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from ..brain.client import CaptchaRequiredError
+from ..brain.client import BrainHTTPError, CaptchaRequiredError
 from ..filelock import atomic_write_text, file_lock
 from ..notify.feishu import FeishuError
+from .account_ops import collect_osmosis_status, collect_payment_summary
 from .genius_rank import (DISCLAIMER, STAT_KEYS, analyze_genius_ranking, current_ny_season,
                           fetch_genius_board, identity_key, ny_now, number, read_cached_genius_board, season_date)
 
@@ -64,6 +65,13 @@ def pyramid_targets(brain, season, complete_count):
     }
 
 
+def replenishment_tickets(store, *, since=None):
+    since = since or (datetime.now(timezone.utc) - _LOOKBACK).isoformat()
+    return [{"at": event["created_at"], **_selected(event["payload_json"], (
+        "region", "delay", "pool_size", "preferred_pool_size", "reason", "suggested_track"
+    ))} for event in store.list_events(limit=None, since=since, event_type="SA_POOL_REPLENISHMENT_TICKET")]
+
+
 def collect_daily_brief(store, brain, tracks_cfg, *, refresh_genius=False) -> dict:
     if store.get_runtime_status() == "PAUSED_CAPTCHA":
         raise CaptchaRequiredError()
@@ -84,6 +92,17 @@ def collect_daily_brief(store, brain, tracks_cfg, *, refresh_genius=False) -> di
                            for row in _rows(raw, "osmosis")],
     }
     pyramids = pyramid_targets(brain, season, tracks_cfg.pyramid.pyramid_complete_count)
+    osmosis = collect_osmosis_status(brain)
+    osmosis_health = {k: osmosis[k] for k in ("valid_scopes", "broken_scopes")}
+    osmosis_health["scopes"] = [{k: v for k, v in scope.items() if k != "top_allocations"}
+                                for scope in osmosis["scopes"]]
+    try:
+        summary = collect_payment_summary(brain)
+        payment = {k: summary[k] for k in ("yesterday", "current", "previous", "ytd", "currency")}
+    except BrainHTTPError as exc:
+        if exc.status_code not in {403, 404}:
+            raise
+        payment = {"status": "unavailable", "http_status": exc.status_code}
     cache = store.db_path.parent / "genius_cache"
     board = (fetch_genius_board(brain, season, cache_dir=cache, refresh=True) if refresh_genius
              else read_cached_genius_board(season, cache))
@@ -97,11 +116,12 @@ def collect_daily_brief(store, brain, tracks_cfg, *, refresh_genius=False) -> di
     events = store.list_events(limit=None, since=since, event_type="LLM_USAGE")
     used = store.list_events(limit=None, since=since, event_type="SIMS_RESERVED")
     ready = store.list_candidates(status="READY", limit=None, since=since)
-    finished = sorted((e for name in ("THEME_RUN_FINISHED", "PYRAMID_RUN_FINISHED")
+    finished = sorted((e for name in ("THEME_RUN_FINISHED", "PYRAMID_RUN_FINISHED", "SUPER_ALPHA_RUN_FINISHED")
                        for e in store.list_events(limit=None, since=since, event_type=name)),
                       key=lambda e: e["id"], reverse=True)
     return {"report_date_cst": day, "ny_date": ny_day, "themes": themes, "consultant": account,
-            "pyramids": pyramids, "genius": genius, "last_24h": {
+            "pyramids": pyramids, "genius": genius, "payment_summary": payment, "osmosis_health": osmosis_health,
+            "last_24h": {
                 "runs": [_selected(r, ("run_id", "seed_id", "track", "status", "budget_used")) for r in runs],
                 "simulations_used": sum(e["payload_json"]["count"] for e in used),
                 "llm_calls": len(events),
@@ -114,6 +134,8 @@ def collect_daily_brief(store, brain, tracks_cfg, *, refresh_genius=False) -> di
                                  if e["payload_json"].get("status") in {"STUCK", "EXHAUSTED"}],
                 "pending_theme_seeds": len(store.list_idea_seeds("PENDING", "theme", limit=None)),
                 "pending_pyramid_seeds": len(store.list_idea_seeds("PENDING", "pyramid", limit=None)),
+                "pending_super_alpha_seeds": len(store.list_idea_seeds("PENDING", "super_alpha", limit=None)),
+                "replenishment_tickets": replenishment_tickets(store, since=since),
                 "track_sim_counts": store.get_all_track_daily_sim_counts(ny_day),
                 "latest_diversity_review": store.latest_diversity_review(),
             }}

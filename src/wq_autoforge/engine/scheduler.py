@@ -3,7 +3,7 @@
 from ..config import PlanConfig, Track, TracksConfig
 
 TRACK_PRIORITY: tuple[Track, ...] = ("theme", "pyramid", "super_alpha")
-SUPPORTED_WORKER_TRACKS: tuple[Track, ...] = ("theme", "pyramid")
+SUPPORTED_WORKER_TRACKS: tuple[Track, ...] = TRACK_PRIORITY
 
 
 def compute_budget_snapshot(tracks_cfg: TracksConfig, plan: PlanConfig | None,

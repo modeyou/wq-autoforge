@@ -122,6 +122,14 @@ def create_app(root_dir=Path("."), *, service=None):
             return JSONResponse({"detail": "Pyramid targets require a same-origin request"}, status_code=403)
         return svc.pyramid_targets(season)
 
+    @app.get("/api/account-ops")
+    def account_ops(request: Request):
+        site = request.headers.get("sec-fetch-site")
+        origin = request.headers.get("origin")
+        if site in {"cross-site", "same-site"} or (origin and urlsplit(origin).netloc != request.headers.get("host")):
+            return JSONResponse({"detail": "Account ops require a same-origin request"}, status_code=403)
+        return svc.account_ops()
+
     @app.get("/api/genius")
     def genius(what_if: str = Query("", max_length=600), season: str = ""):
         return svc.genius_rank(what_if=what_if, season=season)

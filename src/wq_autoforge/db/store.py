@@ -556,6 +556,24 @@ class AutoforgeStore:
             for check in checks:
                 self._insert(db, "checks", {**check, "created_at": _now()})
 
+    def pending_super_screenings(self, seed_id: str) -> list[dict]:
+        with self._connection() as db:
+            rows = db.execute("""
+                SELECT s.* FROM simulations s JOIN runs r USING (run_id)
+                WHERE r.seed_id=? AND s.sim_type='SUPER' AND s.alpha_id IS NOT NULL
+                  AND s.status IN ('SCREEN_PENDING', 'COMPLETE')
+                  AND (s.status='SCREEN_PENDING' OR json_extract(s.raw_summary_json, '$.screening')='PENDING')
+                ORDER BY s.sim_id
+            """, (seed_id,))
+            return [self._decoded_row(row) for row in rows]
+
+    def record_super_simulation_result(self, batch_id: str, alpha_id: str) -> None:
+        """Save the result and release the remote slot in the same transaction."""
+        with self._connection() as db:
+            db.execute("UPDATE simulations SET status='SCREEN_PENDING', alpha_id=? "
+                       "WHERE batch_id=? AND sim_type='SUPER' AND alpha_id IS NULL", (alpha_id, batch_id))
+            db.execute("UPDATE batches SET status='COMPLETE', updated_at=? WHERE batch_id=?", (_now(), batch_id))
+
     def finish_run(self, run_id: str, status: str) -> None:
         with self._connection() as db:
             db.execute("UPDATE runs SET status=?, updated_at=? WHERE run_id=?", (status, _now(), run_id))

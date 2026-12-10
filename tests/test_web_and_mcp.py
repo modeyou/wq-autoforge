@@ -124,6 +124,33 @@ def test_pyramid_overview_seed_filter_candidates_and_explicit_targets(web):
     factory.assert_called_once()
 
 
+def test_super_alpha_seed_and_explicit_account_ops_endpoint(web):
+    client, svc, brain, factory = web
+    sa_body = dict(track="super_alpha", region="EUR", universe="TOP2500", delay=1, dataset_id="",
+                   hypothesis="EUR 3-5 search", prototype_expressions=[], stop_criteria={"max_sims": 4})
+    assert client.post("/api/seeds", json=sa_body | {"region": "ALL"}).status_code == 422
+    assert client.post("/api/seeds", json=sa_body | {"track": "theme"}).status_code == 422
+    created = client.post("/api/seeds", json=sa_body)
+    assert created.status_code == 201 and created.json()["track"] == "super_alpha"
+    assert len(client.get("/api/seeds?track=super_alpha").json()) == 1
+    assert client.get("/api/account-ops", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    factory.assert_not_called()
+    brain.get_user_alphas.return_value = {"count": 1, "results": [
+        {"id": "a1", "stage": "OS", "status": "ACTIVE", "type": "REGULAR", "osmosisPoints": 0,
+         "settings": {"region": "EUR", "delay": 1}, "user": "PRIVATE"}]}
+    brain.get_base_payment.return_value = {
+        "currency": "USD", "yesterday": 20.0, "current": 200.0, "previous": 180.0, "ytd": 1200.0, "total": 2400.0,
+        "records": [["2026-12-08", 20.0]], "email": "PRIVATE",
+    }
+    ops = client.get("/api/account-ops")
+    assert ops.status_code == 200 and "PRIVATE" not in ops.text
+    assert ops.json()["osmosis"]["total_os_alphas"] == 1
+    assert ops.json()["payment"]["yesterday"] == 20.0
+    svc.store.set_runtime_status("PAUSED_CAPTCHA")
+    assert client.get("/api/account-ops").status_code == 409
+    factory.assert_called_once()
+
+
 def test_fastmcp_registers_exact_surface_and_executes_local_tools(root):
     service = ControlService(root, brain_factory=Mock(side_effect=AssertionError("no real transport")))
     server = create_server(root, service=service)

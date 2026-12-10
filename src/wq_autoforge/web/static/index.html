@@ -11,7 +11,7 @@
 </style>
 </head>
 <body>
-<header><div><div class="brand"><span class="mark" aria-hidden="true">AF</span><div><h1>Autoforge 指挥台</h1><small>WorldQuant BRAIN · Layer 2</small></div></div><span class="pill" id="state">连接中</span></div></header>
+<header><div><div class="brand"><span class="mark" aria-hidden="true">AF</span><div><h1>Autoforge 指挥台</h1><small>WorldQuant BRAIN · Layer 3</small></div></div><span class="pill" id="state">连接中</span></div></header>
 <main>
 <nav aria-label="工作区" role="tablist">
 <button id="tab-overview" role="tab" aria-selected="true" aria-controls="overview">运行总览</button>
@@ -30,7 +30,8 @@
 </div></div>
 <div class="section"><div class="section-title"><h3>赛道配额</h3><small id="reserve"></small></div>
 <div id="track-budget" class="table-wrap"></div>
-<p class="meta" id="diversity"></p></div>
+<p class="meta" id="diversity"></p>
+<p class="meta" id="replenishment"></p></div>
 <div class="section"><div class="section-title"><h3>执行计划</h3><small class="mono" id="plan-version"></small></div>
 <form id="plan" class="fields compact"><label>每日上限<input required type="number" name="daily_sim_limit" min="1" max="4000"></label>
 <label>Theme %<input required type="number" name="theme" min="0" max="100" step="any"></label>
@@ -47,6 +48,7 @@
 </section>
 <section id="diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
 <div class="section"><div class="section-title"><h2>金字塔缺口</h2><button id="fetch-pyramids">拉取金字塔缺口</button></div><div id="pyramid-targets"></div></div>
+<div class="section"><div class="section-title"><h2>Osmosis &amp; Base Payment</h2><button id="fetch-account-ops">拉取 Osmosis &amp; 收益</button></div><div id="account-ops"></div></div>
 <div class="section"><div class="section-title"><h2>Genius 排名</h2><button id="refresh-genius">↻ 刷新排名</button></div>
 <form class="fields" id="what-if"><label>Operator Avg<input type="number" name="operatorAvg" min="0" step="any" placeholder="4.5"></label>
 <label>Operator Count<input type="number" name="operatorCount" min="0" step="1" placeholder="50"></label>
@@ -57,7 +59,7 @@
 </main>
 <dialog id="seed-dialog" aria-labelledby="seed-title"><form id="seed-form" class="form-grid">
 <div class="span section-title"><h2 id="seed-title">添加种子</h2><button type="button" id="close-seed" aria-label="关闭">×</button></div>
-<label>赛道<select name="track"><option value="theme">Theme</option><option value="pyramid">Pyramid</option></select></label>
+<label>赛道<select name="track"><option value="theme">Theme</option><option value="pyramid">Pyramid</option><option value="super_alpha">SuperAlpha</option></select></label>
 <label>地区<input name="region" required value="USA"></label><label>Universe<input name="universe" required value="TOP3000"></label>
 <label>Delay<input name="delay" type="number" min="0" max="1" value="1" required></label>
 <label>数据集 ID<input name="dataset_id" required></label><label>优先级<input name="priority" type="number" min="0" max="100" value="80" required></label>
@@ -122,6 +124,8 @@ function overview(o) {
   const diversityStatus=score ? ((score.unique_structure_ratio||0)<0.5||score.near_duplicate_pair_count>0?'需复查':'正常') : '暂无审查';
   $('diversity').textContent='Pyramid 已完成 '+o.pyramid_batch_counter+' 批 · '+diversityStatus+
     (score?'（第 '+review.batch_counter+' 批 · 独特结构 '+pct(score.unique_structure_ratio)+' · 近重复 '+score.near_duplicate_pair_count+' 对）':'');
+  const tickets=o.replenishment_tickets||[];
+  $('replenishment').textContent=tickets.length?'SuperAlpha 补池工单：'+tickets.map(t=>t.region+'/D'+t.delay+'('+t.pool_size+'/'+t.preferred_pool_size+','+t.reason+')').join(' · '):'';
   const a=o.worker_activity;
   $('activity').textContent=a?.phase || '空闲';
   $('activity-id').textContent=a ? [a.seed_id,a.batch_id,a.location].filter(Boolean).join(' / ') : '';
@@ -218,7 +222,11 @@ $('plan').addEventListener('submit',e=>{e.preventDefault();perform(e.submitter,a
   const f=new FormData(e.target), track_weights={};for(const key of ['theme','pyramid','super_alpha'])track_weights[key]=+f.get(key)/100;
   await api('control/plan',{daily_sim_limit:+f.get('daily_sim_limit'),track_weights});planDirty=false;await load();message('计划已保存');
 });});
-$('open-seed').onclick=()=>{$('seed-message').textContent='';$('seed-dialog').showModal();};
+$('seed-form').elements.track.addEventListener('change',e=>{
+  const isSuper=e.target.value==='super_alpha';
+  $('seed-form').elements.dataset_id.required=!isSuper;
+});
+$('open-seed').onclick=()=>{$('seed-message').textContent='';$('seed-form').elements.dataset_id.required=$('seed-form').elements.track.value!=='super_alpha';$('seed-dialog').showModal();};
 $('close-seed').onclick=()=>$('seed-dialog').close();
 $('seed-form').addEventListener('submit',e=>{e.preventDefault();perform(e.submitter,async()=>{
   try{
@@ -231,7 +239,7 @@ $('seed-form').addEventListener('submit',e=>{e.preventDefault();perform(e.submit
 $('candidate-filter').onchange=()=>load().catch(e=>message(e.message,true));
 for(const group of document.querySelectorAll('[data-track-group]')){
   const view=group.dataset.trackGroup;
-  for(const [track,label] of [['','全部'],['theme','Theme'],['pyramid','Pyramid']]){
+  for(const [track,label] of [['','全部'],['theme','Theme'],['pyramid','Pyramid'],['super_alpha','SuperAlpha']]){
     const btn=action(label,async()=>{
       trackFilters[view]=track;
       for(const item of group.children){
@@ -252,6 +260,20 @@ $('fetch-pyramids').onclick=()=>perform($('fetch-pyramids'),async()=>{
     table(wrap,['地区','Delay','类别','当前','缺口','倍率'],data[key].map(r=>
       [r.region,r.delay,r.category,r.count,r.remaining,fmt(r.multiplier)]),'暂无缺口');
   }
+});
+$('fetch-account-ops').onclick=()=>perform($('fetch-account-ops'),async()=>{
+  const data=await api('account-ops');
+  const host=$('account-ops');host.replaceChildren();
+  const os=data.osmosis, pay=data.payment;
+  host.append(el('p','Osmosis OS 总数 '+os.total_os_alphas+' · 有效 '+os.valid_scopes+' · 异常 '+os.broken_scopes,'meta'));
+  const oWrap=el('div',null,'table-wrap');host.append(oWrap);
+  table(oWrap,['Scope','OS/活跃/Super','已配成员','点数合计','状态','缺口'],os.scopes.map(s=>[
+    s.scope,s.total_os+' / '+s.active_os+' / '+s.super_os,s.allocated_count,s.points_total.toLocaleString(),
+    badge(s.verdict,s.verdict==='VALID'?'ok':s.verdict==='BROKEN'?'bad':'info'),s.members_needed
+  ]),'暂无 Osmosis 数据');
+  host.append(el('p','Base Payment ('+(pay.currency||'—')+') · 昨日 '+fmt(pay.yesterday)+' · 本期 '+fmt(pay.current)+' · YTD '+fmt(pay.ytd)+' · 累计 '+fmt(pay.total),'meta'));
+  const pWrap=el('div',null,'table-wrap');host.append(pWrap);
+  table(pWrap,['周次','合计','天数','日均'],pay.weekly.map(w=>[w.week,fmt(w.total),w.days,fmt(w.daily_avg)]),'暂无周收益记录');
 });
 $('report-date').onchange=()=>report().catch(e=>message(e.message,true));
 $('what-if').addEventListener('submit',e=>{e.preventDefault();perform(e.submitter,async()=>{

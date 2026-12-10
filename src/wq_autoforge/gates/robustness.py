@@ -93,6 +93,7 @@ def _quarterly_drawdowns(pnl_series: Any, years: list[int]) -> dict[str, float]:
 
 def audit_recent_3y_robustness(
     yearly_stats: Any, pnl_series: Any, alpha_details: dict[str, Any], cfg: TracksConfig,
+    *, reject_on_verified_failure: bool = False,
 ) -> RobustnessReport:
     """Use the last three consecutive IS years; missing evidence takes precedence."""
     report = RobustnessReport()
@@ -168,5 +169,8 @@ def audit_recent_3y_robustness(
     elif report.turnover >= 0.40 and report.margin_bp < 5:
         conditional = True
         report.flags.append(f"Margin {report.margin_bp:g} bp at {report.turnover:.1%} turnover is low")
-    report.verdict = "UNVERIFIED" if missing else "REJECT" if reject else "CONDITIONAL" if conditional else "PASS"
+    if reject and (reject_on_verified_failure or not missing):
+        report.verdict = "REJECT"
+    else:
+        report.verdict = "UNVERIFIED" if missing else "CONDITIONAL" if conditional else "PASS"
     return report

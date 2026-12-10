@@ -338,6 +338,9 @@ class BrainClient:
     def get_consultant_summary(self):
         return self._get("/users/self/consultant/summary")
 
+    def get_base_payment(self) -> dict:
+        return self._get("/users/self/activities/base-payment")
+
     def get_leaderboard(self, user_id: str | None = None):
         user_id = user_id or self.get_self_id()
         return self._get("/consultant/boards/leader", user=user_id)

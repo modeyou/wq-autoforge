@@ -15,12 +15,12 @@ from test_worker_and_daily_brief import root, seed
 @pytest.mark.parametrize("theme,pyramid,super_alpha,pending,preferred,supported,expected", [
     (0, 0, 0, {"theme": 1, "pyramid": 1}, None, None, ("theme", 1650, False)),
     (1650, 0, 0, {"theme": 1, "pyramid": 1}, None, None, ("pyramid", 1050, False)),
-    (1650, 1050, 0, {"theme": 1, "pyramid": 1, "super_alpha": 5}, None, None, ("theme", 3000, True)),
+    (1650, 1050, 0, {"theme": 1, "pyramid": 1, "super_alpha": 5}, None, None, ("super_alpha", 300, False)),
     (1650, 1050, 0, {"pyramid": 1}, None, None, ("pyramid", 3000, True)),
-    (1650, 1050, 0, {"theme": 1, "super_alpha": 1}, None, ("theme", "pyramid", "super_alpha"),
-     ("super_alpha", 300, False)),
+    (1650, 1050, 0, {"theme": 1, "pyramid": 1, "super_alpha": 1}, None, ("theme", "pyramid"),
+     ("theme", 3000, True)),
     (0, 0, 0, {"theme": 1, "pyramid": 1}, "pyramid", None, ("pyramid", 1050, False)),
-    (0, 0, 0, {"super_alpha": 1}, None, None, (None, 0, False)),
+    (0, 0, 0, {"super_alpha": 1}, None, None, ("super_alpha", 300, False)),
     (1950, 1050, 0, {"theme": 1, "pyramid": 1}, None, None, (None, 0, False)),
 ])
 def test_priority_base_then_overflow(theme, pyramid, super_alpha, pending, preferred, supported, expected):
@@ -79,21 +79,22 @@ def test_worker_dispatch_filter_recovery_overflow_and_hard_stop(root, monkeypatc
 
     monkeypatch.setattr("wq_autoforge.engine.worker.ThemeTrackRunner", build("theme"))
     monkeypatch.setattr("wq_autoforge.engine.worker.PyramidTrackRunner", build("pyramid"))
+    monkeypatch.setattr("wq_autoforge.engine.worker.SuperAlphaTrackRunner", build("super_alpha"))
     for track in ("theme", "pyramid", "super_alpha"):
         seed(worker.store, f"stale-{track}", track=track)
         worker.store.claim_next_pending_seed((track,))
     for name, track in [("t1", "theme"), ("t2", "theme"), ("p1", "pyramid"), ("p2", "pyramid"), ("s", "super_alpha")]:
         seed(worker.store, name, track=track)
-    assert worker.run_once("s")["status"] == "IDLE"
     assert worker.run_once(track="pyramid")["status"] == "DONE"
     assert worker.run_once()["status"] == "DONE"
     worker.store.reserve_simulations(day, 1650, 3000, track="theme")
     worker.store.reserve_simulations(day, 1050, 3000, track="pyramid")
     assert worker.run_once()["status"] == "DONE"
+    assert worker.run_once()["status"] == "DONE"
     assert worker.run_once("p2")["status"] == "DONE"
-    assert dispatched == [("p1", 1050), ("t1", 1650), ("t2", 3000), ("p2", 3000)]
+    assert dispatched == [("p1", 1050), ("t1", 1650), ("s", 300), ("t2", 3000), ("p2", 3000)]
     assert worker.store.list_events(event_type="BUDGET_OVERFLOW")[0]["track"] == "theme"
     assert worker.store.reserve_simulations(day, 301, 3000, track="pyramid") == 300
     assert worker.run_once()["status"] == "BUDGET_EXHAUSTED"
     assert {row["track"] for row in worker.store.list_idea_seeds("STUCK")} == {"theme", "pyramid", "super_alpha"}
-    assert worker.store.get_idea_seed("s")["status"] == "PENDING"
+    assert worker.store.get_idea_seed("s")["status"] == "DONE"

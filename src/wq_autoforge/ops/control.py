@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from uuid import uuid4
 from zipfile import BadZipFile
 
-from pydantic import Field, StringConstraints
+from pydantic import Field, StringConstraints, model_validator
 
 from ..brain.client import BrainClient, CaptchaRequiredError
 from ..brain.pnl_cache import paginated
@@ -18,7 +18,8 @@ from ..engine.worker import notifier_for, pause_for_captcha
 from ..filelock import atomic_write_json, file_lock
 from ..gates.correlation import ProdCorrRateLimiter
 from ..gates.webdata_prior import diagnose_dataset
-from .daily_brief import collect_daily_brief, list_active_themes, pyramid_targets, save_daily_report
+from .account_ops import collect_account_ops
+from .daily_brief import collect_daily_brief, list_active_themes, pyramid_targets, replenishment_tickets, save_daily_report
 from .genius_rank import (DISCLAIMER, analyze_cached_ranking, current_ny_season, fetch_genius_board,
                           identity_key, ny_now, parse_what_if, read_cached_genius_board, season_date)
 
@@ -31,7 +32,7 @@ class SeedInput(Config):
     region: Identifier
     universe: Identifier
     delay: Annotated[int, Field(ge=0, le=1)] = 1
-    dataset_id: Identifier
+    dataset_id: Identifier | Literal[""] = ""
     hypothesis: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
     prototype_expressions: Annotated[list[Expression], Field(max_length=24)]
     priority: Annotated[int, Field(ge=0, le=100)] = 80
@@ -39,6 +40,14 @@ class SeedInput(Config):
     pyramid_key: Identifier | Literal[""] = ""
     stop_criteria: dict = Field(default_factory=dict)
     notes: Annotated[str, Field(max_length=4000)] = ""
+
+    @model_validator(mode="after")
+    def validate_scope(self):
+        if self.track != "super_alpha" and not self.dataset_id:
+            raise ValueError("dataset_id is required for Theme and Pyramid")
+        if self.track == "super_alpha" and self.region.upper() == "ALL":
+            raise ValueError("SUPER does not support region=ALL")
+        return self
 
 
 class PlanPatch(Config):
@@ -116,6 +125,7 @@ class ControlService:
                 "track_base_limits": budget["track_base_limits"],
                 "pyramid_batch_counter": self.store.get_runtime_kv("pyramid_batch_counter", 0),
                 "latest_diversity_review": self.store.latest_diversity_review(),
+                "replenishment_tickets": replenishment_tickets(self.store),
                 "track_weights": plan.track_weights, "prod_corr_cooldown_remaining": cooldown.remaining(),
                 "seed_counts": counts["seeds"], "candidate_counts": counts["candidates"],
                 "latest_plan": plan.model_dump(mode="json")}
@@ -173,6 +183,10 @@ class ControlService:
         with self.read_brain() as brain:
             return collect_daily_brief(self.store, brain, load_tracks_config(self.config / "tracks.json"),
                                        refresh_genius=refresh_genius)
+
+    def account_ops(self):
+        with self.read_brain() as brain:
+            return collect_account_ops(brain)
 
     def list_themes(self):
         with self.read_brain() as brain:

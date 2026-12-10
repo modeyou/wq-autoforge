@@ -49,8 +49,10 @@ def test_worker_hot_budget_and_low_ammo_once(root):
     worker = AutoforgeWorker(root, brain_factory=brain, router_factory=router, notifier_factory=lambda _: notify)
     assert worker.run_once()["status"] == "IDLE"
     assert worker.run_once()["status"] == "IDLE"
-    assert notify.send_card.call_count == 2 and all(c.args[-1] == "orange" for c in notify.send_card.call_args_list)
-    assert {event["track"] for event in worker.store.list_events(event_type="LOW_AMMO")} == {"theme", "pyramid"}
+    assert notify.send_card.call_count == 3 and all(c.args[-1] == "orange" for c in notify.send_card.call_args_list)
+    assert {event["track"] for event in worker.store.list_events(event_type="LOW_AMMO")} == {
+        "theme", "pyramid", "super_alpha"
+    }
     plan = root / "config/plan.json"
     data = json.loads(plan.read_text())
     data["daily_sim_limit"] = 1001
@@ -131,6 +133,13 @@ def test_daily_brief_allowlists_live_shapes_and_uses_actual_24h_counts(root):
         {**c, "multiplier": m} for c, m in zip(cells, (3, 2, 4, 5, 8))]}
     brain.get_pyramid_alphas.return_value = {"pyramids": [
         {**c, "alphaCount": n} for c, n in zip(cells, (2, 2, 1, 0, None))]}
+    brain.get_user_alphas.return_value = {"count": 1, "results": [
+        {"id": "os1", "stage": "OS", "status": "ACTIVE", "type": "REGULAR", "osmosisPoints": 100000,
+         "settings": {"region": "USA", "delay": 1}, "dateSubmitted": "2026-10-15T00:00:00Z", "user": "PRIVATE"}]}
+    brain.get_base_payment.return_value = {
+        "currency": "USD", "yesterday": 10.5, "current": 120.0, "previous": 100.0, "ytd": 900.0, "total": 1500.0,
+        "records": [["2026-12-08", 10.5]], "email": "PRIVATE",
+    }
     store.log_event("LLM_USAGE", {"input_tokens": 10, "output_tokens": 3})
     store.log_event("SIMS_RESERVED", {"count": 7})
     store.log_event("THEME_RUN_FINISHED", {"status": "EXHAUSTED"})
@@ -145,6 +154,9 @@ def test_daily_brief_allowlists_live_shapes_and_uses_actual_24h_counts(root):
     assert report["last_24h"]["simulations_used"] == 7 and report["last_24h"]["llm_output_tokens"] == 3
     assert report["last_24h"]["pending_theme_seeds"] == 1
     assert report["last_24h"]["pending_pyramid_seeds"] == 1
+    assert report["last_24h"]["pending_super_alpha_seeds"] == 0
+    assert report["payment_summary"]["currency"] == "USD" and report["payment_summary"]["yesterday"] == 10.5
+    assert report["osmosis_health"]["broken_scopes"] == 1
     assert report["last_24h"]["track_sim_counts"] == {"theme": 0, "pyramid": 4, "super_alpha": 0}
     assert report["last_24h"]["latest_diversity_review"] == {"batch_counter": 10}
     assert report["last_24h"]["stalled_runs"][0]["track"] == "pyramid"

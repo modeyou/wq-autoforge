@@ -15,6 +15,7 @@ from ..llm.router import LLMRouter
 from ..notify.feishu import FeishuError, FeishuNotifier
 from ..ops.genius_rank import ny_now
 from ..tracks.pyramid_track import PyramidTrackRunner
+from ..tracks.super_alpha_track import SuperAlphaTrackRunner
 from ..tracks.theme_track import ThemeTrackRunner
 from .scheduler import SUPPORTED_WORKER_TRACKS, compute_budget_snapshot, select_next_track
 
@@ -66,7 +67,7 @@ class AutoforgeWorker:
         self.store.log_event("LOW_AMMO", {f"pending_{track}_seeds": count}, level="WARNING", track=track)
         try:
             if notifier is not None:
-                label = "主题" if track == "theme" else "金字塔"
+                label = {"theme": "主题", "pyramid": "金字塔", "super_alpha": "SuperAlpha"}[track]
                 notifier.send_card(f"{label}弹药不足", f"当前有 {count} 条待处理{label}种子。", "orange")
         except FeishuError as exc:
             self.store.log_event("FEISHU_FAILED", {"kind": "low_ammo", "error": str(exc)}, level="WARNING")
@@ -87,7 +88,13 @@ class AutoforgeWorker:
                     if self.store.get_runtime_status() != "RUNNING":
                         break
                     try:
-                        status = brain.check_simulation(batch["location"]).get("status")
+                        progress = brain.check_simulation(batch["location"])
+                        status = progress.get("status")
+                        if (batch["phase"] == "SUPER" and status not in {"ERROR", "CANCELLED", "FAIL", "FAILED"}
+                                and isinstance(aid := progress.get("alpha"), str) and aid):
+                            self.store.record_super_simulation_result(batch["batch_id"], aid)
+                            interrupted.remove(batch)
+                            continue
                     except BrainHTTPError as exc:
                         if exc.status_code != 404:
                             raise
@@ -156,15 +163,18 @@ class AutoforgeWorker:
         try:
             with ExitStack() as scopes:
                 brain = scopes.enter_context(self.brain_factory(data_dir=self.data))
-                router = scopes.enter_context(self.router_factory(
+                router = None if selected == "super_alpha" else scopes.enter_context(self.router_factory(
                     models, on_fallback=lambda data: self.store.log_event("LLM_FALLBACK", data, level="WARNING")))
                 args = (self.store, brain, router, tracks, notifier, self.pnl)
                 if selected == "theme":
                     runner = ThemeTrackRunner(*args, plan=plan, root_dir=self.root, budget_limit=self._limit,
                                               track_budget_limit=lambda: track_cap)
-                else:
+                elif selected == "pyramid":
                     runner = PyramidTrackRunner(*args, plan=plan, root_dir=self.root,
                                                 total_budget_limit=limit, track_budget_limit=track_cap)
+                else:
+                    runner = SuperAlphaTrackRunner(*args, plan=plan, root_dir=self.root,
+                                                   total_budget_limit=limit, track_budget_limit=track_cap)
                 return runner.run_seed(seed, sleep_fn=self.sleep)
         except CaptchaRequiredError:
             pause_for_captcha(self.store, notifier)
