@@ -18,7 +18,7 @@ from ..gates.robustness import audit_recent_3y_robustness
 from ..notify.feishu import FeishuError
 from ..ops.genius_rank import number
 from ._common import (BudgetExhausted, GuardedOSClient, RegularTrackRunner, _ROTATIONS,
-                      _fingerprint, _live_choices, _metrics, _regional_lessons, _scorecard)
+                      _fingerprint, _live_choices, _metrics, _regional_lessons, _scorecard, _stage2_best)
 
 _NEUTS = ("SUBINDUSTRY", "INDUSTRY", "SECTOR", "STATISTICAL", "SLOW_AND_FAST")
 
@@ -276,7 +276,7 @@ class PyramidTrackRunner(RegularTrackRunner):
         sweep_batches = 0
         for expr, settings, alpha, checks in sorted(results, key=lambda r: -(_metrics(r[2])["sharpe"] or 0)):
             for variant in self._sweep(settings, alpha, checks):
-                if self.batches >= self.max_batches or sweep_batches >= 3:
+                if self.batches >= self.max_batches or sweep_batches >= 5:
                     break
                 if not any(map(self._qualified, results)) and self.batches >= self.max_batches - 2:
                     break
@@ -284,7 +284,10 @@ class PyramidTrackRunner(RegularTrackRunner):
                 results.extend(self._execute_batch(self.run_id, "FIT", [expr], variant, "FULL"))
                 sweep_batches += self.batches - before
         seen = list(expressions)
-        for rnd in range(1, 3):
+        best_s, best_2y = _stage2_best(results)
+        max_rounds = 6 if (best_s >= 1.3 or best_2y >= 1.2) else 4
+        stale_rounds = 0
+        for rnd in range(1, max_rounds + 1):
             if self.batches >= self.max_batches or any(map(self._qualified, results)):
                 break
             self._ensure_quota()
@@ -299,7 +302,18 @@ class PyramidTrackRunner(RegularTrackRunner):
                 self._event("REPAIR_DIAGNOSIS", {"round": rnd, "diagnosis": diag})
             repaired = self._valid(raw, "FULL", pool=seen)
             seen.extend(repaired)
-            results.extend(self._execute_batch(self.run_id, f"REPAIR_{rnd}", repaired, self.settings, "FULL"))
+            batch_res = self._execute_batch(self.run_id, f"REPAIR_{rnd}", repaired, self.settings, "FULL")
+            results.extend(batch_res)
+            new_s, new_2y = _stage2_best(results)
+            if new_s >= best_s + 0.03 or new_2y >= best_2y + 0.03:
+                best_s, best_2y, stale_rounds = max(best_s, new_s), max(best_2y, new_2y), 0
+                if best_s >= 1.3 or best_2y >= 1.2:
+                    max_rounds = 6
+            else:
+                stale_rounds += 1
+                if rnd >= 2 and stale_rounds >= 2:
+                    self._event("REPAIR_PLATEAU_STOP", {"round": rnd, "best_abs_sharpe": best_s, "best_2y": best_2y})
+                    break
 
     def _after_batch(self, sim_mode):
         if sim_mode != "FULL":

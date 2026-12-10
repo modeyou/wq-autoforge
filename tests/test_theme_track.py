@@ -173,11 +173,12 @@ def test_quick_grey_zone_runs_diagnostic_pivot(tmp_path):
 def test_fit_optimizer_is_deterministic_and_bounded(tmp_path):
     runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick=False, turnover=0.22, fitness=1.8))
     out = runner.run_seed(seed, sleep_fn=lambda _: None)
-    assert out["status"] == "STUCK" and len(brain.submissions) == 4
+    assert out["status"] == "STUCK" and len(brain.submissions) == 6
     assert all(mode is None for _, _, mode in brain.submissions)
-    assert [settings["decay"] for _, settings, _ in brain.submissions] == [0, 2, 4, 8]
+    assert [settings["decay"] for _, settings, _ in brain.submissions[:5]] == [0, 2, 4, 8, 12]
+    assert brain.submissions[-1][1]["neutralization"] == "INDUSTRY"
     assert router.roles == ["expand_variants"] and not brain.audit
-    assert len(store.list_simulations(out["run_id"])) == 4
+    assert len(store.list_simulations(out["run_id"])) == 6
 
 
 @pytest.mark.parametrize("gate", ["FAIL", "WARNING", "PENDING"])

@@ -22,8 +22,12 @@ from test_worker_and_daily_brief import root, seed
 @pytest.fixture
 def setup(root):
     config = root / "config"
+    plan_path = config / "plan.json"
+    raw = json.loads(plan_path.read_text(encoding="utf-8"))
+    raw.pop("commander_refill", None)
+    plan_path.write_text(json.dumps(raw), encoding="utf-8")
     store = AutoforgeStore(root / "data" / "autoforge.sqlite")
-    return store, load_plan(config / "plan.json"), load_tracks_config(config / "tracks.json"), load_models_config(
+    return store, load_plan(plan_path), load_tracks_config(config / "tracks.json"), load_models_config(
         config / "models.json")
 
 

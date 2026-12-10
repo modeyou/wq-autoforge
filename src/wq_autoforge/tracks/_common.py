@@ -63,6 +63,12 @@ def _scorecard(results, *, limit=6):
     return rows
 
 
+def _stage2_best(results):
+    sharpes = [abs(m["sharpe"]) for _, _, alpha, _ in results if (m := _metrics(alpha))["sharpe"] is not None]
+    two_ys = [checks.two_year_sharpe for _, _, _, checks in results if checks.two_year_sharpe is not None]
+    return (max(sharpes, default=0.0), max(two_ys, default=0.0))
+
+
 def _regional_lessons(store, region, *, limit=4):
     return [row["content"][:180] for row in store.list_lessons(region=region, limit=limit)]
 
@@ -283,7 +289,7 @@ class RegularTrackRunner:
                 # Recheck control state in short intervals throughout a shared cooldown.
                 wait(exc.retry_after + 0.01)
 
-    def run_seed(self, seed: dict, *, max_batches: int = 6, sleep_fn=time.sleep) -> dict:
+    def run_seed(self, seed: dict, *, max_batches: int = 12, sleep_fn=time.sleep) -> dict:
         if type(max_batches) is not int or max_batches < 1:
             raise ValueError("max_batches must be positive")
         self.seed, self.run_id, self.sleep = seed, uuid4().hex, sleep_fn
