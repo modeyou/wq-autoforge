@@ -28,7 +28,7 @@ _UUID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
 _THEME_SCOPE = re.compile(r"\b([A-Z]{3})/D1\s+((?:TOP|MINVOL)[A-Z0-9]+)\b")
 _THEME_FALLBACKS = (("USA", "TOP3000"), ("USA", "TOP1000"))
 _REGION_UNIVERSES = {
-    "ASI": "MINVOL10M", "CHN": "TOP2000", "EUR": "TOP2500", "IND": "TOP500",
+    "ASI": "MINVOL1M", "CHN": "TOP2000", "EUR": "TOP2500", "GBR": "TOP500", "IND": "TOP500",
     "JPN": "TOP1600", "KOR": "TOP500", "TWN": "TOP500", "HKG": "TOP500",
 }
 _PROMPT_LIMIT_BYTES = 14_000
