@@ -19,14 +19,14 @@ def _answer(text='{"ok":true}'):
 @pytest.mark.parametrize("failures", [1, 2])
 def test_http_fallback_uses_configured_order_and_reports_actual_model(failures):
     requests, events, sleeps = [], [], []
-    chain = ["gpt-6.2-sol", "deepseek-flash", "qwen4-max"]
+    chain = ["gpt-6.2-astra", "gpt-6.2-sol", "deepseek-flash", "qwen4-max"]
     expected_models = chain[:failures + 1]
     expected_calls = [m for m in chain[:failures] for _ in range(3)] + [expected_models[-1]]
 
     def handler(request):
         body = json.loads(request.content)
         assert request.url.path == "/v1/responses"
-        assert body["reasoning"] == {"effort": "medium"}
+        assert body["reasoning"] == {"effort": "high" if body["model"].startswith("gpt-6.2-") else "medium"}
         requests.append(body["model"])
         return httpx.Response(502) if len(requests) <= failures * 3 else _answer()
 
@@ -54,10 +54,10 @@ def test_transient_failure_retries_same_model_before_falling_back():
         result = LLMRouter(
             load_models_config(), client=client, on_fallback=events.append, sleep_fn=sleeps.append,
         ).call_json("expand_variants", "system", "user")
-    assert requests == ["gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol"]
+    assert requests == ["gpt-6.2-astra", "gpt-6.2-astra", "gpt-6.2-astra"]
     assert sleeps == [1.0, 2.0]
     assert events == []
-    assert result.model == "gpt-6.2-sol" and result.fallbacks_used == 0
+    assert result.model == "gpt-6.2-astra" and result.fallbacks_used == 0
 
 
 @pytest.mark.parametrize("repair_succeeds", [False, True])
@@ -102,7 +102,7 @@ def test_describe_and_summarize_full_fallback_order():
 def test_all_model_failures_report_http_timeout_and_connection_errors():
     def handler(request):
         model = json.loads(request.content)["model"]
-        if model == "gpt-6.2-sol":
+        if model in {"gpt-6.2-astra", "gpt-6.2-sol"}:
             return httpx.Response(429)
         if model == "deepseek-flash":
             raise httpx.ReadTimeout("untrusted diagnostic", request=request)
@@ -114,7 +114,7 @@ def test_all_model_failures_report_http_timeout_and_connection_errors():
                 "repair_candidate", "system", "user",
             )
     assert [attempt.status for attempt in err.value.attempts] == (
-        ["429"] * 3 + ["ReadTimeout"] * 3 + ["ConnectError"] * 3
+        ["429"] * 6 + ["ReadTimeout"] * 3 + ["ConnectError"] * 3
     )
     assert "untrusted diagnostic" not in str(err.value)
 
@@ -162,7 +162,7 @@ def test_circuit_breaker_skips_recently_failed_model_across_calls():
     def handler(request):
         model = json.loads(request.content)["model"]
         requests.append(model)
-        return httpx.Response(502) if model == "gpt-6.2-sol" else _answer()
+        return httpx.Response(502) if model == "gpt-6.2-astra" else _answer()
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         r1 = LLMRouter(
@@ -173,6 +173,6 @@ def test_circuit_breaker_skips_recently_failed_model_across_calls():
             load_models_config(), client=client, sleep_fn=lambda _: None,
             circuit_state=shared_circuit, circuit_cooldown_seconds=300.0,
         ).call_json("expand_variants", "system", "user")
-    assert r1.model == "deepseek-flash" and r2.model == "deepseek-flash"
-    # First call retries gpt-6.2-sol 3 times then falls back; second call skips gpt-6.2-sol immediately.
-    assert requests == ["gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol", "deepseek-flash", "deepseek-flash"]
+    assert r1.model == "gpt-6.2-sol" and r2.model == "gpt-6.2-sol"
+    # First call retries gpt-6.2-astra 3 times then falls back; second call skips gpt-6.2-astra immediately.
+    assert requests == ["gpt-6.2-astra", "gpt-6.2-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-sol"]

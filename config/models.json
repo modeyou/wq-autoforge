@@ -5,7 +5,7 @@
       "wire_api": "responses",
       "api_key_env": "TIANXI_API_KEY",
       "default_api_key": "local",
-      "timeout_seconds": 90
+      "timeout_seconds": 120
     },
     "deepseek": {
       "base_url": "https://api.deepseek.com/v1",
@@ -19,8 +19,8 @@
       "max_retries_per_model": 3,
       "retry_backoff_seconds": 1.0,
       "candidates": [
-        {"provider": "tianxi", "model": "gpt-6.2-sol", "reasoning_effort": "high"},
         {"provider": "tianxi", "model": "gpt-6.2-astra", "reasoning_effort": "high"},
+        {"provider": "tianxi", "model": "gpt-6.2-sol", "reasoning_effort": "high"},
         {"provider": "tianxi", "model": "qwen4-max", "reasoning_effort": "medium"},
         {"provider": "tianxi", "model": "deepseek-flash", "reasoning_effort": "medium"}
       ]
@@ -31,8 +31,13 @@
       "candidates": [
         {
           "provider": "tianxi",
+          "model": "gpt-6.2-astra",
+          "reasoning_effort": "high"
+        },
+        {
+          "provider": "tianxi",
           "model": "gpt-6.2-sol",
-          "reasoning_effort": "medium"
+          "reasoning_effort": "high"
         },
         {
           "provider": "tianxi",
@@ -52,8 +57,13 @@
       "candidates": [
         {
           "provider": "tianxi",
+          "model": "gpt-6.2-astra",
+          "reasoning_effort": "high"
+        },
+        {
+          "provider": "tianxi",
           "model": "gpt-6.2-sol",
-          "reasoning_effort": "medium"
+          "reasoning_effort": "high"
         },
         {
           "provider": "tianxi",
