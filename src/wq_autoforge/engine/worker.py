@@ -7,14 +7,16 @@ from math import isfinite
 from pathlib import Path
 import time
 
-from ..brain.client import BrainClient, BrainHTTPError, CaptchaRequiredError
+from ..brain.client import BrainClient, BrainError, BrainHTTPError, CaptchaRequiredError
 from ..brain.pnl_cache import LocalOSPoolCache
 from ..config import load_models_config, load_notify_config, load_plan, load_tracks_config
 from ..db.store import AutoforgeStore
 from ..filelock import file_lock
+from ..gates.checks import near_pass_polish_summary, parse_alpha_checks
 from ..llm.router import LLMRouter
 from ..notify.feishu import FeishuError, FeishuNotifier
-from ..ops.genius_rank import ny_now
+from ..ops.genius_rank import number, ny_now
+from ..tracks._common import _enqueue_polish_seed, _fingerprint, _metrics
 from ..tracks.pyramid_track import PyramidTrackRunner
 from ..tracks.super_alpha_track import SuperAlphaTrackRunner
 from ..tracks.theme_track import ThemeTrackRunner
@@ -105,6 +107,8 @@ class AutoforgeWorker:
                             raise
                         status = "NOT_FOUND"
                     if status in {"COMPLETE", "ERROR", "CANCELLED", "FAIL", "FAILED", "NOT_FOUND"}:
+                        if status == "COMPLETE" and batch["phase"] != "SUPER" and batch.get("sim_mode", "FULL") == "FULL":
+                            self._recover_completed_full_batch(brain, batch)
                         self.store.update_batch(batch["batch_id"], "REMOTE_" + status)
                         self.store.log_event("INTERRUPTED_BATCH_RESOLVED",
                                              {"batch_id": batch["batch_id"], "remote_status": status})
@@ -112,6 +116,69 @@ class AutoforgeWorker:
         except CaptchaRequiredError:
             pause_for_captcha(self.store, notifier)
         return len(interrupted) + len(unknown)
+
+    def _recover_completed_full_batch(self, brain, batch):
+        location = batch.get("location")
+        if not location:
+            return
+        try:
+            children = brain.fetch_multi_simulation_result(location)
+        except (BrainError, ValueError, TypeError):
+            return
+        if not isinstance(children, list):
+            return
+        settings = batch.get("settings_json") or {}
+        recovered = []
+        for child in children:
+            if not isinstance(child, dict) or not isinstance(alpha := child.get("alpha"), dict):
+                continue
+            aid = alpha.get("id")
+            expr = (alpha.get("regular") or {}).get("code") or child.get("regular")
+            if not isinstance(aid, str) or not aid or not isinstance(expr, str) or not expr:
+                continue
+            fp = _fingerprint(expr, settings, "FULL")
+            checks = parse_alpha_checks(alpha)
+            metrics = _metrics(alpha)
+            check_rows = [
+                dict(alpha_id=aid, check_name=c["name"], result=c.get("result") or "MISSING",
+                     limit_val=number(c.get("limit")), actual_val=number(c.get("value")))
+                for c in ((alpha.get("is") or {}).get("checks") or []) if isinstance(c, dict) and c.get("name")
+            ]
+            payload = dict(
+                alpha_id=aid, status="COMPLETE", **metrics, two_year_sharpe=checks.two_year_sharpe,
+                operator_count=checks.operator_count, single_dataset=int(checks.single_dataset),
+                failed_ra_count=checks.failed_ra_count if checks.checks_available else None,
+                failed_ppa_count=checks.failed_ppa_count if checks.checks_available else None,
+                matches_themes=int(checks.matches_themes), risk_neut_json=checks.risk_neutralized,
+                raw_summary_json={"recovered": True, "checks_available": checks.checks_available},
+            )
+            existing = self.store.get_simulation(fp)
+            if existing is None:
+                self.store.record_simulation(
+                    run_id=batch["run_id"], batch_id=batch["batch_id"], fingerprint=fp,
+                    expression=expr, settings_json=settings, **payload,
+                )
+                for row in check_rows:
+                    self.store.record_check(**row)
+            elif existing["status"] != "COMPLETE":
+                self.store.finish_simulation(fp, payload, check_rows)
+            recovered.append((aid, expr, alpha, checks))
+        if not recovered:
+            return
+        best = max(recovered, key=lambda r: (r[3].hard_fail_ra_count == 0, abs(_metrics(r[2])["sharpe"] or 0)))
+        polish_seed_id = None
+        if gaps := near_pass_polish_summary(best[2], best[3]):
+            run = self.store.get_run(batch["run_id"])
+            parent_seed = self.store.get_idea_seed(run["seed_id"]) if run and run.get("seed_id") else None
+            if parent_seed:
+                polish_seed_id = _enqueue_polish_seed(
+                    self.store, parent_seed, alpha_id=best[0], expr=best[1], alpha=best[2],
+                    checks=best[3], gap_summary=gaps, source="recovery_polish", priority=82,
+                )
+        self.store.log_event("INTERRUPTED_BATCH_RECOVERED", {
+            "batch_id": batch["batch_id"], "recovered_count": len(recovered),
+            "best_alpha_id": best[0], "polish_seed_id": polish_seed_id,
+        })
 
     def _cycle(self, seed_id=None, track_filter=None):
         self.store.set_runtime_kv("worker_heartbeat", datetime.now(timezone.utc).isoformat())

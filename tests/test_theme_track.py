@@ -173,21 +173,30 @@ def test_quick_grey_zone_runs_diagnostic_pivot(tmp_path):
 def test_fit_optimizer_is_deterministic_and_bounded(tmp_path):
     runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick=False, turnover=0.22, fitness=1.8))
     out = runner.run_seed(seed, sleep_fn=lambda _: None)
-    assert out["status"] == "STUCK" and len(brain.submissions) == 6
+    assert out["status"] == "DONE" and len(brain.submissions) == 6
+    assert store.get_candidate(out["candidates"][0])["tier"] == "B"
     assert all(mode is None for _, _, mode in brain.submissions)
     assert [settings["decay"] for _, settings, _ in brain.submissions[:5]] == [0, 2, 4, 8, 12]
     assert brain.submissions[-1][1]["neutralization"] == "INDUSTRY"
-    assert router.roles == ["expand_variants"] and not brain.audit
+    assert router.roles == ["expand_variants", "describe_and_summarize"]
     assert len(store.list_simulations(out["run_id"])) == 6
 
 
-@pytest.mark.parametrize("gate", ["FAIL", "WARNING", "PENDING"])
+@pytest.mark.parametrize("gate", ["FAIL", "PENDING"])
 def test_two_repair_rounds_then_stuck_without_expensive_gates(tmp_path, gate):
     runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick=False, gate=gate))
     out = runner.run_seed(seed, sleep_fn=lambda _: None)
     assert out["status"] == "STUCK" and brain.audit == [] and brain.tagging == []
     assert router.roles == ["expand_variants", "repair_candidate", "repair_candidate"]
     assert len(brain.submissions) == 3 and store.get_idea_seed("s")["status"] == "STUCK"
+
+
+def test_warning_only_theme_runs_repairs_then_captures_b_tier(tmp_path):
+    runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick=False, gate="WARNING"))
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+    assert out["status"] == "DONE" and store.get_candidate(out["candidates"][0])["tier"] == "B"
+    assert router.roles == ["expand_variants", "repair_candidate", "repair_candidate", "describe_and_summarize"]
+    assert len(brain.submissions) == 3
 
 
 @pytest.mark.parametrize(("prod", "tier"), [(0.30, "A"), (0.70, "A"), (0.701, None), (None, None)])

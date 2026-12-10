@@ -115,6 +115,10 @@ def create_app(root_dir=Path("."), *, service=None):
     def candidate_status(alpha_id: str, change: CandidateStatusChange):
         return svc.mark_candidate(alpha_id, change.status)
 
+    @app.post("/api/candidates/{alpha_id}/polish", status_code=201)
+    def candidate_polish(alpha_id: str):
+        return svc.polish_alpha(alpha_id)
+
     @app.get("/api/runs")
     def runs(track: str | None = None, status: str | None = None, limit: int = Query(50, ge=1, le=500)):
         return db.list_runs(track, status, limit)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import re
 from typing import TYPE_CHECKING, Any
@@ -41,6 +41,8 @@ class ParsedChecks:
     risk_neutralized: dict[str, Any] | None
     themes: list[dict[str, Any]]
     checks_available: bool
+    hard_fail_ra_count: int = 0
+    warning_ra_items: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _number(value: Any) -> float | None:
@@ -56,8 +58,9 @@ def parse_alpha_checks(alpha_details: dict[str, Any]) -> ParsedChecks:
         not isinstance(row, dict) or not isinstance(row.get("name"), str) for row in checks
     )):
         raise ValueError("is.checks must be a list of named check objects")
-    ra_count = ppa_count = 0
+    ra_count = ppa_count = hard_fail_ra = 0
     failed_items = []
+    warning_ra_items = []
     warning_traps = []
     theme_matches = []
     confirmed_match = False
@@ -67,6 +70,10 @@ def parse_alpha_checks(alpha_details: dict[str, Any]) -> ParsedChecks:
         is_failure = state not in _NON_FAILURE_STATES
         value = _number(row.get("value"))
         ra_fail = name in RA_CHECK_NAMES and is_failure
+        if name in RA_CHECK_NAMES and state not in {"PASS", "PENDING", "WARNING"}:
+            hard_fail_ra += 1
+        if name in RA_CHECK_NAMES and state == "WARNING":
+            warning_ra_items.append(row)
         ppa_fail = (name in PPA_CHECK_NAMES and is_failure) or (
             name == "LOW_SHARPE" and value is not None and value < 1
         )
@@ -102,6 +109,7 @@ def parse_alpha_checks(alpha_details: dict[str, Any]) -> ParsedChecks:
         two_year_sharpe=min(two_year_sharpes) if two_year_sharpes else None,
         risk_neutralized=risk_neutralized if isinstance(risk_neutralized, dict) else None,
         themes=theme_matches, checks_available=bool(checks),
+        hard_fail_ra_count=hard_fail_ra, warning_ra_items=warning_ra_items,
     )
 
 
@@ -248,6 +256,124 @@ def evaluate_pyramid_candidate(
     if fallback and parsed.operator_count > policy.max_operators:
         return True, "A", ["PPA HTTP 403: extended operator allowance"]
     return True, "S", []
+
+
+def is_platform_submittable_ra(
+    parsed: ParsedChecks, alpha_details: dict[str, Any], *, min_sharpe: float = 1.58, min_fitness: float = 0.50,
+) -> tuple[bool, list[str]]:
+    """True when platform RA checks have zero hard FAILs (WARNINGs allowed) and basic strength holds."""
+    metrics = alpha_details.get("is") or {}
+    checks = metrics.get("checks") or []
+    reasons: list[str] = []
+    if not parsed.checks_available:
+        reasons.append("RA checks are missing")
+    if parsed.hard_fail_ra_count:
+        reasons.append(f"Hard Failed RA: {parsed.hard_fail_ra_count}")
+    if any(row["name"] in RA_CHECK_NAMES and row.get("result") == "PENDING" for row in checks):
+        reasons.append("RA checks are pending")
+    _check_bounds(reasons, "Sharpe", metrics.get("sharpe"), lo=min_sharpe, strict_lo=True)
+    _check_bounds(reasons, "fitness", metrics.get("fitness"), lo=min_fitness)
+    return not reasons, reasons
+
+
+def evaluate_theme_b_tier(
+    alpha_details: dict[str, Any], cfg: TracksConfig, *,
+    prod_corr: float | None = None, self_corr: float | None = None, theme_id: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Capture platform-submittable 0-hard-FAIL Theme candidates with explicit shortfall notes."""
+    policy = cfg.theme
+    parsed = parse_alpha_checks(alpha_details)
+    ok_sub, sub_reasons = is_platform_submittable_ra(parsed, alpha_details, min_sharpe=1.50, min_fitness=0.50)
+    reasons = list(sub_reasons)
+    themes = [theme for theme in parsed.themes if theme_id is None or theme_id == theme.get("id")]
+    matches = any(not _ppa_theme(theme) or policy.ppa_theme_weight > 0 for theme in themes)
+    if theme_id is None and not parsed.themes:
+        matches = parsed.matches_themes
+    if policy.require_matches_themes and not matches:
+        reasons.append("No eligible MATCHES_THEMES match")
+    _check_bounds(reasons, "ProdCorr", prod_corr, lo=-1, hi=policy.max_prod_corr)
+    _check_bounds(reasons, "SelfCorr", self_corr, lo=-1, hi=policy.max_self_corr)
+    if reasons:
+        return False, reasons
+    _, _, strict_gaps = evaluate_theme_candidate(alpha_details, cfg, prod_corr=prod_corr, self_corr=self_corr,
+                                                 theme_id=theme_id)
+    return True, strict_gaps
+
+
+def evaluate_pyramid_b_tier(
+    alpha_details: dict[str, Any], cfg: TracksConfig, *, field_count: int | None = None,
+    operators_used: list[str] | None = None, prod_corr: float | None = None,
+    self_corr: float | None = None, mutual_corr: float | None = None, ppa_status: int | None = None,
+) -> tuple[bool, list[str]]:
+    """Capture platform-submittable 0-hard-FAIL Pyramid candidates with explicit shortfall notes."""
+    policy = cfg.pyramid
+    parsed = parse_alpha_checks(alpha_details)
+    metrics = alpha_details.get("is") or {}
+    settings = alpha_details.get("settings") or {}
+    region = settings.get("region")
+    is_chn = isinstance(region, str) and region.upper() == "CHN"
+    min_sharpe = policy.chn_min_sharpe if is_chn else policy.min_sharpe
+    ok_sub, sub_reasons = is_platform_submittable_ra(parsed, alpha_details, min_sharpe=min_sharpe, min_fitness=0.50)
+    reasons = list(sub_reasons)
+    if not isinstance(region, str) or not region:
+        reasons.append("Region is missing")
+    _check_bounds(reasons, "turnover", metrics.get("turnover"), lo=0.01, hi=0.70)
+    fallback = type(ppa_status) is int and ppa_status == 403
+    op_limit = policy.ppa_403_fallback_max_operators if fallback else policy.max_operators
+    _check_bounds(reasons, "operator count", parsed.operator_count, lo=0, hi=op_limit)
+    field_lo, field_hi = policy.field_count_range
+    _check_bounds(reasons, "distinct field count", field_count if type(field_count) is int else None,
+                  lo=field_lo, hi=field_hi)
+    if policy.require_single_dataset and not parsed.single_dataset:
+        reasons.append("Single-dataset classification is required")
+    if settings.get("maxTrade") != policy.max_trade:
+        reasons.append(f"maxTrade must be {policy.max_trade}")
+    if policy.banned_operators and operators_used is not None:
+        banned = sorted(set(operators_used) & set(policy.banned_operators))
+        if banned:
+            reasons.append(f"Banned operators: {', '.join(banned)}")
+    for name, value, limit in (
+        ("ProdCorr", prod_corr, policy.max_prod_corr),
+        ("SelfCorr", self_corr, policy.max_self_corr),
+        ("MutualCorr", mutual_corr, policy.max_mutual_corr),
+    ):
+        _check_bounds(reasons, name, value, lo=-1, hi=limit)
+    if reasons:
+        return False, reasons
+    _, _, strict_gaps = evaluate_pyramid_candidate(
+        alpha_details, cfg, field_count=field_count, operators_used=operators_used,
+        prod_corr=prod_corr, self_corr=self_corr, mutual_corr=mutual_corr, ppa_status=ppa_status,
+    )
+    return True, strict_gaps
+
+
+def near_pass_polish_summary(alpha_details: dict[str, Any], parsed: ParsedChecks) -> str | None:
+    """Return concise polish target gaps when an alpha is 0-hard-FAIL (>=1.50) or 1-2 hard FAIL (>=1.58)."""
+    if not parsed.checks_available:
+        return None
+    metrics = alpha_details.get("is") or {}
+    sharpe = _number(metrics.get("sharpe"))
+    if sharpe is None:
+        return None
+    if not ((parsed.hard_fail_ra_count == 0 and sharpe >= 1.50)
+            or (1 <= parsed.hard_fail_ra_count <= 2 and sharpe >= 1.58)):
+        return None
+    gaps = []
+    for row in parsed.failed_items:
+        if row.get("failed_ra"):
+            val = _number(row.get("value"))
+            lim = _number(row.get("limit"))
+            label = f"{row['name']}({row.get('result')})"
+            if val is not None and lim is not None:
+                label += f"={val:.2f}/{lim:.2f}"
+            gaps.append(label)
+    if (margin := _margin_bp(metrics)) is not None and margin < 5.0:
+        gaps.append(f"margin={margin:.2f}bp<5bp")
+    if (fit := _number(metrics.get("fitness"))) is not None and fit < 1.0 and not any("LOW_FITNESS" in g for g in gaps):
+        gaps.append(f"fitness={fit:.2f}<1.0")
+    if parsed.two_year_sharpe is not None and parsed.two_year_sharpe < 1.6 and not any("2Y" in g for g in gaps):
+        gaps.append(f"2Y={parsed.two_year_sharpe:.2f}<1.6")
+    return ", ".join(gaps[:6]) if gaps else "polish metrics toward S/A tier"
 
 
 def evaluate_super_alpha_candidate(

@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 from typing import Annotated, Literal
 from zipfile import BadZipFile
 
@@ -16,6 +17,8 @@ from ..engine.refiller import CommanderRefiller
 from ..engine.scheduler import compute_budget_snapshot
 from ..engine.worker import notifier_for, pause_for_captcha
 from ..filelock import atomic_write_json, file_lock
+from ..gates.ast_corrector import inspect_expression
+from ..gates.checks import near_pass_polish_summary, parse_alpha_checks
 from ..gates.correlation import ProdCorrRateLimiter
 from ..gates.webdata_prior import diagnose_dataset
 from .account_ops import collect_account_ops
@@ -144,6 +147,62 @@ class ControlService:
         self.store.update_candidate_status(alpha_id, status)
         self.store.log_event("CANDIDATE_STATUS", {"alpha_id": alpha_id, "status": status})
         return self.store.get_candidate(alpha_id)
+
+    def polish_alpha(self, alpha_id: str, *, track: Track | None = None, dataset_id: str = "") -> dict:
+        candidate = self.store.get_candidate(alpha_id)
+        with self.read_brain() as brain:
+            alpha = brain.get_alpha_details(alpha_id)
+            settings = alpha.get("settings") or {}
+            expr = ((alpha.get("regular") or {}).get("code") or (candidate or {}).get("expression") or "").strip()
+            if not expr:
+                raise ValueError("Alpha does not have a regular expression to polish")
+            region = (candidate or {}).get("region") or settings.get("region") or ""
+            universe = (candidate or {}).get("universe") or settings.get("universe") or ""
+            delay = (candidate or {}).get("delay") if candidate is not None else settings.get("delay", 1)
+            resolved_dataset = dataset_id or (candidate or {}).get("dataset_id") or ""
+            if not resolved_dataset:
+                insp = inspect_expression(expr)
+                ops = set(insp.operators_used) | {"industry", "subindustry", "sector", "market", "exchange", "country", "nan", "true", "false"}
+                tokens = [tok for tok in dict.fromkeys(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expr))
+                          if tok not in ops and not tok.isdigit()]
+                for field in tokens[:6]:
+                    rows = (brain.get_datafields(region, universe, delay, search=field, limit=10) or {}).get("results") or []
+                    for row in rows:
+                        if row.get("id") == field:
+                            ds = row.get("dataset")
+                            resolved_dataset = ds.get("id") if isinstance(ds, dict) else (ds or "")
+                            if resolved_dataset:
+                                break
+                    if resolved_dataset:
+                        break
+        if not resolved_dataset:
+            raise ValueError("Could not resolve dataset_id for alpha; pass --dataset-id explicitly")
+        parsed = parse_alpha_checks(alpha)
+        resolved_track = track or ((candidate or {}).get("track") if (candidate or {}).get("track") in {"theme", "pyramid"} else None)
+        if resolved_track is None:
+            checks = (alpha.get("is") or {}).get("checks") or []
+            resolved_track = "pyramid" if any(c.get("name") == "MATCHES_PYRAMID" and c.get("result") == "PASS" for c in checks) else "theme"
+        metrics = alpha.get("is") or {}
+        sharpe = metrics.get("sharpe")
+        fit = metrics.get("fitness")
+        gaps = near_pass_polish_summary(alpha, parsed) or "improve fitness, 2Y Sharpe, margin and risk-neutralized stability"
+        seed = SeedInput.model_validate({
+            "track": resolved_track, "region": region, "universe": universe, "delay": delay,
+            "dataset_id": resolved_dataset, "priority": 88,
+            "theme_id": (candidate or {}).get("theme_id") or "",
+            "pyramid_key": (candidate or {}).get("pyramid_key") or "",
+            "hypothesis": (
+                f"MANUAL POLISH {alpha_id} (Sharpe {sharpe}, Fit {fit}, 2Y {parsed.two_year_sharpe}, "
+                f"hard_fail={parsed.hard_fail_ra_count}): fix [{gaps}] while preserving core alpha edge."
+            )[:1800],
+            "prototype_expressions": [expr],
+            "stop_criteria": {"quick": False, "polish_of": alpha_id},
+            "notes": f"Manual polish for {alpha_id}",
+        })
+        created = self.add_seed(seed, source="manual_polish")
+        self.store.log_event("MANUAL_POLISH_ENQUEUED", {"alpha_id": alpha_id, "seed_id": created["seed_id"],
+                                                        "track": resolved_track, "gaps": gaps})
+        return created
 
     def genius_rank(self, *, what_if="", season="", refresh=False, cache_only=True):
         season = season or current_ny_season()

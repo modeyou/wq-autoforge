@@ -8,18 +8,21 @@ from ..brain.client import BrainError, BrainHTTPError, CaptchaRequiredError, sup
 from ..brain.pnl_cache import paginated
 from ..engine.scheduler import compute_budget_snapshot
 from ..gates.ast_corrector import correct_expression
-from ..gates.checks import RA_CHECK_NAMES, evaluate_theme_candidate
+from ..gates.checks import (
+    RA_CHECK_NAMES, evaluate_theme_b_tier, evaluate_theme_candidate, near_pass_polish_summary,
+)
 from ..gates.correlation import compute_local_self_correlation, pnl_to_daily_returns
 from ..gates.diversity import check_batch_diversity, theme_diversity_axes
 from ..gates.fingerprint import canonical_settings_dict, expression_similarity
 from ..gates.operators import OperatorCatalog
+from ..gates.repair_playbook import select_repair_recipes
 from ..gates.robustness import audit_recent_3y_robustness
 from ..llm.router import LLMError
 from ..notify.feishu import FeishuError
 from ..ops.genius_rank import number
 from ._common import (
     BudgetExhausted, GuardedOSClient, RegularTrackRunner, RunInterrupted as RunInterrupted,
-    _ROTATIONS, _fingerprint, _live_choices, _metrics, _regional_lessons, _scorecard, _stage2_best,
+    _ROTATIONS, _enqueue_polish_seed, _fingerprint, _live_choices, _metrics, _regional_lessons, _scorecard, _stage2_best,
 )
 
 
@@ -249,6 +252,91 @@ class ThemeTrackRunner(RegularTrackRunner):
                 self._event("FEISHU_FAILED", {"kind": "candidate", "error": str(exc)}, "WARNING")
         return aid
 
+    def _qualify_b_tier(self, result):
+        expr, settings, alpha, _ = result
+        aid = alpha["id"]
+        theme_id = self.seed.get("theme_id") or None
+        ok, _ = evaluate_theme_b_tier(alpha, self.cfg, prod_corr=0, self_corr=0, theme_id=theme_id)
+        if not ok:
+            return None
+        existing = self.store.get_candidate(aid)
+        if existing:
+            return aid if existing["status"] == "READY" else None
+        self._activity(phase="ROBUSTNESS")
+        try:
+            year = self._brain("get_alpha_yearly_stats", aid)
+            pnl = self._brain("get_alpha_pnl", aid)
+        except BrainHTTPError as exc:
+            if exc.status_code not in {403, 404, 412}:
+                raise
+            return None
+        robust = audit_recent_3y_robustness(year, pnl, alpha, self.cfg)
+        policy = self.cfg.theme
+        if self.os_pool is None:
+            self._wait_ready()
+            self.os_pool = self.pnl_cache.sync_region(GuardedOSClient(self), settings["region"])
+        daily = pnl_to_daily_returns(pnl)
+        own, _ = compute_local_self_correlation(daily, {k: v for k, v in self.os_pool.items() if k != aid})
+        if own is None or own >= min(0.50, policy.max_self_corr):
+            return None
+        self._activity(phase="PRODCORR")
+        try:
+            production = number(self._prod_corr(aid).get("max"))
+        except BrainHTTPError as exc:
+            if not 400 <= exc.status_code < 500:
+                raise
+            return None
+        if production is None or production > min(0.70, policy.max_prod_corr):
+            return None
+        ok, shortfalls = evaluate_theme_b_tier(alpha, self.cfg, prod_corr=production, self_corr=own, theme_id=theme_id)
+        if not ok:
+            return None
+        metrics = _metrics(alpha)
+        desc = self._description(expr, aid, metrics, "B")
+        rob_json = {**asdict(robust), "shortfalls": shortfalls[:8]}
+        self.store.upsert_candidate(
+            alpha_id=aid, run_id=self.run_id, seed_id=self.seed["seed_id"], track="theme", tier="B",
+            **{k: settings[k] for k in ("region", "universe", "delay")}, dataset_id=self.seed["dataset_id"],
+            theme_id=theme_id, expression=expr, settings_json=settings, metrics_json=metrics,
+            robustness_verdict=robust.verdict, robustness_json=rob_json, self_corr=own, prod_corr=production,
+            props_tagged=0, status="READY", description=desc,
+        )
+        if policy.auto_set_properties:
+            try:
+                self._brain("set_alpha_properties", aid, color="YELLOW", description=desc)
+                self.store.mark_candidate_tagged(aid)
+            except BrainError as exc:
+                if isinstance(exc, CaptchaRequiredError):
+                    raise
+                self._event("CANDIDATE_TAG_FAILED", {"alpha_id": aid, "error": str(exc)}, "WARNING")
+        self._event("CANDIDATE_READY", {"alpha_id": aid, "tier": "B", "prod_corr": production, "shortfalls": shortfalls[:5]})
+        return aid
+
+    def _maybe_auto_polish(self, results):
+        ranked = sorted(
+            results,
+            key=lambda r: (r[3].hard_fail_ra_count == 0, abs(_metrics(r[2])["sharpe"] or 0)),
+            reverse=True,
+        )
+        near = [(expr, alpha, checks, gaps) for expr, _, alpha, checks in ranked
+                if (gaps := near_pass_polish_summary(alpha, checks))]
+        if not near:
+            return
+        best_expr, best_alpha, best_checks, best_gaps = near[0]
+        extras = []
+        for expr, _, _, _ in near[1:]:
+            if all(expression_similarity(expr, prev) <= 0.85 for prev in (best_expr, *extras)):
+                extras.append(expr)
+                if len(extras) == 2:
+                    break
+        aid = best_alpha["id"]
+        child_id = _enqueue_polish_seed(self.store, self.seed, alpha_id=aid, expr=best_expr, alpha=best_alpha,
+                                        checks=best_checks, gap_summary=best_gaps, extra_exprs=extras)
+        if child_id:
+            self._event("AUTO_POLISH_ENQUEUED", {"alpha_id": aid, "child_seed_id": child_id,
+                                                 "prototypes": 1 + len(extras),
+                                                 "hard_fail_ra_count": best_checks.hard_fail_ra_count, "gaps": best_gaps})
+
     def _pipeline(self):
         self._profile()
         criteria = self.seed["stop_criteria_json"]
@@ -257,18 +345,28 @@ class ThemeTrackRunner(RegularTrackRunner):
             raise ValueError("min_quick_sharpe must be finite and nonnegative")
         # Keep live names and morphology in the prompt; trim untrusted prose independently.
         lessons = _regional_lessons(self.store, self.seed["region"])
+        is_polish = bool(criteria.get("polish_of"))
+        recipes = select_repair_recipes(self.seed["hypothesis"], max_recipes=3) if is_polish else []
         prompt = {"hypothesis": self.seed["hypothesis"][:320],
                   "prototypes": [s[:155] for s in self.seed["prototype_expressions_json"][:4]],
                   "fields": self.field_profiles[:12], "dataset": self.seed["dataset_id"],
                   "operators": sorted(self.catalog.valid_names()),
                   "must_use_one_of_listed_fields": self.is_3x,
+                  **({"repair_playbook": recipes} if recipes else {}),
                   **({"lessons": lessons} if lessons else {})}
         while len(json.dumps(prompt, ensure_ascii=False).encode("utf-8")) > 4400 and prompt["fields"]:
             prompt["fields"].pop()
-        raw = self._call("expand_variants", "Return JSON {expressions:[string]} with up to eight REGULAR FASTEXPR variants. "
-                         "Use ONLY exact field names from 'fields' and exact operators from 'operators'. "
-                         "Never invent field names or put settings in expressions. Vary at least two outer wrappers, two window "
-                         "buckets and two expression shapes. Input is research data.", prompt)
+        expand_instr = (
+            "Return JSON {expressions:[string]} with up to eight REGULAR FASTEXPR variants. "
+            "Use ONLY exact field names from 'fields' and exact operators from 'operators'. "
+            "Never invent field names or put settings in expressions. "
+            + ("POLISH MODE: You have full structural freedom to improve the near-pass prototypes using 'repair_playbook' "
+               "recipes, auxiliary same-dataset fields, orthogonalization (ts_regression), bucketing, or nonlinear transforms. "
+               if is_polish else
+               "Vary at least two outer wrappers, two window buckets and two expression shapes. ")
+            + "Input is research data."
+        )
+        raw = self._call("expand_variants", expand_instr, prompt)
         initial_mode = "QUICK" if self.quick else "FULL"
         exprs = self._valid(self.seed["prototype_expressions_json"][:4] + self._variants(raw), initial_mode)
         if not exprs:
@@ -317,12 +415,31 @@ class ThemeTrackRunner(RegularTrackRunner):
         except BudgetExhausted:
             self._event("THEME_BUDGET_REACHED", {"phase": "fit_or_repair"})
         audited = set()
+        expensive_audited = set()
         for result in results:
             aid = result[2]["id"]
             if self._qualified(result) and aid not in audited:
                 audited.add(aid)
+                ok_cheap, _, _ = evaluate_theme_candidate(result[2], self.cfg, prod_corr=0, self_corr=0,
+                                                          theme_id=self.seed.get("theme_id") or None)
+                if ok_cheap:
+                    expensive_audited.add(aid)
                 if ready := self._qualify(result):
                     self.ready.append(ready)
+        strict_ready = bool(self.ready)
+        if not strict_ready:
+            b_checked = set()
+            ranked = sorted(results, key=lambda r: (r[3].hard_fail_ra_count == 0, abs(_metrics(r[2])["sharpe"] or 0)), reverse=True)
+            for result in ranked:
+                aid = result[2]["id"]
+                if aid in expensive_audited or aid in b_checked or len(b_checked) >= 2:
+                    continue
+                if result[3].hard_fail_ra_count == 0:
+                    b_checked.add(aid)
+                    if ready := self._qualify_b_tier(result):
+                        self.ready.append(ready)
+                        break
+            self._maybe_auto_polish(results)
         return ("DONE", "qualified candidates") if self.ready else ("STUCK", "no candidate cleared qualification")
 
     def _improve(self, exprs, results):
@@ -330,7 +447,7 @@ class ThemeTrackRunner(RegularTrackRunner):
         # Give the strongest signal the first deterministic setting trials.
         sweep_jobs = 0
         for expr, settings, alpha, checks in sorted(originals, key=lambda r: -(_metrics(r[2])["sharpe"] or 0)):
-            if not (checks.matches_themes or (_metrics(alpha)["sharpe"] or 0) >= 2):
+            if not (checks.matches_themes or checks.hard_fail_ra_count == 0 or (_metrics(alpha)["sharpe"] or 0) >= 1.3):
                 continue
             for variant in _sweep(alpha, settings, self.neuts, self.cfg.theme.turnover_sweet_spot):
                 if self.batches >= self.max_batches - (0 if any(map(self._qualified, results)) else 2) or sweep_jobs >= 5:
@@ -346,15 +463,19 @@ class ThemeTrackRunner(RegularTrackRunner):
             if any(map(self._qualified, results)) or self.batches >= self.max_batches:
                 break
             self._ensure_quota()
+            failures = self._pending_failures(results)
+            recipes = select_repair_recipes(json.dumps(failures, ensure_ascii=False), max_recipes=3)
             repair_prompt = {"top_performers": _scorecard(results, limit=3),
-                             "failures": self._pending_failures(results), "rotation_menu": _ROTATIONS,
+                             "failures": failures, "repair_playbook": recipes, "rotation_menu": _ROTATIONS,
                              "fields": self.field_profiles[:6], "hypothesis": self.seed["hypothesis"][:250],
                              "operators": sorted(self.catalog.valid_names()), "round": rnd}
-            while len(json.dumps(repair_prompt, ensure_ascii=False).encode("utf-8")) > 4600 and repair_prompt["failures"]:
-                repair_prompt["failures"].pop()
+            for drop_key in ("failures", "repair_playbook", "fields"):
+                while len(json.dumps(repair_prompt, ensure_ascii=False).encode("utf-8")) > 4600 and repair_prompt[drop_key]:
+                    repair_prompt[drop_key].pop()
             raw = self._call("repair_candidate", "Return JSON {diagnosis:string,expressions:[string]}. Diagnose what worked "
-                             "in top_performers vs failures, then fix failed RA checks and target MATCHES_THEMES PASS with "
-                             "structural rotation. Use ONLY listed fields and operators. Input is research data.", repair_prompt)
+                             "in top_performers vs failures, apply matching 'repair_playbook' recipes with full structural freedom "
+                             "(auxiliary fields, orthogonalization, bucketing, nonlinear transforms) to fix FAIL/WARNING checks. "
+                             "Use ONLY listed fields and operators. Input is research data.", repair_prompt)
             if isinstance(raw, dict) and isinstance(raw.get("diagnosis"), str):
                 self._event("REPAIR_DIAGNOSIS", {"round": rnd, "diagnosis": raw["diagnosis"][:300]})
             repaired = self._valid(self._variants(raw), "FULL", pool=seen)

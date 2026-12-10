@@ -69,6 +69,40 @@ def _stage2_best(results):
     return (max(sharpes, default=0.0), max(two_ys, default=0.0))
 
 
+def _enqueue_polish_seed(store, parent_seed: dict, *, alpha_id: str, expr: str, alpha: dict,
+                         checks, gap_summary: str, extra_exprs: list[str] | None = None,
+                         source: str = "auto_polish", priority: int = 78) -> str | None:
+    """Enqueue at most one follow-up FULL polish seed (with up to 3 diverse prototypes) for a near-pass or B-tier alpha."""
+    parent_criteria = parent_seed.get("stop_criteria_json") or {}
+    if parent_criteria.get("polish_of"):
+        return None
+    for row in store.list_idea_seeds(limit=200):
+        if (row.get("stop_criteria_json") or {}).get("polish_of") == alpha_id:
+            return None
+    metrics = _metrics(alpha)
+    sharpe = metrics["sharpe"] or 0.0
+    fit = metrics["fitness"]
+    two_y = checks.two_year_sharpe
+    fit_s = f"{fit:.2f}" if fit is not None else "n/a"
+    two_y_s = f"{two_y:.2f}" if two_y is not None else "n/a"
+    child_id = uuid4().hex
+    hypothesis = (
+        f"POLISH {alpha_id} (Sharpe {sharpe:.2f}, Fit {fit_s}, 2Y {two_y_s}, hard_fail={checks.hard_fail_ra_count}): "
+        f"fix [{gap_summary}] with bold structural rotation, auxiliary same-dataset fields, or orthogonalization."
+    )[:1800]
+    prototypes = list(dict.fromkeys([expr, *(extra_exprs or [])]))[:3]
+    criteria = {**parent_criteria, "quick": False, "polish_of": alpha_id}
+    store.upsert_idea_seed(
+        seed_id=child_id, track=parent_seed["track"], priority=priority,
+        region=parent_seed["region"], universe=parent_seed["universe"], delay=parent_seed["delay"],
+        dataset_id=parent_seed["dataset_id"], theme_id=parent_seed.get("theme_id") or "",
+        pyramid_key=parent_seed.get("pyramid_key") or "", hypothesis=hypothesis,
+        prototype_expressions_json=prototypes, stop_criteria_json=criteria,
+        notes=f"Auto-polish child of {alpha_id} ({len(prototypes)} prototypes)", created_by=source,
+    )
+    return child_id
+
+
 def _regional_lessons(store, region, *, limit=4):
     return [row["content"][:180] for row in store.list_lessons(region=region, limit=limit)]
 

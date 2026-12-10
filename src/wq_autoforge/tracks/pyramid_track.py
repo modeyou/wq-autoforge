@@ -9,16 +9,19 @@ from ..brain.client import BrainError, BrainHTTPError, CaptchaRequiredError, sup
 from ..brain.pnl_cache import paginated
 from ..engine.scheduler import compute_budget_snapshot
 from ..gates.ast_corrector import correct_expression
-from ..gates.checks import evaluate_pyramid_candidate, parse_alpha_checks
+from ..gates.checks import (
+    evaluate_pyramid_b_tier, evaluate_pyramid_candidate, near_pass_polish_summary, parse_alpha_checks,
+)
 from ..gates.correlation import compute_local_self_correlation, pnl_to_daily_returns
 from ..gates.diversity import check_batch_diversity, compute_diversity_scorecard
 from ..gates.fingerprint import canonical_settings_dict, expression_similarity
 from ..gates.operators import OperatorCatalog, PYRAMID_BANNED_OPERATORS
+from ..gates.repair_playbook import select_repair_recipes
 from ..gates.robustness import audit_recent_3y_robustness
 from ..notify.feishu import FeishuError
 from ..ops.genius_rank import number
 from ._common import (BudgetExhausted, GuardedOSClient, RegularTrackRunner, _ROTATIONS,
-                      _fingerprint, _live_choices, _metrics, _regional_lessons, _scorecard, _stage2_best)
+                      _enqueue_polish_seed, _fingerprint, _live_choices, _metrics, _regional_lessons, _scorecard, _stage2_best)
 
 _NEUTS = ("SUBINDUSTRY", "INDUSTRY", "SECTOR", "STATISTICAL", "SLOW_AND_FAST")
 
@@ -148,7 +151,7 @@ class PyramidTrackRunner(RegularTrackRunner):
         schema = "{diagnosis:string,expressions:[string]}" if return_diagnosis else "{expressions:[string]}"
         instruction = f"Return JSON {schema} with up to eight REGULAR FASTEXPR variants. " + instruction
         instruction += " " + self._rules()
-        for key in ("prototypes", "lessons", "scorecard", "top_performers", "failures", "fields", "operators", "target_new_operators"):
+        for key in ("prototypes", "lessons", "repair_playbook", "scorecard", "top_performers", "failures", "fields", "operators", "target_new_operators"):
             while message.get(key) and len(json.dumps(message, ensure_ascii=False).encode("utf-8")) > 4400:
                 message[key].pop()
         data = self._call(role, instruction, message)
@@ -219,8 +222,14 @@ class PyramidTrackRunner(RegularTrackRunner):
         if threshold is None or threshold < 0:
             raise ValueError("min_quick_sharpe must be finite and nonnegative")
         prototypes = self.seed["prototype_expressions_json"]
-        raw = self._prompt("expand_variants", "Focus on clean single-dataset signals.",
-                           prototypes=[s[:155] for s in prototypes[:4]])
+        is_polish = bool(self.seed["stop_criteria_json"].get("polish_of"))
+        extra_kw = {"repair_playbook": select_repair_recipes(self.seed["hypothesis"], max_recipes=3)} if is_polish else {}
+        expand_msg = (
+            "POLISH MODE: You have full structural freedom to improve the near-pass prototypes using 'repair_playbook' "
+            "recipes, auxiliary same-dataset fields, orthogonalization (ts_regression), bucketing, or nonlinear transforms."
+            if is_polish else "Focus on clean single-dataset signals."
+        )
+        raw = self._prompt("expand_variants", expand_msg, prototypes=[s[:155] for s in prototypes[:4]], **extra_kw)
         expressions = self._valid([*prototypes[:4], *raw], "QUICK" if self.quick else "FULL")
         if not expressions:
             return "STUCK", "no expression passed deterministic preflight"
@@ -264,12 +273,29 @@ class PyramidTrackRunner(RegularTrackRunner):
         except BudgetExhausted:
             self._event("PYRAMID_BUDGET_REACHED", {"phase": "fit_or_repair"})
         audited = set()
+        expensive_audited = set()
         for result in results:
             aid = result[2]["id"]
             if aid not in audited:
                 audited.add(aid)
+                if self._precheck(result)[0] is None:
+                    expensive_audited.add(aid)
                 if ready := self._qualify(result):
                     self.ready.append(ready)
+        strict_ready = bool(self.ready)
+        if not strict_ready:
+            b_checked = set()
+            ranked = sorted(results, key=lambda r: (r[3].hard_fail_ra_count == 0, abs(_metrics(r[2])["sharpe"] or 0)), reverse=True)
+            for result in ranked:
+                aid = result[2]["id"]
+                if aid in expensive_audited or aid in b_checked or len(b_checked) >= 2:
+                    continue
+                if result[3].hard_fail_ra_count == 0:
+                    b_checked.add(aid)
+                    if ready := self._qualify_b_tier(result):
+                        self.ready.append(ready)
+                        break
+            self._maybe_auto_polish(results)
         return ("DONE", "qualified candidates") if self.ready else ("STUCK", "no candidate cleared qualification")
 
     def _improve(self, expressions, results):
@@ -291,12 +317,15 @@ class PyramidTrackRunner(RegularTrackRunner):
             if self.batches >= self.max_batches or any(map(self._qualified, results)):
                 break
             self._ensure_quota()
+            failures = self._pending_failures(results)
+            recipes = select_repair_recipes(json.dumps(failures, ensure_ascii=False), max_recipes=3)
             raw, diag = self._prompt(
                 "repair_candidate",
-                "Compare top_performers against failures, diagnose in 1-2 sentences what lifts 2Y Sharpe / margin / riskNeutralized, "
-                "and rotate structure accordingly.",
+                "Compare top_performers against failures, diagnose in 1-2 sentences what lifts Fitness / 2Y Sharpe / margin / "
+                "riskNeutralized / lowers ProdCorr, and apply matching 'repair_playbook' recipes with full structural freedom "
+                "(auxiliary fields, orthogonalization, bucketing, nonlinear transforms).",
                 return_diagnosis=True, round=rnd, top_performers=_scorecard(results, limit=3),
-                failures=self._pending_failures(results), rotation_menu=_ROTATIONS,
+                failures=failures, repair_playbook=recipes, rotation_menu=_ROTATIONS,
             )
             if diag:
                 self._event("REPAIR_DIAGNOSIS", {"round": rnd, "diagnosis": diag})
@@ -434,3 +463,102 @@ class PyramidTrackRunner(RegularTrackRunner):
             self._notify("S Pyramid candidate", f"`{aid}` · {settings['region']} · ProdCorr {production:.3f}",
                          "green", "candidate")
         return aid
+
+    def _qualify_b_tier(self, result):
+        expr, settings, alpha, _ = result
+        aid = alpha["id"]
+        regular = alpha.get("regular") or {}
+        corrected, reason = self._inspect(regular.get("code") or expr)
+        if reason:
+            return None
+        if isinstance(alpha.get("pyramids"), list) and len(alpha["pyramids"]) > self.cfg.pyramid.max_pyramids_per_alpha:
+            return None
+        actual = alpha.get("settings") or {}
+        if any(k in actual and actual[k] != settings[k] for k in ("region", "universe", "delay")):
+            return None
+        args = {"field_count": corrected.field_count, "operators_used": corrected.operators_used,
+                "ppa_status": self.ppa_status}
+        ok, _ = evaluate_pyramid_b_tier(alpha, self.cfg, **args, prod_corr=0, self_corr=0, mutual_corr=0)
+        if not ok:
+            return None
+        if existing := self.store.get_candidate(aid):
+            return aid if existing["track"] == self.track and existing["status"] == "READY" else None
+        policy = self.cfg.pyramid
+        self._activity(phase="ROBUSTNESS")
+        try:
+            year = self._brain("get_alpha_yearly_stats", aid)
+            pnl = self._brain("get_alpha_pnl", aid)
+        except BrainHTTPError as exc:
+            if exc.status_code not in {403, 404, 412}:
+                raise
+            return None
+        robust = audit_recent_3y_robustness(year, pnl, alpha, self.cfg)
+        if self.os_pool is None:
+            self.os_pool = self.pnl_cache.sync_region(GuardedOSClient(self), settings["region"])
+        daily = pnl_to_daily_returns(pnl)
+        own, _ = compute_local_self_correlation(daily, {k: v for k, v in self.os_pool.items() if k != aid})
+        if own is None or own > policy.max_self_corr:
+            return None
+        mutual = self._mutual_corr(aid, settings, daily)
+        if mutual is None or mutual > policy.max_mutual_corr:
+            return None
+        self._activity(phase="PRODCORR")
+        try:
+            production = number(self._prod_corr(aid).get("max"))
+        except BrainHTTPError as exc:
+            if not 400 <= exc.status_code < 500:
+                raise
+            return None
+        if production is None or production > policy.max_prod_corr:
+            return None
+        ok, shortfalls = evaluate_pyramid_b_tier(alpha, self.cfg, **args,
+                                                 prod_corr=production, self_corr=own, mutual_corr=mutual)
+        if not ok:
+            return None
+        metrics = _metrics(alpha)
+        description = self._description(expr, aid, metrics, "B")
+        rob_json = {**asdict(robust), "shortfalls": shortfalls[:8]}
+        self.store.upsert_candidate(
+            alpha_id=aid, run_id=self.run_id, seed_id=self.seed["seed_id"], track=self.track, tier="B",
+            **{k: settings[k] for k in ("region", "universe", "delay")}, dataset_id=self.seed["dataset_id"],
+            pyramid_key=self.seed.get("pyramid_key") or None, expression=expr, settings_json=settings,
+            metrics_json=metrics, robustness_verdict=robust.verdict, robustness_json=rob_json,
+            self_corr=own, mutual_corr=mutual, prod_corr=production, status="READY", description=description)
+        self.basket_pnl[aid] = daily
+        if policy.auto_set_properties:
+            try:
+                self._brain("set_alpha_properties", aid, color="YELLOW", description=description)
+                self.store.mark_candidate_tagged(aid)
+            except CaptchaRequiredError:
+                raise
+            except BrainError as exc:
+                self._event("CANDIDATE_TAG_FAILED", {"alpha_id": aid, "error": type(exc).__name__}, "WARNING")
+        self._event("CANDIDATE_READY", {"alpha_id": aid, "tier": "B", "prod_corr": production,
+                                        "mutual_corr": mutual, "pyramid_key": self.seed.get("pyramid_key"),
+                                        "shortfalls": shortfalls[:5]})
+        return aid
+
+    def _maybe_auto_polish(self, results):
+        ranked = sorted(
+            results,
+            key=lambda r: (r[3].hard_fail_ra_count == 0, abs(_metrics(r[2])["sharpe"] or 0)),
+            reverse=True,
+        )
+        near = [(expr, alpha, checks, gaps) for expr, _, alpha, checks in ranked
+                if (gaps := near_pass_polish_summary(alpha, checks))]
+        if not near:
+            return
+        best_expr, best_alpha, best_checks, best_gaps = near[0]
+        extras = []
+        for expr, _, _, _ in near[1:]:
+            if all(expression_similarity(expr, prev) <= 0.85 for prev in (best_expr, *extras)):
+                extras.append(expr)
+                if len(extras) == 2:
+                    break
+        aid = best_alpha["id"]
+        child_id = _enqueue_polish_seed(self.store, self.seed, alpha_id=aid, expr=best_expr, alpha=best_alpha,
+                                        checks=best_checks, gap_summary=best_gaps, extra_exprs=extras)
+        if child_id:
+            self._event("AUTO_POLISH_ENQUEUED", {"alpha_id": aid, "child_seed_id": child_id,
+                                                 "prototypes": 1 + len(extras),
+                                                 "hard_fail_ra_count": best_checks.hard_fail_ra_count, "gaps": best_gaps})

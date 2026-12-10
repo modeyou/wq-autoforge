@@ -118,14 +118,8 @@ def test_preflight_banned_operators_field_count_and_dataset(tmp_path, expression
 
 @pytest.mark.parametrize("mutate,gate", [
     (lambda a: a["is"].update(sharpe=1.58), "pyramid_checks"),
-    (lambda a: a["is"].update(fitness=1.0), "pyramid_checks"),
-    (lambda a: a["is"].update(margin=0.0005), "pyramid_checks"),
-    (lambda a: a["is"].update(turnover=0.301), "pyramid_checks"),
-    (lambda a: a["is"]["checks"][-1].update(value=1.6), "pyramid_checks"),
     (lambda a: a["is"]["checks"][-1].update(result="FAIL"), "pyramid_checks"),
     (lambda a: a["is"]["checks"][-1].update(result="PENDING"), "pyramid_checks"),
-    (lambda a: a["is"].pop("riskNeutralized"), "pyramid_checks"),
-    (lambda a: a["is"]["riskNeutralized"].update(fitness=0.69), "pyramid_checks"),
     (lambda a: a["settings"].update(maxTrade="OFF"), "pyramid_checks"),
     (lambda a: a["regular"].update(operatorCount=8), "pyramid_checks"),
     (lambda a: a["regular"].pop("operatorCount"), "pyramid_checks"),
@@ -138,6 +132,25 @@ def test_cheap_gate_rejects_before_platform_audits(tmp_path, mutate, gate):
     assert run(runner, seed)["status"] == "STUCK"
     assert brain.audit == [] and not brain.tagging
     assert store.list_events(event_type="CANDIDATE_REJECTED")[0]["payload_json"]["gate"] == gate
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda a: a["is"].update(fitness=1.0),
+    lambda a: a["is"].update(margin=0.0005),
+    lambda a: a["is"].update(turnover=0.301),
+    lambda a: a["is"]["checks"][-1].update(value=1.6),
+    lambda a: a["is"].pop("riskNeutralized"),
+    lambda a: a["is"]["riskNeutralized"].update(fitness=0.69),
+])
+def test_soft_shortfalls_capture_as_b_tier_and_enqueue_polish(tmp_path, mutate):
+    runner, seed, store, brain, _, _ = setup(tmp_path)
+    brain.change = mutate
+    out = run(runner, seed)
+    assert out["status"] == "DONE" and out["candidates"] == ["a1_0"]
+    cand = store.get_candidate("a1_0")
+    assert cand["tier"] == "B" and cand["robustness_json"]["shortfalls"]
+    assert brain.tagging[0][1]["color"] == "YELLOW"
+    assert store.list_events(event_type="AUTO_POLISH_ENQUEUED")
 
 
 def test_qualification_revalidates_platform_expression(tmp_path):
@@ -208,7 +221,8 @@ def test_setting_sweep_honors_batch_quota_and_diversity_alert(tmp_path):
     runner, seed, store, brain, _, notify = setup(tmp_path, brain=PyramidBrain(turnover=0.32), cap=2)
     store.set_runtime_kv("pyramid_batch_counter", 8)
     out = run(runner, seed, max_batches=6)
-    assert out["status"] == "STUCK" and out["batches"] == 2
+    assert out["status"] == "DONE" and out["batches"] == 2
+    assert store.get_candidate(out["candidates"][0])["tier"] == "B"
     assert {batch["phase"] for batch in store.list_batches()} == {"FULL", "FIT"}
     assert brain.submissions[1][1]["decay"] == 2
     event = store.list_events(event_type="PYRAMID_DIVERSITY_REVIEW")[0]

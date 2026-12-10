@@ -161,6 +161,10 @@ def main(argv: list[str] | None = None) -> int:
     les_cmd.add_argument("--field-type", default="MATRIX")
     les_cmd.add_argument("--content", required=True)
     les_cmd.add_argument("--run-id", required=True)
+    pol_cmd = sub.add_parser("polish-alpha")
+    pol_cmd.add_argument("alpha_id")
+    pol_cmd.add_argument("--track", choices=["theme", "pyramid"], default=None)
+    pol_cmd.add_argument("--dataset-id", default="")
     once = sub.add_parser("run-once")
     once.add_argument("--seed-id")
     once.add_argument("--track", choices=SUPPORTED_WORKER_TRACKS)
@@ -240,6 +244,8 @@ def _runtime_command(args):
                 field_type=args.field_type, content=args.content, evidence_runs=[args.run_id],
             )
             _print_json({"lesson_id": args.id, "stage": stage})
+        elif args.command == "polish-alpha":
+            _print_json(service.polish_alpha(args.alpha_id, track=args.track, dataset_id=args.dataset_id))
         else:
             _print_json(service.genius_rank(season=args.season, what_if=args.what_if,
                                            refresh=args.refresh, cache_only=False))

@@ -209,10 +209,12 @@ function candidates(rows) {
       if(confirm('确认该 Alpha 已由人工在 BRAIN 提交？')) {await api('candidates/'+id+'/status',{status:'SUBMITTED'}); await load();}
     }));
     if(r.status!=='DISCARDED')ops.append(action('丢弃',async()=>{await api('candidates/'+id+'/status',{status:'DISCARDED'});await load();},'danger'));
+    if(r.track!=='super_alpha'&&r.status==='READY')ops.append(action('🔧 精修冲 S/A',async()=>{await api('candidates/'+id+'/polish',{});await load();message('已加入精修队列：'+r.alpha_id);},'primary','跳过初筛直接 FULL 多轮诊断精修'));
     const expr=el('div',null,'expr');expr.style.minWidth='190px';expr.append(el('code',r.expression),el('br'),action('⧉ 复制',async()=>{await navigator.clipboard.writeText(r.expression);message('已复制表达式');},'','复制完整表达式'));
-    const tier=el('div');tier.append(badge(r.tier,r.tier==='A'?'info':'ok'),el('br'),el('code',r.alpha_id),el('br'),el('small',r.props_tagged?'已标记':'未标记'));
+    const tier=el('div');tier.append(badge(r.tier,r.tier==='B'?'warn':r.tier==='A'?'info':'ok'),el('br'),el('code',r.alpha_id),el('br'),el('small',r.props_tagged?'已标记':'未标记'));
     const corr=fmt(r.self_corr,3)+' / '+fmt(r.prod_corr,3);
-    return [tier,[r.track,r.region,r.universe,r.dataset_id].join(' / '),r.pyramid_key||'—',expr,fmt(mx.sharpe)+' / '+fmt(mx.fitness),pct(mx.turnover)+' / '+pct(mx.returns),pct(mx.drawdown)+' / '+fmt(typeof mx.margin==='number'?mx.margin*10000:null)+' bp',fmt(rb.recent_3y_cv,3)+' '+r.robustness_verdict,corr,fmt(r.mutual_corr,3),ops];
+    const gaps=(rb&&Array.isArray(rb.shortfalls)&&rb.shortfalls.length)?(' · 缺口: '+rb.shortfalls.slice(0,2).join('; ')):'';
+    return [tier,[r.track,r.region,r.universe,r.dataset_id].join(' / '),r.pyramid_key||'—',expr,fmt(mx.sharpe)+' / '+fmt(mx.fitness),pct(mx.turnover)+' / '+pct(mx.returns),pct(mx.drawdown)+' / '+fmt(typeof mx.margin==='number'?mx.margin*10000:null)+' bp',fmt(rb.recent_3y_cv,3)+' '+r.robustness_verdict+gaps,corr,fmt(r.mutual_corr,3),ops];
   }),'当前没有符合筛选条件的候选');
 }
 function genius(data) {
