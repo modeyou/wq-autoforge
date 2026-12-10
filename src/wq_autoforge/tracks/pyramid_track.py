@@ -138,7 +138,7 @@ class PyramidTrackRunner(RegularTrackRunner):
 
     def _prompt(self, role, instruction, **payload):
         targets = self.target_new_operators[:12]
-        operators = list(dict.fromkeys([*targets, *self.allowed]))[:42]
+        operators = list(dict.fromkeys([*targets, *self.allowed]))
         message = {"dataset": self.seed["dataset_id"], "hypothesis": self.seed["hypothesis"][:320],
                    "fields": list(self.field_profiles), "operators": operators, "target_new_operators": targets,
                    **payload}
@@ -212,7 +212,7 @@ class PyramidTrackRunner(RegularTrackRunner):
         prototypes = self.seed["prototype_expressions_json"]
         raw = self._prompt("expand_variants", f"Require maxTrade={self.cfg.pyramid.max_trade}.",
                            prototypes=[s[:155] for s in prototypes[:4]])
-        expressions = self._valid([*raw, *prototypes], "QUICK" if self.quick else "FULL")
+        expressions = self._valid([*prototypes[:4], *raw], "QUICK" if self.quick else "FULL")
         if not expressions:
             return "STUCK", "no expression passed deterministic preflight"
         if self.quick:

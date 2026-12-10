@@ -214,7 +214,9 @@ class RegularTrackRunner:
                     failed_ppa_count=checks.failed_ppa_count if checks.checks_available else None,
                     matches_themes=int(any(r["name"] == "MATCHES_THEMES" and r.get("result") == "PASS" for r in check_rows)),
                     risk_neut_json=checks.risk_neutralized,
-                    raw_summary_json={"checks_available": checks.checks_available}), evidence)
+                    raw_summary_json={"checks_available": checks.checks_available,
+                                      **({"error_message": str((child.get("simulation") or {}).get("message"))[:300]}
+                                         if (child.get("simulation") or {}).get("message") else {})}), evidence)
                 if alpha_id and status not in _FAILURE:
                     results.append((job["expression"], settings, {**alpha, "id": alpha_id}, checks))
             self.store.update_batch(batch_id, "COMPLETE")

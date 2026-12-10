@@ -34,6 +34,10 @@ class BrainError(RuntimeError):
     """Sanitized BRAIN client error."""
 
 
+class _BrainTransportError(BrainError):
+    """Retryable transport-layer failure for idempotent requests."""
+
+
 class BrainHTTPError(BrainError):
     def __init__(self, method: str, status_code: int, retry_after: float | None):
         self.status_code = status_code
@@ -188,7 +192,7 @@ class BrainClient:
         try:
             response = self.session.request(method, url, allow_redirects=False, timeout=self.timeout, **kwargs)
         except requests.RequestException as exc:
-            raise BrainError(f"BRAIN {method} transport failed ({type(exc).__name__})") from None
+            raise _BrainTransportError(f"BRAIN {method} transport failed ({type(exc).__name__})") from None
         if _has_challenge(response):
             self._captcha = True
             raise CaptchaRequiredError()
@@ -292,7 +296,14 @@ class BrainClient:
         renewed = False
         retries = 0
         while True:
-            response = self._send(method, path, **kwargs)
+            try:
+                response = self._send(method, path, **kwargs)
+            except _BrainTransportError:
+                if retry and method in {"GET", "OPTIONS"} and retries < self.max_get_retries:
+                    time.sleep(2 ** retries)
+                    retries += 1
+                    continue
+                raise
             if response.status_code == 401:
                 self._invalidate()
                 if retry and method in {"GET", "OPTIONS"} and not renewed:

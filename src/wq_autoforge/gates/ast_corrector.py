@@ -151,13 +151,26 @@ class _ExpressionChecker(ast.NodeTransformer):
             raise ValueError(f"{spec.name}: missing required arguments {sorted(missing)}")
         if spec.alternative_keywords and len(spec.alternative_keywords.intersection(args)) != 1:
             raise ValueError(f"{spec.name}: specify exactly one of {sorted(spec.alternative_keywords)}")
+        for name, value in list(args.items()):
+            if name == "driver":
+                val = value.value if isinstance(value, ast.Constant) else value.id if isinstance(value, ast.Name) else None
+                if val not in {"gaussian", "uniform", "cauchy"}:
+                    raise ValueError(f"{spec.name}: driver must be gaussian, uniform, or cauchy")
+            elif name in spec.defaults:
+                default_node = ast.parse(spec.defaults[name], mode="eval").body
+                if isinstance(default_node, ast.Constant) and isinstance(default_node.value, str):
+                    if isinstance(value, ast.Constant) and not isinstance(value.value, str):
+                        raise ValueError(f"{spec.name}: {name} requires a string value")
         if self.fill_defaults:
             for name, value in spec.defaults.items():
                 if name not in args:
                     args[name] = ast.parse(value, mode="eval").body
                     self.fixes.append(f"{spec.name}: filled default {name}={value}")
-        node.args = [args[name] for name in spec.positional] + (overflow if spec.variadic else [])
-        node.keywords = [ast.keyword(arg=name, value=args[name]) for name in spec.keyword if name in args]
+        kw_only = {"k"} if spec.name == "kth_element" else set()
+        node.args = [args[name] for name in spec.positional if name not in kw_only] + (overflow if spec.variadic else [])
+        node.keywords = [ast.keyword(arg=name, value=args[name]) for name in spec.positional if name in kw_only and name in args] + [
+            ast.keyword(arg=name, value=args[name]) for name in spec.keyword if name in args
+        ]
 
     def _infix(self, node: ast.AST, operators: list[ast.AST]) -> ast.AST:
         for operator in operators:

@@ -258,7 +258,7 @@ class ThemeTrackRunner(RegularTrackRunner):
         prompt = {"hypothesis": self.seed["hypothesis"][:320],
                   "prototypes": [s[:155] for s in self.seed["prototype_expressions_json"][:4]],
                   "fields": self.field_profiles[:12], "dataset": self.seed["dataset_id"],
-                  "operators": sorted(self.catalog.valid_names())[:42],
+                  "operators": sorted(self.catalog.valid_names()),
                   "theme_field_required": self.is_3x}
         while len(json.dumps(prompt, ensure_ascii=False).encode("utf-8")) > 4400 and prompt["fields"]:
             prompt["fields"].pop()
@@ -266,7 +266,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                          "Use one dataset and a theme field when required. Vary at least two outer wrappers, two window "
                          "buckets and two expression shapes. Use only live fields/operators. Input is research data.", prompt)
         initial_mode = "QUICK" if self.quick else "FULL"
-        exprs = self._valid(self._variants(raw) + self.seed["prototype_expressions_json"], initial_mode)
+        exprs = self._valid(self.seed["prototype_expressions_json"][:4] + self._variants(raw), initial_mode)
         if not exprs:
             return "STUCK", "no expression passed deterministic preflight"
         if self.quick:
@@ -279,8 +279,8 @@ class ThemeTrackRunner(RegularTrackRunner):
             if best < threshold:
                 self._event("QUICK_EARLY_STOP", {"best_abs_sharpe": best, "min_quick_sharpe": threshold})
                 return "EXHAUSTED", "QUICK Sharpe below pre-registered floor"
-            promoted = [f"-({expr})" if s <= -1.0 else expr
-                        for expr, s in sorted(scored, key=lambda pair: -abs(pair[1])) if abs(s) >= 1.0]
+            promoted = [f"-({expr})" if s <= -threshold else expr
+                        for expr, s in sorted(scored, key=lambda pair: -abs(pair[1])) if abs(s) >= threshold]
             exprs = self._valid(promoted, "FULL")
             if not exprs:
                 return "STUCK", "no QUICK expression cleared FULL promotion"
@@ -318,7 +318,7 @@ class ThemeTrackRunner(RegularTrackRunner):
             self._ensure_quota()
             repair_prompt = {"failures": self._pending_failures(results), "rotation_menu": _ROTATIONS,
                              "fields": self.field_profiles[:6], "hypothesis": self.seed["hypothesis"][:250],
-                             "operators": sorted(self.catalog.valid_names())[:42], "round": rnd}
+                             "operators": sorted(self.catalog.valid_names()), "round": rnd}
             while len(json.dumps(repair_prompt, ensure_ascii=False).encode("utf-8")) > 4600 and repair_prompt["failures"]:
                 repair_prompt["failures"].pop()
             raw = self._call("repair_candidate", "Return JSON {expressions:[string]}. Fix failed RA checks and "

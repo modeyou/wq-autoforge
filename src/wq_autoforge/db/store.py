@@ -269,7 +269,8 @@ class AutoforgeStore:
         self._record("batches", fields, upsert="batch_id", updated=True)
 
     def has_fingerprint(self, fingerprint: str) -> bool:
-        return self.get_simulation(fingerprint) is not None
+        row = self.get_simulation(fingerprint)
+        return row is not None and row["status"] != "CANCELLED"
 
     def record_simulation(self, **fields) -> int:
         return self._record("simulations", fields)
@@ -531,6 +532,7 @@ class AutoforgeStore:
                     self._insert(db, "batches", {**batch, "expression_count": count,
                                                 "created_at": stamp, "updated_at": stamp})
                     for job in jobs[:count]:
+                        db.execute("DELETE FROM simulations WHERE fingerprint=? AND status='CANCELLED'", (job["fingerprint"],))
                         self._insert(db, "simulations", {**job, "created_at": stamp})
                     db.execute("UPDATE runs SET budget_used=budget_used+?, updated_at=? WHERE run_id=?",
                                (count, stamp, batch["run_id"]))
