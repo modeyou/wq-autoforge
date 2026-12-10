@@ -153,3 +153,26 @@ def test_non_retryable_auth_failure_halts_with_sanitized_diagnostics():
     assert len(requests) == 1
     assert err.value.attempts[0].status == "401"
     assert "confidential" not in str(err.value)
+
+
+def test_circuit_breaker_skips_recently_failed_model_across_calls():
+    requests = []
+    shared_circuit = {}
+
+    def handler(request):
+        model = json.loads(request.content)["model"]
+        requests.append(model)
+        return httpx.Response(502) if model == "gpt-6.2-sol" else _answer()
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        r1 = LLMRouter(
+            load_models_config(), client=client, sleep_fn=lambda _: None,
+            circuit_state=shared_circuit, circuit_cooldown_seconds=300.0,
+        ).call_json("expand_variants", "system", "user")
+        r2 = LLMRouter(
+            load_models_config(), client=client, sleep_fn=lambda _: None,
+            circuit_state=shared_circuit, circuit_cooldown_seconds=300.0,
+        ).call_json("expand_variants", "system", "user")
+    assert r1.model == "deepseek-flash" and r2.model == "deepseek-flash"
+    # First call retries gpt-6.2-sol 3 times then falls back; second call skips gpt-6.2-sol immediately.
+    assert requests == ["gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol", "deepseek-flash", "deepseek-flash"]

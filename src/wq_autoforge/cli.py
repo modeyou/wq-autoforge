@@ -148,6 +148,16 @@ def main(argv: list[str] | None = None) -> int:
     card_cmd.add_argument("--color", choices=["green", "red", "blue", "orange"], default="blue")
     sub.add_parser("daily-brief").add_argument("--refresh-genius", action="store_true")
     sub.add_parser("account-ops")
+    mem_cmd = sub.add_parser("research-memory")
+    mem_cmd.add_argument("--limit-runs", type=int, default=50)
+    les_cmd = sub.add_parser("record-lesson")
+    les_cmd.add_argument("--id", required=True)
+    les_cmd.add_argument("--region", required=True)
+    les_cmd.add_argument("--delay", type=int, default=1)
+    les_cmd.add_argument("--category", required=True)
+    les_cmd.add_argument("--field-type", default="MATRIX")
+    les_cmd.add_argument("--content", required=True)
+    les_cmd.add_argument("--run-id", required=True)
     once = sub.add_parser("run-once")
     once.add_argument("--seed-id")
     once.add_argument("--track", choices=SUPPORTED_WORKER_TRACKS)
@@ -217,6 +227,14 @@ def _runtime_command(args):
             _print_json(service.daily_brief(args.refresh_genius))
         elif args.command == "account-ops":
             _print_json(service.account_ops())
+        elif args.command == "research-memory":
+            _print_json(service.research_memory(args.limit_runs))
+        elif args.command == "record-lesson":
+            stage = service.store.record_lesson_with_promotion(
+                args.id, region=args.region, delay=args.delay, category=args.category,
+                field_type=args.field_type, content=args.content, evidence_runs=[args.run_id],
+            )
+            _print_json({"lesson_id": args.id, "stage": stage})
         else:
             _print_json(service.genius_rank(season=args.season, what_if=args.what_if,
                                            refresh=args.refresh, cache_only=False))

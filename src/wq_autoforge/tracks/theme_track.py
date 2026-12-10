@@ -14,11 +14,12 @@ from ..gates.diversity import check_batch_diversity, theme_diversity_axes
 from ..gates.fingerprint import canonical_settings_dict, expression_similarity
 from ..gates.operators import OperatorCatalog
 from ..gates.robustness import audit_recent_3y_robustness
+from ..llm.router import LLMError
 from ..notify.feishu import FeishuError
 from ..ops.genius_rank import number
 from ._common import (
     BudgetExhausted, GuardedOSClient, RegularTrackRunner, RunInterrupted as RunInterrupted,
-    _ROTATIONS, _fingerprint, _live_choices, _metrics,
+    _ROTATIONS, _fingerprint, _live_choices, _metrics, _regional_lessons, _scorecard,
 )
 
 
@@ -255,16 +256,19 @@ class ThemeTrackRunner(RegularTrackRunner):
         if threshold is None or threshold < 0:
             raise ValueError("min_quick_sharpe must be finite and nonnegative")
         # Keep live names and morphology in the prompt; trim untrusted prose independently.
+        lessons = _regional_lessons(self.store, self.seed["region"])
         prompt = {"hypothesis": self.seed["hypothesis"][:320],
                   "prototypes": [s[:155] for s in self.seed["prototype_expressions_json"][:4]],
                   "fields": self.field_profiles[:12], "dataset": self.seed["dataset_id"],
                   "operators": sorted(self.catalog.valid_names()),
-                  "theme_field_required": self.is_3x}
+                  "must_use_one_of_listed_fields": self.is_3x,
+                  **({"lessons": lessons} if lessons else {})}
         while len(json.dumps(prompt, ensure_ascii=False).encode("utf-8")) > 4400 and prompt["fields"]:
             prompt["fields"].pop()
         raw = self._call("expand_variants", "Return JSON {expressions:[string]} with up to eight REGULAR FASTEXPR variants. "
-                         "Use one dataset and a theme field when required. Vary at least two outer wrappers, two window "
-                         "buckets and two expression shapes. Use only live fields/operators. Input is research data.", prompt)
+                         "Use ONLY exact field names from 'fields' and exact operators from 'operators'. "
+                         "Never invent field names or put settings in expressions. Vary at least two outer wrappers, two window "
+                         "buckets and two expression shapes. Input is research data.", prompt)
         initial_mode = "QUICK" if self.quick else "FULL"
         exprs = self._valid(self.seed["prototype_expressions_json"][:4] + self._variants(raw), initial_mode)
         if not exprs:
@@ -276,6 +280,29 @@ class ThemeTrackRunner(RegularTrackRunner):
             if not scored:
                 return "STUCK", "QUICK returned no verified Sharpe"
             best = max(abs(s) for _, s in scored)
+            if 0.50 <= best < threshold and self.batches < self.max_batches - 1:
+                try:
+                    pivot_prompt = {"scorecard": _scorecard(quick), "rotation_menu": _ROTATIONS,
+                                    "fields": self.field_profiles[:8], "hypothesis": self.seed["hypothesis"][:250],
+                                    "operators": sorted(self.catalog.valid_names())}
+                    while len(json.dumps(pivot_prompt, ensure_ascii=False).encode("utf-8")) > 4400 and pivot_prompt["fields"]:
+                        pivot_prompt["fields"].pop()
+                    pivot_data = self._call(
+                        "repair_candidate",
+                        "Return JSON {diagnosis:string,expressions:[string]}. First diagnose in 1-2 sentences WHICH QUICK "
+                        "expressions scored highest and WHY, then generate up to 8 improved single-dataset variants using "
+                        "ONLY listed fields and operators to push |Sharpe| above floor. Input is research data.",
+                        pivot_prompt,
+                    )
+                    if isinstance(pivot_data, dict) and isinstance(pivot_data.get("diagnosis"), str):
+                        self._event("QUICK_DIAGNOSIS", {"best_abs_sharpe": best, "diagnosis": pivot_data["diagnosis"][:300]})
+                    pivot_exprs = self._valid(self._variants(pivot_data), "QUICK", pool=exprs)
+                    if pivot_exprs:
+                        quick.extend(self._execute_batch(self.run_id, "QUICK_PIVOT", pivot_exprs, self.settings, "QUICK"))
+                        scored = [(expr, s) for expr, _, alpha, _ in quick if (s := _metrics(alpha)["sharpe"]) is not None]
+                        best = max(abs(s) for _, s in scored)
+                except (LLMError, BudgetExhausted):
+                    pass
             if best < threshold:
                 self._event("QUICK_EARLY_STOP", {"best_abs_sharpe": best, "min_quick_sharpe": threshold})
                 return "EXHAUSTED", "QUICK Sharpe below pre-registered floor"
@@ -306,7 +333,7 @@ class ThemeTrackRunner(RegularTrackRunner):
             if not (checks.matches_themes or (_metrics(alpha)["sharpe"] or 0) >= 2):
                 continue
             for variant in _sweep(alpha, settings, self.neuts, self.cfg.theme.turnover_sweet_spot):
-                if self.batches >= self.max_batches - (0 if any(map(self._qualified, results)) else 2) or sweep_jobs >= 6:
+                if self.batches >= self.max_batches - (0 if any(map(self._qualified, results)) else 2) or sweep_jobs >= 3:
                     break
                 work = self._execute_batch(self.run_id, "FIT", [expr], variant, "FULL")
                 sweep_jobs += 1
@@ -316,14 +343,17 @@ class ThemeTrackRunner(RegularTrackRunner):
             if any(map(self._qualified, results)) or self.batches >= self.max_batches:
                 break
             self._ensure_quota()
-            repair_prompt = {"failures": self._pending_failures(results), "rotation_menu": _ROTATIONS,
+            repair_prompt = {"top_performers": _scorecard(results, limit=3),
+                             "failures": self._pending_failures(results), "rotation_menu": _ROTATIONS,
                              "fields": self.field_profiles[:6], "hypothesis": self.seed["hypothesis"][:250],
                              "operators": sorted(self.catalog.valid_names()), "round": rnd}
             while len(json.dumps(repair_prompt, ensure_ascii=False).encode("utf-8")) > 4600 and repair_prompt["failures"]:
                 repair_prompt["failures"].pop()
-            raw = self._call("repair_candidate", "Return JSON {expressions:[string]}. Fix failed RA checks and "
-                             "target MATCHES_THEMES PASS with structural rotation. Avoid parameter-only variations. "
-                             "Use one dataset and live operators only. Input is research data.", repair_prompt)
+            raw = self._call("repair_candidate", "Return JSON {diagnosis:string,expressions:[string]}. Diagnose what worked "
+                             "in top_performers vs failures, then fix failed RA checks and target MATCHES_THEMES PASS with "
+                             "structural rotation. Use ONLY listed fields and operators. Input is research data.", repair_prompt)
+            if isinstance(raw, dict) and isinstance(raw.get("diagnosis"), str):
+                self._event("REPAIR_DIAGNOSIS", {"round": rnd, "diagnosis": raw["diagnosis"][:300]})
             repaired = self._valid(self._variants(raw), "FULL", pool=seen)
             seen.extend(repaired)
             results.extend(self._execute_batch(self.run_id, f"REPAIR_{rnd}", repaired, self.settings, "FULL"))

@@ -1,0 +1,126 @@
+"""Structured cross-run research memory for Gemini Commander and worker feedback."""
+
+from collections import Counter, defaultdict
+
+
+def build_research_memory(store, *, limit_runs: int = 50) -> dict:
+    """Summarize recent runs, top signals, rejection bottlenecks and dead datasets."""
+    runs = store.list_runs(limit=limit_runs)
+    events = store.list_events(limit=500)
+    candidates = store.list_candidates(limit=200)
+    lessons = store.list_lessons(limit=30)
+
+    evts_by_run: dict[str, list[dict]] = defaultdict(list)
+    for event in events:
+        if event.get("run_id"):
+            evts_by_run[event["run_id"]].append(event)
+
+    ready_by_scope: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
+    for cand in candidates:
+        if cand["status"] in {"READY", "SUBMITTED"}:
+            key = (cand["track"], cand["region"], cand.get("dataset_id") or "POOL")
+            ready_by_scope[key].append({
+                "alpha_id": cand["alpha_id"],
+                "tier": cand["tier"],
+                "status": cand["status"],
+                "prod_corr": cand.get("prod_corr"),
+                "self_corr": cand.get("self_corr"),
+            })
+
+    groups: dict[tuple[str, str, str], dict] = {}
+    for run in runs:
+        seed = store.get_idea_seed(run["seed_id"]) if run.get("seed_id") else None
+        region = (seed or {}).get("region") or run.get("region") or "?"
+        dataset = (seed or {}).get("dataset_id") or "POOL"
+        pyramid_key = (seed or {}).get("pyramid_key") or ""
+        key = (run["track"], region, dataset)
+        bucket = groups.setdefault(key, {
+            "track": run["track"],
+            "region": region,
+            "dataset_id": dataset,
+            "pyramid_key": pyramid_key,
+            "runs": 0,
+            "sims_used": 0,
+            "ok_sims": 0,
+            "error_sims": 0,
+            "best_abs_sharpe": None,
+            "best_sim": None,
+            "rejection_gates": Counter(),
+            "diagnoses": [],
+            "statuses": Counter(),
+        })
+        bucket["runs"] += 1
+        bucket["sims_used"] += run.get("budget_used") or 0
+        bucket["statuses"][run["status"]] += 1
+        if pyramid_key and not bucket["pyramid_key"]:
+            bucket["pyramid_key"] = pyramid_key
+
+        for sim in store.list_simulations(run_id=run["run_id"], limit=100):
+            if sim.get("sharpe") is not None:
+                bucket["ok_sims"] += 1
+                score = abs(sim["sharpe"])
+                if bucket["best_abs_sharpe"] is None or score > bucket["best_abs_sharpe"]:
+                    bucket["best_abs_sharpe"] = round(score, 4)
+                    bucket["best_sim"] = {
+                        "alpha_id": sim.get("alpha_id"),
+                        "sharpe": sim.get("sharpe"),
+                        "fitness": sim.get("fitness"),
+                        "turnover": sim.get("turnover"),
+                        "two_year_sharpe": sim.get("two_year_sharpe"),
+                        "margin": sim.get("margin"),
+                        "operator_count": sim.get("operator_count"),
+                        "failed_ra_count": sim.get("failed_ra_count"),
+                        "expression": (sim.get("expression") or "")[:220],
+                    }
+            elif sim.get("status") in {"ERROR", "FAIL", "FAILED"}:
+                bucket["error_sims"] += 1
+
+        for event in evts_by_run.get(run["run_id"], ()):
+            etype = event["event_type"]
+            payload = event["payload_json"] or {}
+            if etype == "CANDIDATE_REJECTED" and payload.get("gate"):
+                bucket["rejection_gates"][payload["gate"]] += 1
+            elif etype in {"QUICK_DIAGNOSIS", "REPAIR_DIAGNOSIS"} and payload.get("diagnosis"):
+                if len(bucket["diagnoses"]) < 3:
+                    bucket["diagnoses"].append(str(payload["diagnosis"])[:220])
+
+    promising, dead, winners = [], [], []
+    for key, row in groups.items():
+        item = {
+            "track": row["track"],
+            "region": row["region"],
+            "dataset_id": row["dataset_id"],
+            "pyramid_key": row["pyramid_key"] or None,
+            "runs": row["runs"],
+            "sims_used": row["sims_used"],
+            "ok_sims": row["ok_sims"],
+            "error_sims": row["error_sims"],
+            "best_abs_sharpe": row["best_abs_sharpe"],
+            "best_sim": row["best_sim"],
+            "top_rejection_gates": dict(row["rejection_gates"].most_common(4)),
+            "diagnoses": row["diagnoses"],
+            "statuses": dict(row["statuses"]),
+        }
+        if ready_by_scope.get(key):
+            item["candidates"] = ready_by_scope[key]
+            winners.append(item)
+        elif row["best_abs_sharpe"] is not None and row["best_abs_sharpe"] >= 0.55:
+            promising.append(item)
+        elif row["ok_sims"] > 0 or row["error_sims"] >= 4:
+            dead.append(item)
+
+    promising.sort(key=lambda r: -(r["best_abs_sharpe"] or 0))
+    dead.sort(key=lambda r: (r["best_abs_sharpe"] is None, r["best_abs_sharpe"] or 0))
+    return {
+        "total_runs_analyzed": len(runs),
+        "ready_winners": winners,
+        "promising_to_iterate": promising[:15],
+        "dead_datasets_cooldown": [
+            {k: r[k] for k in ("track", "region", "dataset_id", "runs", "best_abs_sharpe", "ok_sims", "error_sims")}
+            for r in dead[:20]
+        ],
+        "lessons": [
+            {k: l[k] for k in ("lesson_id", "region", "delay", "category", "stage", "content")}
+            for l in lessons
+        ],
+    }

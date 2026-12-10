@@ -20,6 +20,7 @@ from ..gates.correlation import ProdCorrRateLimiter
 from ..gates.webdata_prior import diagnose_dataset
 from .account_ops import collect_account_ops
 from .daily_brief import collect_daily_brief, list_active_themes, pyramid_targets, replenishment_tickets, save_daily_report
+from .research_memory import build_research_memory
 from .genius_rank import (DISCLAIMER, analyze_cached_ranking, current_ny_season, fetch_genius_board,
                           identity_key, ny_now, parse_what_if, read_cached_genius_board, season_date)
 
@@ -192,6 +193,9 @@ class ControlService:
     def account_ops(self):
         with self.read_brain() as brain:
             return collect_account_ops(brain)
+
+    def research_memory(self, limit_runs: int = 50):
+        return build_research_memory(self.store, limit_runs=limit_runs)
 
     def list_themes(self):
         with self.read_brain() as brain:

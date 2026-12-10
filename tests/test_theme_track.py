@@ -111,7 +111,7 @@ class Router:
         if role == "expand_variants":
             data = {"expressions": self.candidates}
         elif role == "repair_candidate":
-            data = {"expressions": next(self.repairs)}
+            data = {"diagnosis": "Pivot to smoother cross-sectional transform", "expressions": next(self.repairs)}
         else:
             data = {"idea": "Signal", "data_rationale": "Live field", "operator_rationale": "Smooth and rank"}
         return SimpleNamespace(data=data, model="mock", provider="mock", input_tokens=10, output_tokens=5,
@@ -153,9 +153,19 @@ def test_quick_negates_promotes_and_tags_after_all_gates(tmp_path):
 
 
 def test_quick_early_stop_never_spends_full(tmp_path):
-    runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick_sharpe=0.9))
+    runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick_sharpe=0.35))
     assert runner.run_seed(seed, sleep_fn=lambda _: None)["status"] == "EXHAUSTED"
     assert len(brain.submissions) == 1 and not brain.audit
+    assert store.list_events(event_type="QUICK_EARLY_STOP")[0]["payload_json"]["best_abs_sharpe"] == 0.35
+    notify.send_card.assert_not_called()
+
+
+def test_quick_grey_zone_runs_diagnostic_pivot(tmp_path):
+    runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick_sharpe=0.9))
+    assert runner.run_seed(seed, sleep_fn=lambda _: None)["status"] == "EXHAUSTED"
+    assert len(brain.submissions) == 2 and not brain.audit
+    assert store.list_events(event_type="QUICK_DIAGNOSIS")
+    assert router.roles == ["expand_variants", "repair_candidate"]
     assert store.list_events(event_type="QUICK_EARLY_STOP")[0]["payload_json"]["best_abs_sharpe"] == 0.9
     notify.send_card.assert_not_called()
 
@@ -163,12 +173,11 @@ def test_quick_early_stop_never_spends_full(tmp_path):
 def test_fit_optimizer_is_deterministic_and_bounded(tmp_path):
     runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick=False, turnover=0.22, fitness=1.8))
     out = runner.run_seed(seed, sleep_fn=lambda _: None)
-    assert out["status"] == "STUCK" and len(brain.submissions) == 6
+    assert out["status"] == "STUCK" and len(brain.submissions) == 4
     assert all(mode is None for _, _, mode in brain.submissions)
-    assert [settings["decay"] for _, settings, _ in brain.submissions[:5]] == [0, 2, 4, 8, 12]
-    assert brain.submissions[-1][1]["neutralization"] == "INDUSTRY"
+    assert [settings["decay"] for _, settings, _ in brain.submissions] == [0, 2, 4, 8]
     assert router.roles == ["expand_variants"] and not brain.audit
-    assert len(store.list_simulations(out["run_id"])) == 6
+    assert len(store.list_simulations(out["run_id"])) == 4
 
 
 @pytest.mark.parametrize("gate", ["FAIL", "WARNING", "PENDING"])

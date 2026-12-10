@@ -6,6 +6,7 @@ import os
 import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from threading import Lock
 from time import monotonic, sleep as _default_sleep
 
 import httpx
@@ -97,12 +98,17 @@ class LLMRouter:
         self, config: ModelsConfig, *, client: httpx.Client | None = None,
         on_fallback: Callable[[dict], None] | None = None,
         sleep_fn: Callable[[float], None] = _default_sleep,
+        circuit_state: dict[tuple[str, str], float] | None = None,
+        circuit_cooldown_seconds: float = 300.0,
     ):
         self.config = config
         self._owns_client = client is None
         self._client = httpx.Client(trust_env=False) if client is None else client
         self._on_fallback = on_fallback
         self._sleep = sleep_fn
+        self._circuit = {} if circuit_state is None else circuit_state
+        self._circuit_lock = Lock()
+        self._circuit_cooldown = max(0.0, float(circuit_cooldown_seconds))
 
     def __enter__(self):
         return self
@@ -190,6 +196,13 @@ class LLMRouter:
         max_tries = role_cfg.max_retries_per_model
         base_backoff = role_cfg.retry_backoff_seconds
         for index, candidate in enumerate(candidates):
+            key = (candidate.provider, candidate.model)
+            now = monotonic()
+            with self._circuit_lock:
+                open_until = self._circuit.get(key, 0.0)
+            if self._circuit_cooldown > 0 and open_until > now and index + 1 < len(candidates):
+                attempts.append(LLMAttempt(candidate.provider, candidate.model, "circuit_open", "Recent upstream failure"))
+                continue
             last_exc: _Failure | None = None
             for try_idx in range(max_tries):
                 try:
@@ -222,10 +235,15 @@ class LLMRouter:
                             self._sleep(delay)
                         continue
                     break
+                with self._circuit_lock:
+                    self._circuit.pop(key, None)
                 return LLMJsonResult(
                     data, raw, candidate.model, candidate.provider, index, *usage,
                     round((monotonic() - started) * 1000),
                 )
+            if last_exc is not None and self._circuit_cooldown > 0 and last_exc.status not in {"malformed_json", "malformed_envelope"}:
+                with self._circuit_lock:
+                    self._circuit[key] = monotonic() + self._circuit_cooldown
             if last_exc is not None and index + 1 < len(candidates):
                 next_model = candidates[index + 1]
                 event = {

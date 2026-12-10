@@ -1,5 +1,6 @@
 """Single workspace worker with hot configuration and a durable CAPTCHA stop."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from math import isfinite
@@ -45,6 +46,7 @@ class AutoforgeWorker:
         self.notifier_factory, self.sleep = notifier_factory, sleep_fn
         self.config = self.root / "config"
         self.pnl = LocalOSPoolCache(self.data / "pnl_cache")
+        self._llm_circuit: dict[tuple[str, str], float] = {}
 
     @contextmanager
     def _lease(self):
@@ -163,8 +165,12 @@ class AutoforgeWorker:
         try:
             with ExitStack() as scopes:
                 brain = scopes.enter_context(self.brain_factory(data_dir=self.data))
-                router = None if selected == "super_alpha" else scopes.enter_context(self.router_factory(
-                    models, on_fallback=lambda data: self.store.log_event("LLM_FALLBACK", data, level="WARNING")))
+                router_kwargs = {"on_fallback": lambda data: self.store.log_event("LLM_FALLBACK", data, level="WARNING")}
+                if self.router_factory is LLMRouter:
+                    router_kwargs["circuit_state"] = self._llm_circuit
+                router = None if selected == "super_alpha" else scopes.enter_context(
+                    self.router_factory(models, **router_kwargs)
+                )
                 args = (self.store, brain, router, tracks, notifier, self.pnl)
                 if selected == "theme":
                     runner = ThemeTrackRunner(*args, plan=plan, root_dir=self.root, budget_limit=self._limit,
@@ -191,14 +197,53 @@ class AutoforgeWorker:
         if not isfinite(poll_interval) or poll_interval <= 0:
             raise ValueError("Worker poll interval must be positive and finite")
         with self._lease():
-            while self.store.get_runtime_status() != "STOPPED":
-                try:
-                    result = self._cycle()
-                    if result["status"] == "STOPPED":
+            tracks_cfg = load_tracks_config(self.config / "tracks.json")
+            max_workers = max(1, min(2, tracks_cfg.max_concurrent_multisim))
+            active = set()
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                while self.store.get_runtime_status() != "STOPPED":
+                    backoff = False
+                    done = {f for f in active if f.done()}
+                    for fut in done:
+                        active.remove(fut)
+                        try:
+                            res = fut.result()
+                            if isinstance(res, dict) and res.get("status") in {
+                                "IDLE", "BUDGET_EXHAUSTED", "WAITING_REMOTE", "PAUSED", "PAUSED_CAPTCHA", "STOPPED"
+                            }:
+                                backoff = True
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")
+                            backoff = True
+                    state = self.store.get_runtime_status()
+                    if state == "STOPPED":
                         break
-                    # Work runs sequentially, within the configured two-job ceiling.
-                    if result.get("run_id"):
+                    if state != "RUNNING":
+                        self.store.set_runtime_kv("worker_heartbeat", datetime.now(timezone.utc).isoformat())
+                        self.sleep(poll_interval)
                         continue
-                except (OSError, ValueError, RuntimeError) as exc:
-                    self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")
-                self.sleep(poll_interval)
+                    if backoff:
+                        self.sleep(poll_interval)
+                        continue
+                    spawned = False
+                    while len(active) < max_workers and self.store.get_runtime_status() == "RUNNING":
+                        if not self.store.list_idea_seeds("PENDING", limit=1):
+                            if not active:
+                                try:
+                                    res = self._cycle()
+                                    if res["status"] == "STOPPED":
+                                        return
+                                except (OSError, ValueError, RuntimeError) as exc:
+                                    self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")
+                            break
+                        active.add(pool.submit(self._cycle))
+                        spawned = True
+                        # Small stagger prevents simultaneous seed claim collisions on SQLite.
+                        self.sleep(min(0.25, poll_interval))
+                    if not spawned:
+                        self.sleep(min(poll_interval, 3.0) if active else poll_interval)
+                for fut in active:
+                    try:
+                        fut.result()
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")

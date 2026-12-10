@@ -47,6 +47,26 @@ def _metrics(alpha):
     return {key: number(is_metrics.get(key)) for key in _METRICS}
 
 
+def _scorecard(results, *, limit=6):
+    ranked = sorted(results, key=lambda r: -(abs(_metrics(r[2])["sharpe"] or 0)))
+    rows = []
+    for expr, _, alpha, checks in ranked[:limit]:
+        m = _metrics(alpha)
+        rows.append({
+            "expr": expr[:150],
+            "sharpe": m["sharpe"],
+            "fitness": m["fitness"],
+            "turnover": m["turnover"],
+            "2y_sharpe": checks.two_year_sharpe,
+            "ops": checks.operator_count,
+        })
+    return rows
+
+
+def _regional_lessons(store, region, *, limit=4):
+    return [row["content"][:180] for row in store.list_lessons(region=region, limit=limit)]
+
+
 class GuardedOSClient:
     def __init__(self, runner):
         self.runner = runner
