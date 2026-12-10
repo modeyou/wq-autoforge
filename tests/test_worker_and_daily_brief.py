@@ -44,7 +44,8 @@ def test_atomic_seed_queue_and_daily_cap(root):
     assert store.get_daily_sim_count("2026-10-23") == 0
 
 
-def test_worker_hot_budget_and_low_ammo_once(root):
+def test_worker_hot_budget_and_low_ammo_once(root, monkeypatch):
+    monkeypatch.setattr("wq_autoforge.engine.worker.CommanderRefiller.maybe_refill", Mock())
     brain, router, notify = Mock(), Mock(), Mock()
     worker = AutoforgeWorker(root, brain_factory=brain, router_factory=router, notifier_factory=lambda _: notify)
     assert worker.run_once()["status"] == "IDLE"
@@ -98,7 +99,8 @@ def test_worker_idle_pause_and_stop(root):
     factory.assert_not_called()
 
 
-def test_restarting_waits_for_known_remote_batch_before_claim(root):
+def test_restarting_waits_for_known_remote_batch_before_claim(root, monkeypatch):
+    monkeypatch.setattr("wq_autoforge.engine.worker.CommanderRefiller.maybe_refill", Mock())
     brain, notify = Mock(), Mock()
     brain.check_simulation.side_effect = [{"status": "IN_PROGRESS"}, {"status": "COMPLETE"}]
     worker = AutoforgeWorker(root, brain_factory=lambda **_: nullcontext(brain), notifier_factory=lambda _: notify)

@@ -424,10 +424,10 @@ class AutoforgeStore:
 
     def record_lesson_with_promotion(
         self, lesson_id: str, *, region: str, delay: int, category: str,
-        field_type: str, content: str, evidence_runs: Iterable[str],
+        field_type: str, content: str, evidence_runs: Iterable[str], allow_unevidenced: bool = False,
     ) -> str:
         runs = set(evidence_runs)
-        if not runs or any(not isinstance(run, str) or not run.strip() for run in runs):
+        if (not runs and not allow_unevidenced) or any(not isinstance(run, str) or not run.strip() for run in runs):
             raise ValueError("Lessons require at least one independent run ID")
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")

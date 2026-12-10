@@ -1,0 +1,241 @@
+from contextlib import nullcontext
+from datetime import datetime, timedelta
+import json
+from subprocess import CompletedProcess
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+from pydantic import ValidationError
+
+from wq_autoforge.brain.client import CaptchaRequiredError
+from wq_autoforge.cli import main
+from wq_autoforge.config import CommanderRefillConfig, load_models_config, load_plan, load_tracks_config
+from wq_autoforge.db.store import AutoforgeStore
+from wq_autoforge.engine import refiller
+from wq_autoforge.engine.refiller import CommanderRefiller
+from wq_autoforge.engine.worker import AutoforgeWorker
+from wq_autoforge.filelock import file_lock
+from test_worker_and_daily_brief import root, seed
+
+
+@pytest.fixture
+def setup(root):
+    config = root / "config"
+    store = AutoforgeStore(root / "data" / "autoforge.sqlite")
+    return store, load_plan(config / "plan.json"), load_tracks_config(config / "tracks.json"), load_models_config(
+        config / "models.json")
+
+
+def _run(instance, config, **kwargs):
+    _, plan, tracks, models = config
+    return instance.maybe_refill(plan, tracks, models, **({"total_used": 0, "automatic_limit": 3000} | kwargs))
+
+
+def _mock_agent(monkeypatch):
+    monkeypatch.setattr(refiller.shutil, "which", lambda _: "agentapi.bat")
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "mock")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "mock")
+
+
+def _completed(code=0, stdout="", stderr=""):
+    return CompletedProcess([], code, stdout=stdout, stderr=stderr)
+
+
+def test_guardrails_lock_and_ny_daily_reset(root, setup, monkeypatch):
+    store, plan, *_ = setup
+    now = datetime(2026, 12, 10, 23, 59)
+    monkeypatch.setattr(refiller, "ny_now", lambda: now)
+    runner = Mock()
+    instance = CommanderRefiller(root, store, subprocess_runner=runner)
+    assert plan.commander_refill == CommanderRefillConfig()
+    with pytest.raises(ValidationError, match="must not repeat"):
+        CommanderRefillConfig(backends=["antigravity_gemini"] * 2)
+    with pytest.raises(ValueError, match="Invalid commander"):
+        _run(instance, setup, backend_override="unknown")
+    assert _run(instance, setup, total_used=3000)["reason"] == "budget_exhausted"
+    for status, reason in [("PAUSED", "worker_not_running"), ("STOPPED", "worker_not_running"),
+                           ("PAUSED_CAPTCHA", "paused_captcha")]:
+        store.set_runtime_status(status)
+        assert _run(instance, setup)["reason"] == reason
+        if status != "PAUSED":
+            assert _run(instance, setup, force=True)["reason"] == reason
+    store.set_runtime_status("RUNNING", confirm_captcha_resolved=True)
+    plan.commander_refill.enabled = False
+    assert _run(instance, setup)["reason"] == "disabled"
+    plan.commander_refill.enabled = True
+    with file_lock(root / "data" / ".refill.lock"):
+        assert _run(instance, setup)["reason"] == "in_progress"
+    for n in range(3):
+        seed(store, str(n))
+    assert _run(instance, setup) == {"status": "SKIPPED", "reason": "sufficient_ammo", "pending_total": 3}
+    store.update_seed_status("0", "CANCELLED")
+    store.set_runtime_kv("refill_last_at", refiller.time.time())
+    assert _run(instance, setup)["reason"] == "cooldown"
+    store.set_runtime_kv("refill_last_at", refiller.time.time() - 4000)
+    store.set_runtime_kv("refill_daily_counts", {"2026-12-10": 8})
+    assert _run(instance, setup)["reason"] == "daily_cap_reached"
+    assert instance.status_snapshot(store, plan)["daily_count"] == 8
+    now += timedelta(minutes=1)
+    assert instance.status_snapshot(store, plan)["daily_count"] == 0
+    runner.assert_not_called()
+
+
+@pytest.mark.parametrize("existing_state,expected_commands,expected_status,reused", [
+    (None, ["new-conversation"], "TRIGGERED", False),
+    ('{"archived":false}', ["get-conversation-metadata", "send-message"], "TRIGGERED", True),
+    ('{"archived":true}', ["get-conversation-metadata", "new-conversation"], "TRIGGERED", False),
+    ("RUN_STATE_RUNNING", ["get-conversation-metadata"], "IN_PROGRESS", None),
+])
+def test_antigravity_session_reuse(root, setup, monkeypatch, existing_state, expected_commands, expected_status, reused):
+    _mock_agent(monkeypatch)
+    store, plan, *_ = setup
+    plan.commander_refill.antigravity_model = "flash"
+    old_id, new_id = str(uuid4()), str(uuid4())
+    if existing_state:
+        store.set_runtime_kv("refill_antigravity_conv_id", old_id)
+    runner = Mock(side_effect=lambda args, **kwargs: (
+        _completed(stdout=existing_state) if args[1] == "get-conversation-metadata" else _completed(stderr=new_id)
+    ))
+    brain = Mock(side_effect=AssertionError("no BRAIN reads"))
+    instance = CommanderRefiller(root, store, subprocess_runner=runner, brain_factory=brain)
+    result = _run(instance, setup)
+    assert result["status"] == expected_status and result["model"] == "flash"
+    assert result["conversation_id"] == (new_id if "new-conversation" in expected_commands else old_id)
+    assert [c.args[0][1] for c in runner.call_args_list] == expected_commands
+    status = instance.status_snapshot(store, plan)
+    if expected_status == "TRIGGERED":
+        assert result["reused"] is reused and status["last_refill"] == result and status["daily_count"] == 1
+        assert _run(instance, setup)["reason"] == "cooldown"
+        args = runner.call_args.args[0]
+        assert "--model=flash" in args and "research-memory --limit-runs 40" in args[-1]
+        assert "add-seeds-file" in args[-1] and "Never submit any alpha" in args[-1]
+    else:
+        assert status["daily_count"] == 0 and status["last_refill"] is None
+    brain.assert_not_called()
+
+
+def _proposal(dataset, *, track="theme", expr="rank(signal)"):
+    return {"track": track, "region": "USA", "universe": "TOP1000", "dataset_id": dataset,
+            "hypothesis": "signal hypothesis", "prototype_expressions": [expr], "priority": 90}
+
+
+def _fake_scout(data):
+    brain, router = Mock(), Mock()
+    brain.get_themes.return_value = [
+        {"id": "theme_low", "name": "USA/D1 TOP500", "multiplier": 1.5},
+        {"id": "theme_high", "name": "USA/D1 TOP1000", "multiplier": 3.0},
+        {"id": "theme_mid", "name": "USA/D1 TOP3000", "multiplier": 2.0},
+    ]
+    brain.get_datafields.return_value = {"results": [
+        {"dataset": {"id": "dead"}, "id": "dead_field", "type": "MATRIX", "alphaCount": 0},
+        {"dataset": {"id": "fresh"}, "id": "other", "type": "MATRIX", "alphaCount": 9},
+        {"dataset": {"id": "fresh"}, "id": "signal", "type": "MATRIX", "alphaCount": 1},
+    ]}
+    cell = {"region": "USA", "category": "model", "delay": 1}
+    brain.get_pyramid_alphas.return_value = {"pyramids": [cell | {"alphaCount": 1}]}
+    brain.get_pyramid_multipliers.return_value = {"pyramids": [cell | {"multiplier": 2}]}
+    brain.get_datasets.return_value = {"results": [{"id": "pyramid_fresh", "alphaCount": 2}]}
+    brain.get_operators.return_value = [
+        {"name": name, "scope": ["REGULAR"], "level": "ALL", "definition": f"{name}(x)"}
+        for name in ("rank", "reverse")
+    ]
+    router.call_json.return_value = Mock(data=data, model="mock-scout")
+    return brain, router
+
+
+def test_gpt_fallback_scouting_preflight_and_evidence(root, setup, monkeypatch):
+    _mock_agent(monkeypatch)
+    store, _, tracks, _ = setup
+    tracks.pyramid.banned_operators.append("reverse")
+    seed(store, "pending")
+    memory = dict(dead_datasets_cooldown=[{"region": "USA", "dataset_id": "dead"}],
+                  promising_to_iterate=[{"best_sim": {"sharpe": 1.0}, "diagnoses": ["a", "b", "c"]}],
+                  lessons=[{"content": "主题" * 4000}] * 8)
+    monkeypatch.setattr(refiller, "build_research_memory", lambda *a, **kw: memory)
+    brain, router = _fake_scout({"seeds": [
+        {},
+        _proposal("sample"),
+        _proposal("dead"),
+        _proposal("broken", expr="rank("),
+        _proposal("banned", track="pyramid", expr="reverse(signal)"),
+        _proposal("fresh") | {"prototype_expressions": ["rank(", "rank( signal )"]},
+        _proposal("fresh"),
+        _proposal("pyramid_fresh", track="pyramid"),
+    ], "lessons": [{"id": "lesson", "region": "USA", "category": "model", "content": "Use low-usage fields"}]})
+    runner = Mock(return_value=_completed(2, stderr="raw subprocess output"))
+    instance = CommanderRefiller(root, store, subprocess_runner=runner, brain_factory=lambda **_: nullcontext(brain),
+                                 router_factory=lambda *_, **__: nullcontext(router))
+    result = _run(instance, setup)
+    assert (result["status"], result["added"], result["rejected"]) == ("REPLENISHED", 2, 6)
+    role, _, prompt = router.call_json.call_args.args
+    assert role == "commander_scout" and len(prompt.encode("utf-8")) <= 14_000
+    packet = json.loads(prompt)
+    assert [t["id"] for t in packet["active_themes"]] == ["theme_high", "theme_mid"]
+    assert packet["theme_blue_ocean_datasets"][0]["fields"][0]["id"] == "signal"
+    assert packet["pyramid_target_datasets"][0]["dataset_id"] == "pyramid_fresh"
+    assert packet["promising_to_iterate"][0]["diagnoses"] == ["a", "b"]
+    assert packet["dead_datasets_cooldown"] == [["USA", "dead"]]
+    first, second = [store.get_idea_seed(sid) for sid in result["seed_ids"]]
+    assert first["prototype_expressions_json"] == ["rank(signal)"] and second["track"] == "pyramid"
+    assert first["priority"] == 65 and first["created_by"] == "refiller:mock-scout"
+    assert store.get_lesson("lesson")["stage"] == "hypothesis"
+    assert store.get_lesson("lesson")["evidence_runs_json"] == []
+    assert store.list_events(event_type="COMMANDER_REFILL_FALLBACK")[0]["payload_json"]["reason"] == "agentapi_exit_2"
+    assert store.list_events(event_type="COMMANDER_REFILL_TRIGGERED")[0]["payload_json"]["plan_version"]
+
+
+def test_override_legacy_role_and_zero_valid_response(root, setup):
+    store, plan, _, models = setup
+    plan.commander_refill.backends = ["antigravity_gemini"]
+    models.roles.pop("commander_scout")
+    brain, router = _fake_scout({"seeds": [_proposal("bad", expr="unknown(signal)")]})
+    runner = Mock(side_effect=AssertionError("override should only try GPT"))
+    instance = CommanderRefiller(root, store, subprocess_runner=runner, brain_factory=lambda **_: nullcontext(brain),
+                                 router_factory=lambda *_, **__: nullcontext(router))
+    result = _run(instance, setup, backend_override="llm_router_gpt")
+    assert result == {"status": "FAILED", "errors": [{"backend": "llm_router_gpt",
+                                                      "reason": "gpt_produced_zero_valid_seeds"}]}
+    assert router.call_json.call_args.args[0] == "expand_variants"
+    assert instance.status_snapshot(store, plan)["last_refill"] == result
+    assert instance.status_snapshot(store, plan)["daily_count"] == 0
+    assert store.list_events(event_type="COMMANDER_REFILL_FAILED")
+    runner.assert_not_called()
+
+
+def test_worker_refills_then_claims_in_same_cycle(root, setup, monkeypatch):
+    store, plan, *_ = setup
+    plan.commander_refill.backends = ["llm_router_gpt"]
+    (root / "config" / "plan.json").write_text(plan.model_dump_json(), encoding="utf-8")
+    brain, router = _fake_scout({"seeds": [_proposal("fresh")]})
+    run_seed = Mock(return_value={"status": "DONE"})
+    monkeypatch.setattr("wq_autoforge.engine.worker.ThemeTrackRunner", Mock(return_value=Mock(run_seed=run_seed)))
+    worker = AutoforgeWorker(root, store=store, brain_factory=lambda **_: nullcontext(brain),
+                             router_factory=lambda *_, **__: nullcontext(router), notifier_factory=lambda _: None)
+    assert worker.run_once() == {"status": "DONE"}
+    claimed = run_seed.call_args.args[0]
+    assert claimed["dataset_id"] == "fresh" and claimed["status"] == "RUNNING"
+
+
+def test_worker_pauses_immediately_on_scout_captcha(root, setup, monkeypatch):
+    store, plan, *_ = setup
+    plan.commander_refill.backends = ["llm_router_gpt", "antigravity_gemini"]
+    (root / "config" / "plan.json").write_text(plan.model_dump_json(), encoding="utf-8")
+    brain, router_factory = Mock(), Mock()
+    brain.get_themes.side_effect = CaptchaRequiredError()
+    worker = AutoforgeWorker(root, store=store, brain_factory=lambda **_: nullcontext(brain),
+                             router_factory=router_factory, notifier_factory=lambda _: None)
+    subprocess_runner = worker.refiller.subprocess_runner = Mock()
+    assert worker.run_once() == {"status": "PAUSED_CAPTCHA"}
+    assert store.get_runtime_status() == "PAUSED_CAPTCHA"
+    assert store.list_events(event_type="BRAIN_CAPTCHA")
+    router_factory.assert_not_called()
+    subprocess_runner.assert_not_called()
+
+
+def test_cli_refill_flags_and_json(monkeypatch, capsys):
+    trigger = Mock(return_value={"status": "REPLENISHED", "added": 2})
+    monkeypatch.setattr("wq_autoforge.ops.control.ControlService", Mock(return_value=Mock(trigger_refill=trigger)))
+    main(["refill-now", "--backend", "llm_router_gpt", "--force"])
+    trigger.assert_called_once_with(backend="llm_router_gpt", force=True)
+    assert json.loads(capsys.readouterr().out)["added"] == 2

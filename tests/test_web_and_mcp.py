@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
+from wq_autoforge.brain.client import CaptchaRequiredError
 from wq_autoforge.mcp_bridge.server import create_server
 from wq_autoforge.ops.control import ControlService
 from wq_autoforge.web.app import create_app, serve
@@ -48,6 +49,41 @@ def test_web_overview_status_and_plan(web):
     assert client.get("/", headers={"Host": "other.invalid"}).status_code == 400
     with pytest.raises(ValueError):
         serve(host="0.0.0.0")
+
+
+def test_refill_plan_hot_reload_and_same_origin_control(web, monkeypatch):
+    client, svc, _, factory = web
+    path = "/api/control/refill"
+    assert "自动补弹（路线 B）" in client.get("/").text
+    initial = client.get("/api/overview").json()["commander_refill_status"]
+    assert initial["enabled"] and initial["daily_count"] == 0
+    assert client.post("/api/control/plan", json={"commander_refill": {"backends": []}}).status_code == 422
+    update = {"enabled": False, "backends": ["llm_router_gpt", "antigravity_gemini"], "min_pending_total": 4,
+              "antigravity_model": "flash", "reuse_conversation": False}
+    res = client.post("/api/control/plan", json={"commander_refill": update})
+    assert res.is_success
+    assert update.items() <= client.get("/api/overview").json()["commander_refill_status"].items()
+    assert client.post(path, json={"force": False}).json()["reason"] == "disabled"
+    factory.assert_not_called()
+
+    invoke = Mock(return_value={"status": "REPLENISHED", "added": 2})
+    monkeypatch.setattr("wq_autoforge.ops.control.CommanderRefiller.maybe_refill", invoke)
+    assert client.post(path, json={"backend": "unknown"}).status_code == 422
+    assert client.post(path, json={}, headers={"Origin": "https://other.invalid"}).status_code == 403
+    assert client.post(path, json={}, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert client.post(path, data={}).status_code == 403
+    invoke.assert_not_called()
+    response = client.post(path, json={"backend": "llm_router_gpt"}, headers={"Origin": "http://testserver"})
+    assert response.json() == {"status": "REPLENISHED", "added": 2}
+    assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
+    assert invoke.call_args.args[0].commander_refill.antigravity_model == "flash"
+    assert invoke.call_args.kwargs == {"backend_override": "llm_router_gpt", "force": True,
+                                       "total_used": 0, "automatic_limit": 3000}
+    invoke.side_effect = CaptchaRequiredError()
+    assert client.post(path, json={}).status_code == 409
+    assert svc.store.get_runtime_status() == "PAUSED_CAPTCHA"
+    assert client.post(path, json={}).status_code == 409
+    assert invoke.call_count == 2
 
 
 def test_web_seed_candidate_and_report_endpoints(web):

@@ -43,7 +43,7 @@ def _os_rows(region: str, count: int, *, delay: int = 1, prod_corr: float | None
 
 class FakeSuperBrain:
     def __init__(self, *, region="EUR", pool_count=22, sharpe=6.2, fitness=6.1, prod_corr=0.48,
-                 self_pnl_offset=3, fail_429_once=False, usa_zero_prod=False, yearly_404=False):
+                 self_pnl_offset=3, fail_429_once=False, usa_zero_prod=False, yearly_404=False, super_peer=False):
         self.region = region
         self.pool_count = pool_count
         self.sharpe = sharpe
@@ -53,6 +53,7 @@ class FakeSuperBrain:
         self.fail_429_once = fail_429_once
         self.usa_zero_prod = usa_zero_prod
         self.yearly_404 = yearly_404
+        self.super_peer = super_peer
         self.submissions = []
         self.tagged = []
         self._429_done = False
@@ -62,6 +63,8 @@ class FakeSuperBrain:
             return {"count": self.pool_count, "results": []}
         pc = 0.0 if self.usa_zero_prod else 0.45
         rows = _os_rows(self.region, self.pool_count, prod_corr=pc)
+        if self.super_peer:
+            rows.append({**rows[0], "id": "super_peer", "type": "SUPER"})
         return {"count": len(rows), "results": rows}
 
     def get_platform_setting_options(self):
@@ -128,6 +131,8 @@ class FakeSuperBrain:
         }
 
     def get_alpha_pnl(self, alpha_id):
+        if alpha_id == "super_peer":
+            return _daily_pnl(self.self_pnl_offset)
         if alpha_id.startswith("os_"):
             idx = int(alpha_id.rsplit("_", 1)[-1])
             return _daily_pnl(idx * 5 + 1)
@@ -191,10 +196,15 @@ def test_super_alpha_tier_36_qualifies_tags_and_handles_429_and_usa_rule(tmp_pat
     notifier = Mock()
     brain = FakeSuperBrain(
         region="USA", pool_count=22, sharpe=6.4, fitness=6.2, prod_corr=0.45,
-        self_pnl_offset=999, fail_429_once=True, yearly_404=True,
+        self_pnl_offset=1, fail_429_once=True, yearly_404=True,
     )
+    cache = LocalOSPoolCache(tmp_path / "pnl")
+    cache.sync_region = Mock(wraps=cache.sync_region)
+    # A fresh untyped cache already contains a perfectly correlated REGULAR component.
+    assert "os_USA_0" in cache.sync_region(brain, "USA")
+    cache.sync_region.reset_mock()
     runner = SuperAlphaTrackRunner(
-        store, brain, Mock(), load_tracks_config(), notifier, LocalOSPoolCache(tmp_path / "pnl"),
+        store, brain, Mock(), load_tracks_config(), notifier, cache,
     )
     seed = _seed(store, region="USA", universe="TOP3000")
     sleeps = []
@@ -206,6 +216,9 @@ def test_super_alpha_tier_36_qualifies_tags_and_handles_429_and_usa_rule(tmp_pat
     assert brain.submissions[0]["settings"]["decay"] == 0
     assert sleeps and sum(sleeps) >= 1.0
     cand = store.get_candidate("SA1")
+    assert cand["self_corr"] == 0.0
+    assert cache.sync_region.call_args.args[1] == "USA"
+    assert cache.sync_region.call_args.kwargs == {"alpha_type": "SUPER"}
     assert cand["tier"] == "36" and cand["props_tagged"] == 1 and cand["robustness_verdict"] == "UNAVAILABLE"
     assert brain.tagged[0][1]["color"] == "BLUE"
     assert "selection_description" in brain.tagged[0][1] and "combo_description" in brain.tagged[0][1]
@@ -215,8 +228,7 @@ def test_super_alpha_tier_36_qualifies_tags_and_handles_429_and_usa_rule(tmp_pat
 def test_super_alpha_crowded_pool_rejects_and_emits_ticket(tmp_path):
     store = AutoforgeStore(tmp_path / "test.sqlite")
     notifier = Mock()
-    # self_pnl_offset=1 matches os_EUR_0 exactly -> local SelfCorr = 1.0 >= 0.70
-    brain = FakeSuperBrain(region="EUR", pool_count=20, sharpe=5.5, fitness=5.3, prod_corr=0.45, self_pnl_offset=1)
+    brain = FakeSuperBrain(region="EUR", pool_count=20, sharpe=5.5, fitness=5.3, prod_corr=0.45, super_peer=True)
     runner = SuperAlphaTrackRunner(
         store, brain, Mock(), load_tracks_config(), notifier, LocalOSPoolCache(tmp_path / "pnl"),
     )
@@ -227,3 +239,35 @@ def test_super_alpha_crowded_pool_rejects_and_emits_ticket(tmp_path):
     assert len(tickets) == 1 and tickets[0]["payload_json"]["reason"] == "pool_crowded"
     rejected = store.list_events(event_type="CANDIDATE_REJECTED")
     assert rejected[0]["payload_json"]["gate"] == "self_corr"
+    assert rejected[0]["payload_json"]["value"] >= 0.70 and runner.crowded
+
+
+def test_super_alpha_empty_pool_does_not_mask_missing_candidate_pnl(tmp_path):
+    store = AutoforgeStore(tmp_path / "test.sqlite")
+    brain = FakeSuperBrain()
+    brain.get_alpha_pnl = Mock(return_value=[])
+    runner = SuperAlphaTrackRunner(
+        store, brain, Mock(), load_tracks_config(), Mock(), LocalOSPoolCache(tmp_path / "pnl"),
+    )
+    assert runner.run_seed(_seed(store), sleep_fn=lambda _: None)["candidates"] == []
+    assert store.list_events(event_type="CANDIDATE_REJECTED")[0]["payload_json"]["gate"] == "self_corr_unavailable"
+
+
+def test_os_cache_filters_type_region_stage_and_status(tmp_path):
+    brain = Mock()
+    regular = _os_rows("EUR", 1)[0]
+    super_alpha = {**regular, "id": "super", "type": "SUPER"}
+    rows = [regular, super_alpha, {**regular, "id": "legacy", "type": None},
+            {**super_alpha, "id": "other_region", "settings": {"region": "USA"}},
+            {**super_alpha, "id": "inactive", "status": "INACTIVE"},
+            {**super_alpha, "id": "in_sample", "stage": "IS"}]
+    rows[2].pop("type")
+    brain.get_user_alphas.return_value = {"count": len(rows), "results": rows}
+    brain.get_alpha_pnl.return_value = _daily_pnl()
+    cache = LocalOSPoolCache(tmp_path)
+    assert set(cache.sync_region(brain, "eur", alpha_type="SUPER")) == {"super"}
+    brain.get_alpha_pnl.assert_called_once_with("super")
+    assert set(cache.sync_region(brain, "EUR", alpha_type="REGULAR")) == {"os_EUR_0"}
+    assert set(cache.sync_region(brain, "EUR")) == {"os_EUR_0", "legacy", "super"}
+    with pytest.raises(ValueError, match="alpha type"):
+        cache.sync_region(brain, "EUR", alpha_type="WRONG")

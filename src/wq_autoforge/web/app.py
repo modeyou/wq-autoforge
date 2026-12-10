@@ -10,7 +10,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import ValidationError
 
 from ..brain.client import BrainError, CaptchaRequiredError
-from ..config import Config
+from ..config import Config, RefillBackend
 from ..ops.control import (CandidateStatusChange, ControlService, PlanPatch, SeedInput, SeedStatusChange, StatusChange)
 
 _HOST = "127.0.0.1"
@@ -18,6 +18,11 @@ _HOST = "127.0.0.1"
 
 class GeniusRefresh(Config):
     season: str = ""
+
+
+class RefillRequest(Config):
+    backend: RefillBackend | None = None
+    force: bool = True
 
 
 def serve(root_dir=Path("."), *, host=_HOST, port=8899):
@@ -84,6 +89,10 @@ def create_app(root_dir=Path("."), *, service=None):
     @app.post("/api/control/plan")
     def plan(change: PlanPatch):
         return svc.update_plan(change, source="web")
+
+    @app.post("/api/control/refill")
+    def refill(req: RefillRequest):
+        return svc.trigger_refill(backend=req.backend, force=req.force)
 
     @app.get("/api/seeds")
     def seeds(status: str | None = None, track: str | None = None, limit: int = Query(100, ge=1, le=500)):

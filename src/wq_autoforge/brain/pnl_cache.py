@@ -36,11 +36,15 @@ class LocalOSPoolCache:
     def __init__(self, cache_dir: Path):
         self.cache_dir = Path(cache_dir)
 
-    def sync_region(self, client, region: str, max_age_hours: float = 24) -> dict[str, dict[str, float]]:
+    def sync_region(self, client, region: str, max_age_hours: float = 24, *,
+                    alpha_type: str | None = None) -> dict[str, dict[str, float]]:
+        if alpha_type not in {None, "REGULAR", "SUPER"}:
+            raise ValueError("Invalid alpha type")
         region = region.upper()
         if not re.fullmatch(r"[A-Z0-9_]{2,16}", region):
             raise ValueError("Invalid region")
-        path = self.cache_dir / f"{region}_os_daily.json"
+        scope = region if alpha_type is None else f"{region}_{alpha_type}"
+        path = self.cache_dir / f"{scope}_os_daily.json"
         with file_lock(path.with_suffix(".lock")):
             try:
                 cached = json.loads(path.read_text(encoding="utf-8"))
@@ -57,6 +61,8 @@ class LocalOSPoolCache:
                 settings = row.get("settings") or {}
                 if (settings.get("region", region) != region or row.get("stage", "OS") != "OS"
                         or row.get("status", "ACTIVE") != "ACTIVE"):
+                    continue
+                if alpha_type is not None and row.get("type") != alpha_type:
                     continue
                 alpha = row.get("id")
                 if not isinstance(alpha, str) or not alpha or alpha in active:

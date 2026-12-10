@@ -4,15 +4,15 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal
-from uuid import uuid4
 from zipfile import BadZipFile
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field
 
-from ..brain.client import BrainClient, CaptchaRequiredError
+from ..brain.client import BrainClient, CaptchaReadGuard, CaptchaRequiredError
 from ..brain.pnl_cache import paginated
-from ..config import Config, PlanConfig, Track, load_plan, load_tracks_config
+from ..config import CommanderRefillConfig, Config, PlanConfig, Track, load_models_config, load_plan, load_tracks_config
 from ..db.store import AutoforgeStore
+from ..engine.refiller import CommanderRefiller
 from ..engine.scheduler import compute_budget_snapshot
 from ..engine.worker import notifier_for, pause_for_captcha
 from ..filelock import atomic_write_json, file_lock
@@ -21,41 +21,16 @@ from ..gates.webdata_prior import diagnose_dataset
 from .account_ops import collect_account_ops
 from .daily_brief import collect_daily_brief, list_active_themes, pyramid_targets, replenishment_tickets, save_daily_report
 from .research_memory import build_research_memory
+from .seed_input import SeedInput
 from .genius_rank import (DISCLAIMER, analyze_cached_ranking, current_ny_season, fetch_genius_board,
                           identity_key, ny_now, parse_what_if, read_cached_genius_board, season_date)
-
-Identifier = Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[A-Za-z0-9_.:-]{1,100}$")]
-Expression = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
-
-
-class SeedInput(Config):
-    track: Track = "theme"
-    region: Identifier
-    universe: Identifier
-    delay: Annotated[int, Field(ge=0, le=1)] = 1
-    dataset_id: Identifier | Literal[""] = ""
-    hypothesis: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
-    prototype_expressions: Annotated[list[Expression], Field(max_length=24)]
-    priority: Annotated[int, Field(ge=0, le=100)] = 80
-    theme_id: Identifier | Literal[""] = ""
-    pyramid_key: Identifier | Literal[""] = ""
-    stop_criteria: dict = Field(default_factory=dict)
-    notes: Annotated[str, Field(max_length=4000)] = ""
-
-    @model_validator(mode="after")
-    def validate_scope(self):
-        if self.track != "super_alpha" and not self.dataset_id:
-            raise ValueError("dataset_id is required for Theme and Pyramid")
-        if self.track == "super_alpha" and self.region.upper() == "ALL":
-            raise ValueError("SUPER does not support region=ALL")
-        return self
-
 
 class PlanPatch(Config):
     daily_sim_limit: Annotated[int, Field(ge=1, le=4000)] | None = None
     track_weights: dict | None = None
     active_focus: list[Track] | None = None
     notes: Annotated[str, Field(max_length=4000)] | None = None
+    commander_refill: CommanderRefillConfig | None = None
 
 
 class StatusChange(Config):
@@ -70,22 +45,6 @@ class SeedStatusChange(Config):
 
 class CandidateStatusChange(Config):
     status: Literal["READY", "SUBMITTED", "DISCARDED"]
-
-
-class _ReadGuard:
-    def __init__(self, store, brain):
-        self.store = store
-        self.brain = brain
-
-    def __getattr__(self, name):
-        method = getattr(self.brain, name)
-
-        def guarded(*args, **kwargs):
-            if self.store.get_runtime_status() == "PAUSED_CAPTCHA":
-                raise CaptchaRequiredError()
-            return method(*args, **kwargs)
-
-        return guarded
 
 
 class ControlService:
@@ -103,7 +62,7 @@ class ControlService:
             raise CaptchaRequiredError()
         try:
             with self.brain_factory(data_dir=self.data) as brain:
-                yield _ReadGuard(self.store, brain)
+                yield CaptchaReadGuard(self.store, brain)
         except CaptchaRequiredError:
             if self.store.get_runtime_status() != "PAUSED_CAPTCHA":
                 pause_for_captcha(self.store, self.notifier_factory(self.root))
@@ -132,9 +91,31 @@ class ControlService:
                 "pyramid_batch_counter": self.store.get_runtime_kv("pyramid_batch_counter", 0),
                 "latest_diversity_review": self.store.latest_diversity_review(),
                 "replenishment_tickets": replenishment_tickets(self.store),
+                "commander_refill_status": CommanderRefiller.status_snapshot(self.store, plan),
                 "track_weights": plan.track_weights, "prod_corr_cooldown_remaining": cooldown.remaining(),
                 "seed_counts": counts["seeds"], "candidate_counts": counts["candidates"],
                 "latest_plan": plan.model_dump(mode="json")}
+
+    def trigger_refill(self, *, backend: str | None = None, force: bool = True) -> dict:
+        if self.store.get_runtime_status() == "PAUSED_CAPTCHA":
+            raise CaptchaRequiredError()
+        plan = load_plan(self.config / "plan.json")
+        tracks = load_tracks_config(self.config / "tracks.json")
+        models = load_models_config(self.config / "models.json")
+        used = self.store.get_daily_sim_count(ny_now().date().isoformat())
+        limit = compute_budget_snapshot(tracks, plan, used, {})["automatic_total_limit"]
+        self.store.init_plan(plan.version, plan.model_dump(mode="json"))
+        refiller = CommanderRefiller(self.root, self.store, brain_factory=self.brain_factory)
+        try:
+            result = refiller.maybe_refill(plan, tracks, models, total_used=used, automatic_limit=limit,
+                                           backend_override=backend, force=force)
+        except CaptchaRequiredError:
+            if self.store.get_runtime_status() != "PAUSED_CAPTCHA":
+                pause_for_captcha(self.store, self.notifier_factory(self.root))
+            raise
+        if result.get("reason") == "paused_captcha":
+            raise CaptchaRequiredError()
+        return result
 
     def control_worker(self, change: StatusChange):
         self.store.set_runtime_status(change.status, confirm_captcha_resolved=change.confirm_captcha_resolved)
@@ -157,11 +138,7 @@ class ControlService:
         return payload
 
     def add_seed(self, seed: SeedInput, *, source):
-        fields = seed.model_dump(exclude={"prototype_expressions", "stop_criteria"})
-        seed_id = uuid4().hex
-        self.store.upsert_idea_seed(seed_id=seed_id, **fields, prototype_expressions_json=seed.prototype_expressions,
-                                    stop_criteria_json=seed.stop_criteria, created_by=source)
-        return self.store.get_idea_seed(seed_id)
+        return self.store.get_idea_seed(seed.enqueue(self.store, source=source))
 
     def mark_candidate(self, alpha_id, status):
         self.store.update_candidate_status(alpha_id, status)

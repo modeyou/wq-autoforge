@@ -295,9 +295,13 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
         try:
             pnl = self._brain("get_alpha_pnl", aid)
             daily = pnl_to_daily_returns(pnl)
+            if not daily:
+                return reject("self_corr_unavailable")
             if self.os_pool is None:
-                self.os_pool = self.pnl_cache.sync_region(GuardedOSClient(self), settings["region"])
-            own, _ = compute_local_self_correlation(daily, {p: v for p, v in self.os_pool.items() if p != aid})
+                self.os_pool = self.pnl_cache.sync_region(GuardedOSClient(self), settings["region"], alpha_type="SUPER")
+            own = 0.0
+            if self.os_pool:
+                own, _ = compute_local_self_correlation(daily, {p: v for p, v in self.os_pool.items() if p != aid})
         except BrainHTTPError as exc:
             if exc.status_code not in _UNAVAILABLE:
                 raise

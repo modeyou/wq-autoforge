@@ -1,0 +1,364 @@
+"""Replenish the seed queue with the configured Commander backend chain."""
+
+from collections import defaultdict
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+from typing import Annotated
+
+from pydantic import Field, StringConstraints, ValidationError
+
+from ..brain.client import BrainClient, CaptchaReadGuard, CaptchaRequiredError
+from ..config import Config, REFILL_BACKENDS
+from ..filelock import file_lock
+from ..gates.ast_corrector import correct_expression
+from ..gates.operators import OperatorCatalog
+from ..llm.router import LLMRouter
+from ..ops.daily_brief import _rows, list_active_themes, pyramid_targets
+from ..ops.genius_rank import current_ny_season, number, ny_now
+from ..ops.research_memory import build_research_memory
+from ..ops.seed_input import Identifier, SeedInput
+
+_UUID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
+_THEME_SCOPE = re.compile(r"\b([A-Z]{3})/D1\s+((?:TOP|MINVOL)[A-Z0-9]+)\b")
+_THEME_FALLBACKS = (("USA", "TOP3000"), ("USA", "TOP1000"))
+_REGION_UNIVERSES = {
+    "ASI": "MINVOL10M", "CHN": "TOP2000", "EUR": "TOP2500", "IND": "TOP500",
+    "JPN": "TOP1600", "KOR": "TOP500", "TWN": "TOP500", "HKG": "TOP500",
+}
+_PROMPT_LIMIT_BYTES = 14_000
+_SCOUT_SYSTEM = (
+    "Scout research seeds using the supplied BRAIN evidence. Return a JSON object with 'seeds' and optional "
+    "'lessons' arrays. Prefer verified, lightly used fields in active tracks and respect track weights. "
+    "Do not reuse pending or cooling datasets. Only use listed data and valid operators; apply vector aggregation "
+    "to VECTOR fields and avoid banned operators in Pyramid. Each seed must include track, region, universe, delay, "
+    "dataset_id, hypothesis, and prototype_expressions; include theme_id or pyramid_key when supported by evidence. "
+    "Provide stop_criteria and concise evidence notes. Lessons use id, region, category and content, optionally delay "
+    "and field_type. Never submit alphas or include credentials or personal data."
+)
+
+
+class _RefillBackendError(RuntimeError):
+    """A safe, compact reason code for an unavailable or unsuccessful backend."""
+
+
+class _LessonInput(Config):
+    id: Identifier
+    region: Identifier
+    category: Identifier
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+    delay: Annotated[int, Field(ge=0, le=1)] = 1
+    field_type: Identifier = "MATRIX"
+
+
+def _low_usage(row):
+    count = number(row.get("alphaCount"))
+    return (count is None, count or 0, str(row.get("id") or ""))
+
+
+def _fields(rows):
+    return [{k: row.get(k) for k in ("id", "type", "alphaCount")}
+            for row in sorted(rows, key=_low_usage)
+            if isinstance(row.get("id"), str) and row["id"]][:10]
+
+
+def _theme_datasets(brain, themes, dead):
+    scopes = defaultdict(list)
+    for theme in themes:
+        match = _THEME_SCOPE.search(str(theme.get("name") or ""))
+        for scope in (match.groups(),) if match else _THEME_FALLBACKS:
+            theme_ids = scopes[scope]
+            if theme.get("id") is not None:
+                theme_ids.append(theme["id"])
+    if not scopes:
+        scopes.update((scope, []) for scope in _THEME_FALLBACKS)
+    datasets = []
+    for (region, universe), theme_ids in scopes.items():
+        groups = defaultdict(list)
+        for row in _rows(brain.get_datafields(region=region, universe=universe, delay=1, theme=True, limit=40),
+                         "results"):
+            dataset = row.get("dataset")
+            dataset_id = dataset.get("id") if isinstance(dataset, dict) else dataset
+            if isinstance(dataset_id, str) and dataset_id and (region, dataset_id) not in dead:
+                groups[dataset_id].append(row)
+        for dataset_id, rows in groups.items():
+            if fields := _fields(rows):
+                datasets.append({"region": region, "universe": universe, "delay": 1, "dataset_id": dataset_id,
+                                 "theme_ids": theme_ids, "fields": fields})
+    return sorted(datasets, key=lambda row: _low_usage(row["fields"][0]))[:4]
+
+
+def _pyramid_datasets(brain, targets, dead):
+    def d1(key, limit):
+        return [cell for cell in targets[key] if cell["delay"] == 1][:limit]
+
+    output = []
+    for cell in d1("half_lit", 2) + d1("high_multiplier_unlit", 1):
+        region = cell["region"]
+        universe = _REGION_UNIVERSES.get(region, "TOP3000")
+        options = _rows(brain.get_datasets(region=region, universe=universe, delay=1,
+                             category=cell["category"], limit=15), "results")
+        options = [row for row in options if isinstance(row.get("id"), str) and row["id"]
+                   and (region, row["id"]) not in dead]
+        for row in sorted(options, key=_low_usage)[:2]:
+            dataset_id = row["id"]
+            fields = _fields(_rows(brain.get_datafields(region=region, universe=universe, delay=1,
+                                        dataset_id=dataset_id, limit=10), "results"))
+            if fields:
+                output.append({**cell, "dataset_id": dataset_id, "universe": universe, "fields": fields})
+    return output
+
+
+def _compact_prompt(packet):
+    # Drop complete lower-priority records so the JSON remains readable and valid.
+    optional = ("lessons", "pending_scopes", "promising_to_iterate", "pyramid_target_datasets",
+                "theme_blue_ocean_datasets", "active_themes")
+    while True:
+        prompt = json.dumps(packet, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        if len(prompt.encode("utf-8")) <= _PROMPT_LIMIT_BYTES:
+            return prompt
+        for key in optional:
+            if packet[key]:
+                packet[key].pop()
+                break
+        else:
+            raise _RefillBackendError("scouting_packet_too_large")
+
+
+class CommanderRefiller:
+    def __init__(self, root_dir, store, *, brain_factory=BrainClient, router_factory=LLMRouter,
+                 subprocess_runner=subprocess.run, llm_circuit=None):
+        self.root = Path(root_dir).resolve()
+        self.data = self.root / "data"
+        self.store = store
+        self.brain_factory, self.router_factory = brain_factory, router_factory
+        self.subprocess_runner, self._llm_circuit = subprocess_runner, llm_circuit
+
+    @staticmethod
+    def status_snapshot(store, plan) -> dict:
+        cfg = plan.commander_refill
+        last_at = store.get_runtime_kv("refill_last_at")
+        remaining = max(0.0, cfg.cooldown_minutes * 60 - (time.time() - last_at)) if last_at is not None else 0.0
+        day = ny_now().date().isoformat()
+        return {**cfg.model_dump(mode="json"),
+                "daily_count": store.get_runtime_kv("refill_daily_counts", {}).get(day, 0),
+                "cooldown_remaining_seconds": remaining, "last_refill": store.get_runtime_kv("refill_last_result"),
+                "conversation_id": store.get_runtime_kv("refill_antigravity_conv_id")}
+
+    def _skip_reason(self, plan, total_used, automatic_limit, force):
+        cfg = plan.commander_refill
+        state = self.store.get_runtime_status()
+        if state == "PAUSED_CAPTCHA":
+            return {"reason": "paused_captcha"}
+        if state == "STOPPED":
+            return {"reason": "worker_not_running"}
+        if force:
+            return None
+        if not cfg.enabled:
+            return {"reason": "disabled"}
+        if state != "RUNNING":
+            return {"reason": "worker_not_running"}
+        if total_used >= automatic_limit:
+            return {"reason": "budget_exhausted"}
+        pending = sum(len(self.store.list_idea_seeds("PENDING", track, limit=cfg.min_pending_total + 1))
+                      for track in dict.fromkeys(plan.active_focus))
+        if pending >= cfg.min_pending_total:
+            return {"reason": "sufficient_ammo", "pending_total": pending}
+        state = self.status_snapshot(self.store, plan)
+        if state["cooldown_remaining_seconds"] > 0:
+            return {"reason": "cooldown", "cooldown_remaining_seconds": state["cooldown_remaining_seconds"]}
+        if state["daily_count"] >= cfg.max_daily_refills:
+            return {"reason": "daily_cap_reached", "daily_count": state["daily_count"]}
+        return None
+
+    def maybe_refill(self, plan, tracks, models, *, total_used: int, automatic_limit: int,
+                     backend_override: str | None = None, force: bool = False) -> dict:
+        if backend_override is not None and backend_override not in REFILL_BACKENDS:
+            raise ValueError("Invalid commander refill backend")
+        if skip := self._skip_reason(plan, total_used, automatic_limit, force):
+            return {"status": "SKIPPED", **skip}
+        with ExitStack() as scopes:
+            try:
+                scopes.enter_context(file_lock(self.data / ".refill.lock", timeout=0))
+            except TimeoutError:
+                return {"status": "SKIPPED", "reason": "in_progress"}
+            if not force:
+                day = ny_now().date().isoformat()
+                total_used = max(total_used, self.store.get_daily_sim_count(day))
+            # A contender can finish between the fast check and lock acquisition.
+            if skip := self._skip_reason(plan, total_used, automatic_limit, force):
+                return {"status": "SKIPPED", **skip}
+            return self._refill(plan, tracks, models, backend_override)
+
+    def _refill(self, plan, tracks, models, backend_override):
+        cfg = plan.commander_refill
+        errors = []
+        for backend in [backend_override] if backend_override else cfg.backends:
+            try:
+                state = self.store.get_runtime_status()
+                if state == "PAUSED_CAPTCHA":
+                    raise CaptchaRequiredError()
+                if state == "STOPPED":
+                    return {"status": "SKIPPED", "reason": "worker_not_running"}
+                result = (self._antigravity(plan) if backend == "antigravity_gemini"
+                          else self._scout(plan, tracks, models))
+            except CaptchaRequiredError:
+                raise
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                # Provider and subprocess diagnostics may contain credentials or request data.
+                error = {"backend": backend, "reason": str(exc) if isinstance(exc, _RefillBackendError)
+                         else type(exc).__name__}
+                errors.append(error)
+                self.store.log_event("COMMANDER_REFILL_FALLBACK", {**error, "plan_version": plan.version},
+                                     level="WARNING")
+                continue
+            if result["status"] == "IN_PROGRESS":
+                return result
+            day = ny_now().date().isoformat()
+            counts = self.store.get_runtime_kv("refill_daily_counts", {})
+            counts[day] = counts.get(day, 0) + 1
+            self.store.set_runtime_kv("refill_daily_counts", counts)
+            self.store.set_runtime_kv("refill_last_at", time.time())
+            self.store.set_runtime_kv("refill_last_result", result)
+            self.store.log_event("COMMANDER_REFILL_TRIGGERED", {**result, "plan_version": plan.version, "ny_date": day})
+            return result
+        result = {"status": "FAILED", "errors": errors}
+        self.store.set_runtime_kv("refill_last_result", result)
+        self.store.log_event("COMMANDER_REFILL_FAILED", {**result, "plan_version": plan.version}, level="WARNING")
+        return result
+
+    def _antigravity(self, plan):
+        cfg = plan.commander_refill
+        agentapi = shutil.which("agentapi")
+        if agentapi is None:
+            bin_dir = Path.home() / ".gemini/antigravity/bin"
+            agentapi = next((str(p) for name in ("agentapi.bat", "agentapi")
+                             if (p := bin_dir / name).is_file()), None)
+        if not all(os.getenv(key) for key in ("ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN")):
+            raise _RefillBackendError("antigravity_env_missing")
+        if agentapi is None:
+            raise _RefillBackendError("agentapi_not_found")
+
+        model = cfg.antigravity_model
+        cli = r".\.venv\Scripts\python.exe -X utf8 -m wq_autoforge.cli"
+        prompt = (
+            f"Work in the wq-autoforge repository at {self.root}. Refill the research seed queue for plan "
+            f"{plan.version} with {cfg.target_seeds_per_refill} verified seeds. Run {cli} overview, "
+            f"{cli} research-memory --limit-runs 40, {cli} list-themes, and {cli} dataset-brief on chosen "
+            f"low-usage datasets. Use the active focus and track weights from overview; avoid pending and "
+            f"dead_datasets_cooldown scopes. Verify field scope, operators, hypotheses and stop criteria. "
+            f"Write seeds via {cli} add-seeds-file and record evidence-backed insights via {cli} record-lesson. "
+            "Never submit any alpha. Stop if BRAIN requires human verification."
+        )
+
+        def run(*args, timeout):
+            # Windows batch launchers can interpret shell metacharacters even with shell=False.
+            if Path(agentapi).suffix.lower() in {".bat", ".cmd"} and any(
+                re.search(r'["%!\r\n&|<>^()]', arg) for arg in (agentapi, *args)
+            ):
+                raise _RefillBackendError("agentapi_unsafe_batch_argument")
+            return self.subprocess_runner([agentapi, *args], timeout=timeout, capture_output=True, text=True)
+
+        info = {"backend": "antigravity_gemini", "model": model}
+        conv_id = self.store.get_runtime_kv("refill_antigravity_conv_id") if cfg.reuse_conversation else None
+        if conv_id:
+            meta = run("get-conversation-metadata", conv_id, timeout=15)
+            if meta.returncode == 0:
+                if "RUN_STATE_RUNNING" in meta.stdout:
+                    return {"status": "IN_PROGRESS", **info, "conversation_id": conv_id}
+                if not re.search(r'"archived"\s*:\s*true\b', meta.stdout, re.I):
+                    sent = run("send-message", "--as-user", f"--model={model}", conv_id, prompt, timeout=30)
+                    if sent.returncode == 0:
+                        return {"status": "TRIGGERED", **info, "conversation_id": conv_id, "reused": True}
+        new = run("new-conversation", f"--model={model}", "--title=WQ-Autoforge 自动补弹主研", prompt, timeout=30)
+        if new.returncode != 0:
+            raise _RefillBackendError(f"agentapi_exit_{new.returncode}")
+        match = _UUID.search((new.stdout or "") + "\n" + (new.stderr or ""))
+        conv_id = match[0] if match else None
+        self.store.set_runtime_kv("refill_antigravity_conv_id", conv_id)
+        return {"status": "TRIGGERED", **info, "conversation_id": conv_id, "reused": False}
+
+    def _check_captcha(self):
+        if self.store.get_runtime_status() == "PAUSED_CAPTCHA":
+            raise CaptchaRequiredError()
+
+    def _scout(self, plan, tracks, models):
+        memory = build_research_memory(self.store, limit_runs=50)
+        dead = {(row["region"], row["dataset_id"]) for row in memory["dead_datasets_cooldown"]}
+        pending = {(s["track"], s["region"], s["dataset_id"])
+                   for s in self.store.list_idea_seeds("PENDING", limit=200)}
+        self._check_captcha()
+        with self.brain_factory(data_dir=self.data) as client:
+            brain = CaptchaReadGuard(self.store, client)
+            themes = sorted(list_active_themes(brain), key=lambda t: -(number(t.get("multiplier")) or 0))[:2]
+            theme_data = _theme_datasets(brain, themes, dead)
+            targets = pyramid_targets(brain, current_ny_season(), tracks.pyramid.pyramid_complete_count)
+            pyramid_data = _pyramid_datasets(brain, targets, dead)
+            catalog = OperatorCatalog.from_platform_json(brain.get_operators())
+        cfg = plan.commander_refill
+        packet = {
+            "target_count": cfg.target_seeds_per_refill, "active_focus": plan.active_focus,
+            "track_weights": plan.track_weights, "active_themes": themes, "theme_blue_ocean_datasets": theme_data,
+            "pyramid_target_datasets": pyramid_data, "pending_scopes": sorted(pending)[:20],
+            "promising_to_iterate": [{**row, "diagnoses": row["diagnoses"][:2]}
+                                     for row in memory["promising_to_iterate"][:5]],
+            "dead_datasets_cooldown": sorted(dead), "lessons": memory["lessons"][:8],
+            "banned_operators": tracks.pyramid.banned_operators,
+        }
+        prompt = _compact_prompt(packet)
+        role = "commander_scout" if "commander_scout" in models.roles else "expand_variants"
+        router_kwargs = {"on_fallback": lambda ev: self.store.log_event("LLM_FALLBACK", ev, level="WARNING")}
+        if self.router_factory is LLMRouter:
+            router_kwargs["circuit_state"] = self._llm_circuit
+        self._check_captcha()
+        with self.router_factory(models, **router_kwargs) as router:
+            result = router.call_json(role, _SCOUT_SYSTEM, prompt)
+        self._check_captcha()
+        if not isinstance(result.data, dict) or not isinstance(seeds := result.data.get("seeds"), list):
+            raise _RefillBackendError("gpt_invalid_response")
+        added, rejected = [], 0
+        for item in seeds:
+            if len(added) == cfg.target_seeds_per_refill:
+                break
+            try:
+                seed = SeedInput.model_validate(item)
+            except ValidationError:
+                rejected += 1
+                continue
+            scope = (seed.track, seed.region, seed.dataset_id)
+            if seed.track not in plan.active_focus or scope[1:] in dead or scope in pending:
+                rejected += 1
+                continue
+            if seed.track in {"theme", "pyramid"}:
+                banned = tracks.pyramid.banned_operators if seed.track == "pyramid" else ()
+                seed.prototype_expressions = list(dict.fromkeys(
+                    check.fixed_expr for expr in seed.prototype_expressions
+                    if (check := correct_expression(expr, catalog, track=seed.track, banned_operators=banned)).ok
+                    and check.fixed_expr
+                ))
+                if not seed.prototype_expressions:
+                    rejected += 1
+                    continue
+            seed.priority = min(seed.priority, 65)
+            added.append(seed.enqueue(self.store, source=f"refiller:{result.model}"))
+            pending.add(scope)
+        if not added:
+            raise _RefillBackendError("gpt_produced_zero_valid_seeds")
+        lessons = result.data.get("lessons")
+        if isinstance(lessons, list):
+            for item in lessons[:8]:
+                try:
+                    lesson = _LessonInput.model_validate(item)
+                    # Scout observations start as hypotheses until independent runs confirm them.
+                    self.store.record_lesson_with_promotion(
+                        lesson.id, **lesson.model_dump(exclude={"id"}), evidence_runs=(), allow_unevidenced=True)
+                except ValueError:
+                    self.store.log_event("COMMANDER_REFILL_LESSON_REJECTED", {"plan_version": plan.version},
+                                         level="WARNING")
+        return {"status": "REPLENISHED", "backend": "llm_router_gpt", "model": result.model,
+                "added": len(added), "seed_ids": added, "rejected": rejected}

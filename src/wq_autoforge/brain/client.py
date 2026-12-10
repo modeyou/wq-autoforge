@@ -50,6 +50,22 @@ class CaptchaRequiredError(BrainError):
         super().__init__("BRAIN requires manual CAPTCHA or biometric verification")
 
 
+class CaptchaReadGuard:
+    def __init__(self, store, brain):
+        self.store = store
+        self.brain = brain
+
+    def __getattr__(self, name):
+        method = getattr(self.brain, name)
+
+        def guarded(*args, **kwargs):
+            if self.store.get_runtime_status() == "PAUSED_CAPTCHA":
+                raise CaptchaRequiredError()
+            return method(*args, **kwargs)
+
+        return guarded
+
+
 class _WindowsTLSAdapter(requests.adapters.HTTPAdapter):
     def __init__(self):
         self._context = ssl.create_default_context()

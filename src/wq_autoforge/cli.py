@@ -10,7 +10,7 @@ from zipfile import BadZipFile
 from pydantic import ValidationError
 
 from wq_autoforge.brain.client import BrainClient, BrainError, CaptchaRequiredError, supports_simulation_mode
-from wq_autoforge.config import load_models_config, load_notify_config, load_plan, load_tracks_config
+from wq_autoforge.config import REFILL_BACKENDS, load_models_config, load_notify_config, load_plan, load_tracks_config
 from wq_autoforge.db.store import AutoforgeStore
 from wq_autoforge.engine.scheduler import SUPPORTED_WORKER_TRACKS
 from wq_autoforge.gates.operators import OperatorCatalog
@@ -124,6 +124,9 @@ def main(argv: list[str] | None = None) -> int:
     rank.add_argument("--what-if", default="")
     rank.add_argument("--refresh", action="store_true")
     sub.add_parser("overview")
+    refill = sub.add_parser("refill-now")
+    refill.add_argument("--backend", choices=REFILL_BACKENDS)
+    refill.add_argument("--force", action="store_true")
     seeds_cmd = sub.add_parser("list-seeds")
     seeds_cmd.add_argument("--status", default="")
     seeds_cmd.add_argument("--track", default="")
@@ -202,6 +205,8 @@ def _runtime_command(args):
         service = ControlService()
         if args.command == "overview":
             _print_json(service.overview())
+        elif args.command == "refill-now":
+            _print_json(service.trigger_refill(backend=args.backend, force=args.force))
         elif args.command == "list-seeds":
             _print_json(service.store.list_idea_seeds(args.status or None, args.track or None, args.limit))
         elif args.command == "list-themes":

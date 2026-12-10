@@ -28,6 +28,9 @@
 <div class="metric"><small>活跃种子 / 批次</small><div class="value" id="activity">—</div><div class="meta mono" id="activity-id"></div><div class="meta" id="heartbeat"></div></div>
 <div class="metric"><small>ProdCorr 冷却</small><div class="value mono" id="cooldown">—</div><div class="meta" id="counts"></div></div>
 </div></div>
+<div class="section"><div class="section-title"><h3>自动补弹（路线 B）</h3>
+<button class="primary" id="refill-now" type="button">⚡ 立即补弹</button></div>
+<p class="meta" id="refill-status">—</p></div>
 <div class="section"><div class="section-title"><h3>赛道配额</h3><small id="reserve"></small></div>
 <div id="track-budget" class="table-wrap"></div>
 <p class="meta" id="diversity"></p>
@@ -37,6 +40,21 @@
 <label>Theme %<input required type="number" name="theme" min="0" max="100" step="any"></label>
 <label>Pyramid %<input required type="number" name="pyramid" min="0" max="100" step="any"></label>
 <label>Super Alpha %<input required type="number" name="super_alpha" min="0" max="100" step="any"></label>
+<div class="fields compact" style="flex-basis:100%;align-items:center">
+<label class="row"><input type="checkbox" name="refill_enabled" style="width:auto">启用自动补弹</label>
+<label>主研策略<select name="refill_backends">
+<option value="antigravity_gemini,llm_router_gpt">Gemini 优先 + GPT 兜底</option>
+<option value="antigravity_gemini">仅 Gemini</option>
+<option value="llm_router_gpt,antigravity_gemini">GPT 优先 + Gemini 兜底</option>
+<option value="llm_router_gpt">仅 GPT</option>
+</select></label>
+<label>Gemini 档位<select name="antigravity_model"><option value="pro">pro</option><option value="flash">flash</option></select></label>
+<label>最低触发阈值<input required type="number" name="min_pending_total" min="0" max="50"></label>
+<label>冷却分钟<input required type="number" name="cooldown_minutes" min="5" max="1440"></label>
+<label>每日上限<input required type="number" name="max_daily_refills" min="1" max="24"></label>
+<label>每次补弹数<input required type="number" name="target_seeds_per_refill" min="2" max="30"></label>
+<input type="hidden" name="reuse_conversation">
+</div>
 <button class="primary">保存计划</button></form></div>
 <div class="section"><div class="section-title"><h3>实时事件</h3><small>每 5 秒更新</small></div><div id="events" class="table-wrap events"></div></div>
 </section>
@@ -117,6 +135,10 @@ const fmt=(n,d=2)=>typeof n==='number'?n.toFixed(d):'—';
 const pct=n=>typeof n==='number'?fmt(n*100,1)+'%':'—';
 const when=s=>s?new Date(s).toLocaleString('zh-CN',{hour12:false}):'—';
 const badge=(s,c)=>el('span',s,'pill '+c);
+const refillBackends={antigravity_gemini:'Gemini',llm_router_gpt:'GPT'};
+const refillNumbers=['min_pending_total','cooldown_minutes','max_daily_refills','target_seeds_per_refill'];
+const refillReasons={paused_captcha:'等待人工验证',worker_not_running:'Worker 未运行',budget_exhausted:'配额已用完',
+  sufficient_ammo:'种子充足',cooldown:'冷却中',daily_cap_reached:'已达每日上限',disabled:'自动补弹未启用',in_progress:'已有补弹正在进行'};
 function overview(o) {
   runtime=o.status; $('state').textContent=runtime; $('state').className='pill '+(runtime==='RUNNING'?'ok':runtime==='PAUSED_CAPTCHA'?'bad':'warn');
   $('quota').textContent=o.daily_sim_count.toLocaleString()+' / '+o.daily_sim_limit.toLocaleString();
@@ -146,10 +168,22 @@ function overview(o) {
   $('cooldown').textContent=Math.ceil(o.prod_corr_cooldown_remaining)+' s';
   $('counts').textContent='待运行 '+(o.seed_counts.PENDING||0)+' · 已出货 '+(o.seed_counts.DONE||0)+' · 精选候选 '+o.candidate_counts.reduce((n,r)=>n+r.count,0);
   $('plan-version').textContent='版本 '+o.latest_plan.version;
+  const refill=o.commander_refill_status, last=refill.last_refill;
+  const lastRun=last?.status==='FAILED'?'失败':last?.backend?[refillBackends[last.backend],last.model].join(' '):'暂无';
+  $('refill-status').textContent=(refill.enabled?'已启用':'已停用')+' · 今日 '+refill.daily_count+' / '+refill.max_daily_refills+
+    ' · 冷却 '+Math.ceil(refill.cooldown_remaining_seconds/60)+' 分钟 · 上次 '+lastRun;
   if(!planDirty) {
     const f=$('plan').elements;
     f.daily_sim_limit.value=o.latest_plan.daily_sim_limit;
     for(const key of ['theme','pyramid','super_alpha']) f[key].value=+(o.track_weights[key]*100).toFixed(8);
+    f.refill_enabled.checked=refill.enabled;
+    f.refill_backends.value=refill.backends.join(',');
+    const model=f.antigravity_model;
+    if(model.options.length>2)model.remove(2);
+    if(!['pro','flash'].includes(refill.antigravity_model))model.add(new Option(refill.antigravity_model,refill.antigravity_model));
+    model.value=refill.antigravity_model;
+    f.reuse_conversation.value=String(refill.reuse_conversation);
+    for(const key of refillNumbers)f[key].value=refill[key];
   }
 }
 function events(rows) {
@@ -236,8 +270,21 @@ document.querySelectorAll('[data-status]').forEach(b=>b.addEventListener('click'
 $('plan').addEventListener('input',()=>planDirty=true);
 $('plan').addEventListener('submit',e=>{e.preventDefault();perform(e.submitter,async()=>{
   const f=new FormData(e.target), track_weights={};for(const key of ['theme','pyramid','super_alpha'])track_weights[key]=+f.get(key)/100;
-  await api('control/plan',{daily_sim_limit:+f.get('daily_sim_limit'),track_weights});planDirty=false;await load();message('计划已保存');
+  const commander_refill={enabled:f.has('refill_enabled'),backends:f.get('refill_backends').split(','),
+    antigravity_model:f.get('antigravity_model'),reuse_conversation:f.get('reuse_conversation')==='true'};
+  for(const key of refillNumbers)commander_refill[key]=+f.get(key);
+  await api('control/plan',{daily_sim_limit:+f.get('daily_sim_limit'),track_weights,commander_refill});
+  planDirty=false;await load();message('计划已保存');
 });});
+$('refill-now').onclick=()=>perform($('refill-now'),async()=>{
+  const r=await api('control/refill',{force:true});
+  await load();
+  if(r.status==='REPLENISHED')message('补弹完成：新增 '+r.added+' 条种子');
+  else if(r.status==='TRIGGERED')message('已发起 '+refillBackends[r.backend]+' 补弹');
+  else if(r.status==='IN_PROGRESS')message(refillBackends[r.backend]+' 正在补弹');
+  else if(r.status==='SKIPPED')message('未补弹：'+(refillReasons[r.reason]||r.reason));
+  else message('补弹失败：'+r.errors.map(e=>[refillBackends[e.backend],e.reason].join(' ')).join(' · '),true);
+});
 $('seed-form').elements.track.addEventListener('change',e=>{
   const isSuper=e.target.value==='super_alpha';
   $('seed-form').elements.dataset_id.required=!isSuper;

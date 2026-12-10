@@ -9,6 +9,8 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, model_validator
 
 Track = Literal["theme", "pyramid", "super_alpha"]
+RefillBackend = Literal["antigravity_gemini", "llm_router_gpt"]
+REFILL_BACKENDS = ("antigravity_gemini", "llm_router_gpt")
 PositiveCount = Annotated[int, Field(gt=0)]
 Fraction = Annotated[float, Field(ge=0, le=1)]
 
@@ -167,12 +169,32 @@ class ModelsConfig(Config):
         return self
 
 
+class CommanderRefillConfig(Config):
+    enabled: bool = True
+    min_pending_total: Annotated[int, Field(ge=0, le=50)] = 3
+    cooldown_minutes: Annotated[int, Field(ge=5, le=1440)] = 60
+    max_daily_refills: Annotated[int, Field(ge=1, le=24)] = 8
+    target_seeds_per_refill: Annotated[int, Field(ge=2, le=30)] = 12
+    backends: Annotated[list[RefillBackend], Field(min_length=1)] = Field(
+        default_factory=lambda: list(REFILL_BACKENDS)
+    )
+    antigravity_model: Annotated[str, Field(min_length=1, max_length=80)] = "pro"
+    reuse_conversation: bool = True
+
+    @model_validator(mode="after")
+    def validate_backends(self):
+        if len(self.backends) != len(set(self.backends)):
+            raise ValueError("commander_refill.backends must not repeat entries")
+        return self
+
+
 class PlanConfig(WeightedConfig):
     version: str
     updated_at: datetime
     daily_report_time_cst: Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
     active_focus: list[Track]
     notes: str
+    commander_refill: CommanderRefillConfig = Field(default_factory=CommanderRefillConfig)
 
 
 class NotifyConfig(Config):

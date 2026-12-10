@@ -18,6 +18,7 @@ from ..ops.genius_rank import ny_now
 from ..tracks.pyramid_track import PyramidTrackRunner
 from ..tracks.super_alpha_track import SuperAlphaTrackRunner
 from ..tracks.theme_track import ThemeTrackRunner
+from .refiller import CommanderRefiller
 from .scheduler import SUPPORTED_WORKER_TRACKS, compute_budget_snapshot, select_next_track
 
 
@@ -47,6 +48,8 @@ class AutoforgeWorker:
         self.config = self.root / "config"
         self.pnl = LocalOSPoolCache(self.data / "pnl_cache")
         self._llm_circuit: dict[tuple[str, str], float] = {}
+        self.refiller = CommanderRefiller(self.root, self.store, brain_factory=self.brain_factory,
+                                          router_factory=self.router_factory, llm_circuit=self._llm_circuit)
 
     @contextmanager
     def _lease(self):
@@ -137,6 +140,16 @@ class AutoforgeWorker:
                 self.store.set_runtime_kv("budget_exhausted_marker", marker)
                 self.store.log_event("DAILY_BUDGET_EXHAUSTED", {"ny_date": day, "count": count, "limit": limit})
             return {"status": "BUDGET_EXHAUSTED", "ny_date": day, "count": count, "limit": limit}
+        if seed_id is None:
+            try:
+                self.refiller.maybe_refill(plan, tracks, models, total_used=count, automatic_limit=limit)
+            except CaptchaRequiredError:
+                raise
+            except Exception as exc:
+                self.store.log_event("COMMANDER_REFILL_ERROR", {"error": type(exc).__name__,
+                                                               "plan_version": plan.version}, level="WARNING")
+            if (state := self.store.get_runtime_status()) != "RUNNING":
+                return {"status": state}
         pending = {}
         for track in SUPPORTED_WORKER_TRACKS:
             if track in plan.active_focus:
@@ -189,9 +202,17 @@ class AutoforgeWorker:
             self.store.update_seed_status(seed["seed_id"], "STUCK", expected="RUNNING")
             raise
 
+    def _run_cycle(self, seed_id=None, track_filter=None):
+        try:
+            return self._cycle(seed_id, track_filter=track_filter)
+        except CaptchaRequiredError:
+            if self.store.get_runtime_status() != "PAUSED_CAPTCHA":
+                pause_for_captcha(self.store, self.notifier_factory(self.root))
+            return {"status": "PAUSED_CAPTCHA"}
+
     def run_once(self, seed_id: str | None = None, track: str | None = None) -> dict:
         with self._lease():
-            return self._cycle(seed_id, track_filter=track)
+            return self._run_cycle(seed_id, track_filter=track)
 
     def run_forever(self, poll_interval: float = 15.0):
         if not isfinite(poll_interval) or poll_interval <= 0:
@@ -230,13 +251,13 @@ class AutoforgeWorker:
                         if not self.store.list_idea_seeds("PENDING", limit=1):
                             if not active:
                                 try:
-                                    res = self._cycle()
+                                    res = self._run_cycle()
                                     if res["status"] == "STOPPED":
                                         return
                                 except (OSError, ValueError, RuntimeError) as exc:
                                     self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")
                             break
-                        active.add(pool.submit(self._cycle))
+                        active.add(pool.submit(self._run_cycle))
                         spawned = True
                         # Small stagger prevents simultaneous seed claim collisions on SQLite.
                         self.sleep(min(0.25, poll_interval))

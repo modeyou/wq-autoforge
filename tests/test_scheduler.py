@@ -63,6 +63,7 @@ def test_atomic_track_and_global_caps_and_ny_reset(tmp_path):
 
 
 def test_worker_dispatch_filter_recovery_overflow_and_hard_stop(root, monkeypatch):
+    monkeypatch.setattr("wq_autoforge.engine.worker.CommanderRefiller.maybe_refill", Mock())
     (root / "config" / "plan.json").write_text(json.dumps(_BASELINE_PLAN.model_dump(mode="json")), encoding="utf-8")
     brain = Mock()
     worker = AutoforgeWorker(root, brain_factory=lambda **_: nullcontext(brain), notifier_factory=lambda _: None,
