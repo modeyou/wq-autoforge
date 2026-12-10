@@ -114,11 +114,13 @@ def compute_expected_fitness(sharpe: float, returns: float, turnover: float) -> 
     return sharpe * math.sqrt(returns / max(turnover, 0.125))
 
 
-def _check_bounds(reasons, name, value, *, lo=None, hi=None) -> None:
+def _check_bounds(reasons, name, value, *, lo=None, hi=None, strict_lo=False) -> None:
     if (value := _number(value)) is None:
         reasons.append(f"{name} is missing or invalid")
     elif lo is not None and value < lo:
         reasons.append(f"{name} {value:g} is below {lo:g}")
+    elif strict_lo and value == lo:
+        reasons.append(f"{name} must exceed {lo:g}")
     elif hi is not None and value > hi:
         reasons.append(f"{name} {value:g} exceeds {hi:g}")
 
@@ -194,12 +196,17 @@ def evaluate_pyramid_candidate(
     if not isinstance(region, str) or not region:
         reasons.append("Region is missing")
     is_chn = isinstance(region, str) and region.upper() == "CHN"
-    _check_bounds(reasons, "Sharpe", metrics.get("sharpe"), lo=policy.chn_min_sharpe if is_chn else policy.min_sharpe)
+    if policy.require_failed_ra_zero and any(
+        row["name"] in RA_CHECK_NAMES and row.get("result") == "PENDING" for row in metrics.get("checks") or []
+    ):
+        reasons.append("RA checks are pending")
+    _check_bounds(reasons, "Sharpe", metrics.get("sharpe"),
+                  lo=policy.chn_min_sharpe if is_chn else policy.min_sharpe, strict_lo=not is_chn)
     if is_chn:
         _check_bounds(reasons, "returns", metrics.get("returns"), lo=policy.chn_min_returns)
-    _check_bounds(reasons, "fitness", metrics.get("fitness"), lo=policy.min_fitness)
-    _check_bounds(reasons, "2Y Sharpe", parsed.two_year_sharpe, lo=policy.min_2y_sharpe)
-    _check_bounds(reasons, "margin (bp)", _margin_bp(metrics), lo=policy.min_margin_bp)
+    _check_bounds(reasons, "fitness", metrics.get("fitness"), lo=policy.min_fitness, strict_lo=True)
+    _check_bounds(reasons, "2Y Sharpe", parsed.two_year_sharpe, lo=policy.min_2y_sharpe, strict_lo=True)
+    _check_bounds(reasons, "margin (bp)", _margin_bp(metrics), lo=policy.min_margin_bp, strict_lo=True)
     turnover_lo, turnover_hi = policy.turnover_range
     _check_bounds(reasons, "turnover", metrics.get("turnover"), lo=turnover_lo, hi=turnover_hi)
     if policy.require_risk_neutralized:
@@ -207,7 +214,7 @@ def evaluate_pyramid_candidate(
         _check_bounds(reasons, "risk-neutralized Sharpe", risk.get("sharpe"), lo=policy.risk_neut_min_sharpe)
         _check_bounds(reasons, "risk-neutralized fitness", risk.get("fitness"), lo=policy.risk_neut_min_fitness)
         _check_bounds(reasons, "risk-neutralized margin (bp)", _margin_bp(risk), lo=policy.risk_neut_min_margin_bp)
-    fallback = ppa_status == 403
+    fallback = type(ppa_status) is int and ppa_status == 403
     op_limit = policy.ppa_403_fallback_max_operators if fallback else policy.max_operators
     _check_bounds(reasons, "operator count", parsed.operator_count, lo=0, hi=op_limit)
     field_lo, field_hi = policy.field_count_range

@@ -6,9 +6,12 @@ from collections.abc import Iterable, Mapping
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
+
+from ..config import Track
 
 SCHEMA_VERSION = 1
+_TRACKS = get_args(Track)
 RuntimeStatus = Literal["RUNNING", "PAUSED", "PAUSED_CAPTCHA", "STOPPED"]
 SEED_STATUSES = {"PENDING", "RUNNING", "DONE", "STUCK", "EXHAUSTED", "CANCELLED"}
 CANDIDATE_STATUSES = {"READY", "SUBMITTED", "DISCARDED"}
@@ -357,6 +360,12 @@ class AutoforgeStore:
     def list_simulations(self, run_id=None, limit=200, *, since=None) -> list[dict]:
         return self._list("simulations", "sim_id DESC", limit, since=since, run_id=run_id)
 
+    def list_track_simulations(self, track: str, *, limit: int = 100) -> list[dict]:
+        with self._connection() as db:
+            rows = db.execute("SELECT s.* FROM simulations s JOIN runs r ON s.run_id = r.run_id "
+                              "WHERE r.track = ? ORDER BY s.sim_id DESC LIMIT ?", (track, limit))
+            return [self._decoded_row(row) for row in rows]
+
     def list_candidates(self, track=None, status=None, limit=200, *, since=None) -> list[dict]:
         return self._list("candidates", "created_at DESC, alpha_id", limit, since=since, track=track, status=status)
 
@@ -365,6 +374,10 @@ class AutoforgeStore:
 
     def list_daily_reports(self, limit=30) -> list[dict]:
         return self._list("daily_reports", "report_date DESC", limit)
+
+    def latest_diversity_review(self) -> dict | None:
+        rows = self.list_events(limit=1, event_type="PYRAMID_DIVERSITY_REVIEW")
+        return rows[0]["payload_json"] if rows else None
 
     def list_lessons(self, region=None, category=None, limit=100) -> list[dict]:
         return self._list("lessons", "updated_at DESC, lesson_id", limit, region=region, category=category)
@@ -477,16 +490,41 @@ class AutoforgeStore:
     def get_daily_sim_count(self, ny_date: str) -> int:
         return self.get_runtime_state(_ny_date_key(ny_date), 0)
 
-    def reserve_simulations(self, ny_date: str, requested: int, limit: int, *, batch=None, jobs=()) -> int:
+    @staticmethod
+    def _track_sim_key(key: str, track: str) -> str:
+        if track not in _TRACKS:
+            raise ValueError("Invalid simulation track")
+        return f"{key}:{track}"
+
+    @staticmethod
+    def _sim_count(db, key: str) -> int:
+        row = db.execute("SELECT value_json FROM runtime_state WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else 0
+
+    def get_track_daily_sim_count(self, ny_date: str, track: str) -> int:
+        return self.get_runtime_state(self._track_sim_key(_ny_date_key(ny_date), track), 0)
+
+    def get_all_track_daily_sim_counts(self, ny_date: str) -> dict[str, int]:
+        key = _ny_date_key(ny_date)
+        with self._connection() as db:
+            db.execute("BEGIN")
+            return {track: self._sim_count(db, self._track_sim_key(key, track)) for track in _TRACKS}
+
+    def reserve_simulations(self, ny_date: str, requested: int, limit: int, *, batch=None, jobs=(),
+                            track: str | None = None, track_limit: int | None = None) -> int:
         """Charge before sending. An ambiguous transport error may already have started a batch."""
         key = _ny_date_key(ny_date)
+        track_key = self._track_sim_key(key, track) if track is not None else None
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             if self._status(db) != "RUNNING":
                 return 0
-            row = db.execute("SELECT value_json FROM runtime_state WHERE key=?", (key,)).fetchone()
-            used = json.loads(row[0]) if row else 0
-            count = min(requested, max(0, limit - used))
+            used = self._sim_count(db, key)
+            remaining = max(0, limit - used)
+            track_used = self._sim_count(db, track_key) if track_key is not None else 0
+            if track_key is not None and track_limit is not None:
+                remaining = min(remaining, max(0, track_limit - track_used))
+            count = min(requested, remaining)
             if count > 0:
                 stamp = _now()
                 if batch is not None:
@@ -497,6 +535,8 @@ class AutoforgeStore:
                     db.execute("UPDATE runs SET budget_used=budget_used+?, updated_at=? WHERE run_id=?",
                                (count, stamp, batch["run_id"]))
                 self._set_state(db, key, used + count)
+                if track_key is not None:
+                    self._set_state(db, track_key, track_used + count)
             return count
 
     def update_batch(self, batch_id: str, status: str, *, location: str | None = None) -> None:
@@ -527,7 +567,7 @@ class AutoforgeStore:
                        "updated_at=? WHERE status IN ('RESERVED', 'RUNNING') AND run_id IN "
                        "(SELECT run_id FROM runs WHERE status='RUNNING')", (stamp,))
             db.execute("UPDATE runs SET status='INTERRUPTED', updated_at=? WHERE status='RUNNING'", (stamp,))
-            db.execute("UPDATE idea_seeds SET status='STUCK', updated_at=? WHERE track='theme' AND status='RUNNING'",
+            db.execute("UPDATE idea_seeds SET status='STUCK', updated_at=? WHERE status='RUNNING'",
                        (stamp,))
 
     def increment_daily_sim_count(self, ny_date: str, n: int) -> int:

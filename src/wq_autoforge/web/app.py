@@ -3,7 +3,7 @@
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -113,6 +113,14 @@ def create_app(root_dir=Path("."), *, service=None):
     @app.get("/api/events")
     def events(event_type: str | None = None, level: str | None = None, limit: int = Query(100, ge=1, le=500)):
         return db.list_events(limit, event_type, level)
+
+    @app.get("/api/pyramids")
+    def pyramids(request: Request, season: str = ""):
+        site = request.headers.get("sec-fetch-site")
+        origin = request.headers.get("origin")
+        if site in {"cross-site", "same-site"} or (origin and urlsplit(origin).netloc != request.headers.get("host")):
+            return JSONResponse({"detail": "Pyramid targets require a same-origin request"}, status_code=403)
+        return svc.pyramid_targets(season)
 
     @app.get("/api/genius")
     def genius(what_if: str = Query("", max_length=600), season: str = ""):

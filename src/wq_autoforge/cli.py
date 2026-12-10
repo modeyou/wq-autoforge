@@ -123,7 +123,9 @@ def main(argv: list[str] | None = None) -> int:
     rank.add_argument("--what-if", default="")
     rank.add_argument("--refresh", action="store_true")
     sub.add_parser("daily-brief").add_argument("--refresh-genius", action="store_true")
-    sub.add_parser("run-once").add_argument("--seed-id")
+    once = sub.add_parser("run-once")
+    once.add_argument("--seed-id")
+    once.add_argument("--track", choices=["theme", "pyramid"])
     sub.add_parser("worker").add_argument("--poll-interval", type=float, default=15)
     web = sub.add_parser("web")
     web.add_argument("--host", choices=["127.0.0.1"], default="127.0.0.1")
@@ -135,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in commands:
             commands[args.command]()
         else:
-            _layer_one(args)
+            _runtime_command(args)
     except ValidationError as exc:
         fields = ", ".join(".".join(map(str, item["loc"])) or "(root)" for item in exc.errors())
         print(f"{args.command}: invalid configuration at {fields}", file=sys.stderr)
@@ -146,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _layer_one(args):
+def _runtime_command(args):
     if args.command == "web":
         from wq_autoforge.web.app import serve
         serve(host=args.host, port=args.port)
@@ -159,7 +161,7 @@ def _layer_one(args):
         if args.command == "worker":
             worker.run_forever(args.poll_interval)
         else:
-            _print_json(worker.run_once(args.seed_id))
+            _print_json(worker.run_once(args.seed_id, track=args.track))
     else:
         from wq_autoforge.ops.control import ControlService
         service = ControlService()

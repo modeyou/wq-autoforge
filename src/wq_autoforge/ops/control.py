@@ -13,12 +13,12 @@ from ..brain.client import BrainClient, CaptchaRequiredError
 from ..brain.pnl_cache import paginated
 from ..config import Config, PlanConfig, Track, load_plan, load_tracks_config
 from ..db.store import AutoforgeStore
+from ..engine.scheduler import compute_budget_snapshot
 from ..engine.worker import notifier_for, pause_for_captcha
 from ..filelock import atomic_write_json, file_lock
 from ..gates.correlation import ProdCorrRateLimiter
 from ..gates.webdata_prior import diagnose_dataset
-from ..tracks.theme_track import automatic_limit
-from .daily_brief import collect_daily_brief, list_active_themes, save_daily_report
+from .daily_brief import collect_daily_brief, list_active_themes, pyramid_targets, save_daily_report
 from .genius_rank import (DISCLAIMER, analyze_cached_ranking, current_ny_season, fetch_genius_board,
                           identity_key, ny_now, parse_what_if, read_cached_genius_board, season_date)
 
@@ -104,12 +104,18 @@ class ControlService:
         tracks = load_tracks_config(self.config / "tracks.json")
         day = ny_now().date().isoformat()
         counts = self.store.status_counts()
+        budget = compute_budget_snapshot(tracks, plan, self.store.get_daily_sim_count(day),
+                                         self.store.get_all_track_daily_sim_counts(day))
         cooldown = ProdCorrRateLimiter(self.data / ".prod_corr.lock", self.data / ".prod_corr.json")
         return {"status": self.store.get_runtime_status(), "worker_heartbeat": self.store.get_runtime_kv("worker_heartbeat"),
                 "worker_activity": self.store.get_runtime_kv("worker_activity"), "ny_date": day,
-                "daily_sim_count": self.store.get_daily_sim_count(day),
-                "daily_sim_limit": min(4000, tracks.daily_sim_limit, plan.daily_sim_limit),
-                "automatic_theme_limit": automatic_limit(tracks, plan), "reserve_sim_buffer": tracks.reserve_sim_buffer,
+                "daily_sim_count": budget["total_used"], "daily_sim_limit": budget["effective_daily_limit"],
+                "automatic_theme_limit": budget["track_base_limits"]["theme"],
+                "automatic_total_limit": budget["automatic_total_limit"],
+                "reserve_sim_buffer": budget["reserve_sim_buffer"], "track_sim_counts": budget["track_used"],
+                "track_base_limits": budget["track_base_limits"],
+                "pyramid_batch_counter": self.store.get_runtime_kv("pyramid_batch_counter", 0),
+                "latest_diversity_review": self.store.latest_diversity_review(),
                 "track_weights": plan.track_weights, "prod_corr_cooldown_remaining": cooldown.remaining(),
                 "seed_counts": counts["seeds"], "candidate_counts": counts["candidates"],
                 "latest_plan": plan.model_dump(mode="json")}
@@ -171,6 +177,13 @@ class ControlService:
     def list_themes(self):
         with self.read_brain() as brain:
             return list_active_themes(brain)
+
+    def pyramid_targets(self, season: str = "") -> dict:
+        season = season or current_ny_season()
+        season_date(season)
+        tracks = load_tracks_config(self.config / "tracks.json")
+        with self.read_brain() as brain:
+            return pyramid_targets(brain, season, tracks.pyramid.pyramid_complete_count)
 
     def dataset_brief(self, region, universe, delay, dataset_id, theme_only=True):
         with self.read_brain() as brain:

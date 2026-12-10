@@ -1,6 +1,6 @@
 # wq-autoforge
 
-Layer 1 adds a 3X Theme worker, a local dashboard, Genius rank diagnostics, and a Commander MCP server. The worker can run simulations and tag qualified candidates. Alpha submission is always a human action in BRAIN.
+Layer 2 runs 3X Theme and regular Pyramid research. The local dashboard, Genius rank diagnostics, and Commander MCP server expose research evidence. The worker can run simulations and tag qualified candidates. Alpha submission is always a human action in BRAIN.
 
 Run these from the repository root with the dedicated Windows virtual environment:
 
@@ -15,9 +15,9 @@ BRAIN credentials come from the complete `BRAIN_EMAIL` / `BRAIN_PASSWORD` pair o
 
 TianxiCode serves `http://127.0.0.1:8787/v1`; configure role chains in `config/models.json`. To enable Feishu, copy `config/notify.example.json` to the ignored `config/notify.json`, enable it and provide the URL and optional signing secret through `FEISHU_WEBHOOK_URL` / `FEISHU_SECRET`.
 
-Open [the command center](http://127.0.0.1:8899) to inspect the plan and add Theme seeds. Run `Start-Autoforge.cmd` for both processes or use `--worker-only` to start just the worker. For one controlled cycle use `python -m wq_autoforge.cli run-once --seed-id ID`. After Stop, set the status to RUNNING and start the worker again. After a CAPTCHA, first resolve the challenge in BRAIN, then confirm in the command center.
+Open [the command center](http://127.0.0.1:8899) to inspect the plan and add Theme or Pyramid seeds. Run `Start-Autoforge.cmd` for both processes or use `--worker-only` to start just the worker. For one controlled cycle use `python -m wq_autoforge.cli run-once --track pyramid` or select a specific pending seed with `--seed-id ID`. The Pyramid targets button reads live gaps on demand. After Stop, set the status to RUNNING and start the worker again. After a CAPTCHA, first resolve the challenge in BRAIN, then confirm in the command center.
 
-The worker uses one batch at a time within the configured two-job ceiling. Its automatic Theme allowance is the lesser of the weighted Theme budget and the daily cap minus reserve. It charges before dispatch, never replays an uncertain submission, and checks known interrupted jobs before accepting new work. A submission with no confirmed location holds the queue for up to one hour and remains recorded for review. If QUICK is unavailable, the worker uses default FULL and records that choice. Paths in `config/tracks.json` are relative to the repository root.
+The worker uses one batch at a time within the configured two-job ceiling. The default New York daily limit is 4,000 simulations, of which 3,000 are available to the automatic worker and 1,000 are reserved. Theme and Pyramid use their base allocations in priority order before sharing unused automatic budget. SuperAlpha is included in accounting and does not run in Layer 2. The worker charges before dispatch and checks interrupted jobs before accepting new work. A simulation request with no confirmed location holds the queue for up to one hour and remains recorded for review. If QUICK is unavailable, the worker uses default FULL and records that choice. Paths in `config/tracks.json` are relative to the repository root.
 
 Configure the Commander as a STDIO server with the repository as its working directory: `.venv\Scripts\python.exe -X utf8 -m wq_autoforge.cli mcp`. Use the [daily Commander guide](skills/daily-commander/SKILL.md) for the 21:00 China time workflow. The default daily brief and dashboard What-If use the local Genius cache when available. Populate it with the dashboard refresh or `genius-rank --refresh`. The first full board fetch may take several minutes.
 

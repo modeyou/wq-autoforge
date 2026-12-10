@@ -11,7 +11,7 @@
 </style>
 </head>
 <body>
-<header><div><div class="brand"><span class="mark" aria-hidden="true">AF</span><div><h1>Autoforge 指挥台</h1><small>WorldQuant BRAIN · Layer 1</small></div></div><span class="pill" id="state">连接中</span></div></header>
+<header><div><div class="brand"><span class="mark" aria-hidden="true">AF</span><div><h1>Autoforge 指挥台</h1><small>WorldQuant BRAIN · Layer 2</small></div></div><span class="pill" id="state">连接中</span></div></header>
 <main>
 <nav aria-label="工作区" role="tablist">
 <button id="tab-overview" role="tab" aria-selected="true" aria-controls="overview">运行总览</button>
@@ -28,6 +28,9 @@
 <div class="metric"><small>活跃种子 / 批次</small><div class="value" id="activity">—</div><div class="meta mono" id="activity-id"></div><div class="meta" id="heartbeat"></div></div>
 <div class="metric"><small>ProdCorr 冷却</small><div class="value mono" id="cooldown">—</div><div class="meta" id="counts"></div></div>
 </div></div>
+<div class="section"><div class="section-title"><h3>赛道配额</h3><small id="reserve"></small></div>
+<div id="track-budget" class="table-wrap"></div>
+<p class="meta" id="diversity"></p></div>
 <div class="section"><div class="section-title"><h3>执行计划</h3><small class="mono" id="plan-version"></small></div>
 <form id="plan" class="fields compact"><label>每日上限<input required type="number" name="daily_sim_limit" min="1" max="4000"></label>
 <label>Theme %<input required type="number" name="theme" min="0" max="100" step="any"></label>
@@ -37,12 +40,13 @@
 <div class="section"><div class="section-title"><h3>实时事件</h3><small>每 5 秒更新</small></div><div id="events" class="table-wrap events"></div></div>
 </section>
 <section id="seeds" role="tabpanel" aria-labelledby="tab-seeds" hidden>
-<div class="section"><div class="section-title"><h2>研究种子</h2><button class="primary" id="open-seed">＋ 添加种子</button></div><div id="seed-table" class="table-wrap"></div></div>
+<div class="section"><div class="section-title"><h2>研究种子</h2><div class="actions"><div class="actions" role="group" aria-label="种子赛道" data-track-group="seeds"></div><button class="primary" id="open-seed">＋ 添加种子</button></div></div><div id="seed-table" class="table-wrap"></div></div>
 </section>
 <section id="candidates" role="tabpanel" aria-labelledby="tab-candidates" hidden>
-<div class="section"><div class="section-title"><h2>精选候选池</h2><label>状态<select id="candidate-filter"><option value="">全部</option><option value="READY">READY</option><option value="SUBMITTED">SUBMITTED</option><option value="DISCARDED">DISCARDED</option></select></label></div><div id="candidate-table" class="table-wrap"></div></div>
+<div class="section"><div class="section-title"><h2>精选候选池</h2><div class="actions"><div class="actions" role="group" aria-label="候选赛道" data-track-group="candidates"></div><label>状态<select id="candidate-filter"><option value="">全部</option><option value="READY">READY</option><option value="SUBMITTED">SUBMITTED</option><option value="DISCARDED">DISCARDED</option></select></label></div></div><div id="candidate-table" class="table-wrap"></div></div>
 </section>
 <section id="diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
+<div class="section"><div class="section-title"><h2>金字塔缺口</h2><button id="fetch-pyramids">拉取金字塔缺口</button></div><div id="pyramid-targets"></div></div>
 <div class="section"><div class="section-title"><h2>Genius 排名</h2><button id="refresh-genius">↻ 刷新排名</button></div>
 <form class="fields" id="what-if"><label>Operator Avg<input type="number" name="operatorAvg" min="0" step="any" placeholder="4.5"></label>
 <label>Operator Count<input type="number" name="operatorCount" min="0" step="1" placeholder="50"></label>
@@ -53,7 +57,7 @@
 </main>
 <dialog id="seed-dialog" aria-labelledby="seed-title"><form id="seed-form" class="form-grid">
 <div class="span section-title"><h2 id="seed-title">添加种子</h2><button type="button" id="close-seed" aria-label="关闭">×</button></div>
-<label>赛道<select name="track"><option value="theme">Theme</option><option value="pyramid">Pyramid</option><option value="super_alpha">Super Alpha</option></select></label>
+<label>赛道<select name="track"><option value="theme">Theme</option><option value="pyramid">Pyramid</option></select></label>
 <label>地区<input name="region" required value="USA"></label><label>Universe<input name="universe" required value="TOP3000"></label>
 <label>Delay<input name="delay" type="number" min="0" max="1" value="1" required></label>
 <label>数据集 ID<input name="dataset_id" required></label><label>优先级<input name="priority" type="number" min="0" max="100" value="80" required></label>
@@ -68,6 +72,8 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const tabs = [...document.querySelectorAll('[role=tab]')];
+const trackNames={theme:'Theme',pyramid:'Pyramid',super_alpha:'SuperAlpha'};
+const trackFilters={seeds:'',candidates:''};
 let current = 'overview', runtime = '', planDirty = false, whatIf = '', loading = false;
 function el(tag, text, cls) {
   const node=document.createElement(tag);
@@ -108,7 +114,14 @@ function overview(o) {
   runtime=o.status; $('state').textContent=runtime; $('state').className='pill '+(runtime==='RUNNING'?'ok':runtime==='PAUSED_CAPTCHA'?'bad':'warn');
   $('quota').textContent=o.daily_sim_count.toLocaleString()+' / '+o.daily_sim_limit.toLocaleString();
   $('quota-bar').max=o.daily_sim_limit; $('quota-bar').value=o.daily_sim_count;
-  $('quota-note').textContent='NY '+o.ny_date+' · Theme 自动上限 '+o.automatic_theme_limit+' · 预留 '+o.reserve_sim_buffer;
+  $('quota-note').textContent='NY '+o.ny_date+' · 自动上限 '+o.automatic_total_limit;
+  $('reserve').textContent='Reserve '+o.reserve_sim_buffer.toLocaleString();
+  table('track-budget',['赛道','已用','基础配额'],Object.entries(trackNames).map(([t,name])=>
+    [name,o.track_sim_counts[t],o.track_base_limits[t]]),'暂无配额');
+  const review=o.latest_diversity_review, score=review?.scorecard;
+  const diversityStatus=score ? ((score.unique_structure_ratio||0)<0.5||score.near_duplicate_pair_count>0?'需复查':'正常') : '暂无审查';
+  $('diversity').textContent='Pyramid 已完成 '+o.pyramid_batch_counter+' 批 · '+diversityStatus+
+    (score?'（第 '+review.batch_counter+' 批 · 独特结构 '+pct(score.unique_structure_ratio)+' · 近重复 '+score.near_duplicate_pair_count+' 对）':'');
   const a=o.worker_activity;
   $('activity').textContent=a?.phase || '空闲';
   $('activity-id').textContent=a ? [a.seed_id,a.batch_id,a.location].filter(Boolean).join(' / ') : '';
@@ -126,15 +139,15 @@ function events(rows) {
   table('events',['时间','级别','事件','证据'],rows.map(r=>[when(r.created_at),badge(r.level,r.level==='ERROR'?'bad':r.level==='WARNING'?'warn':'info'),r.event_type,el('code',JSON.stringify(r.payload_json))]),'尚无事件');
 }
 function seeds(rows) {
-  table('seed-table',['优先级','范围 / 数据集','假设','状态','操作'],rows.map(r=>{
+  table('seed-table',['优先级','范围 / 数据集','金字塔键','假设','状态','操作'],rows.map(r=>{
     const change=el('select');change.setAttribute('aria-label','更改种子状态');
     for(const value of [r.status,...new Set(['PENDING','CANCELLED'].filter(s=>s!==r.status))]){const option=el('option',value);option.value=value;change.append(option);}
     change.addEventListener('change',()=>perform(change,async()=>{await api('seeds/'+encodeURIComponent(r.seed_id)+'/status',{status:change.value});await load();}));
-    return [r.priority,[r.track,r.region,r.universe,r.dataset_id].join(' / '),r.hypothesis,badge(r.status,r.status==='RUNNING'?'ok':r.status==='STUCK'?'warn':'info'),change];
+    return [r.priority,[r.track,r.region,r.universe,r.dataset_id].join(' / '),r.pyramid_key||'—',r.hypothesis,badge(r.status,r.status==='RUNNING'?'ok':r.status==='STUCK'?'warn':'info'),change];
   }), '当前没有研究种子');
 }
 function candidates(rows) {
-  table('candidate-table',['等级 / Alpha','范围','表达式','Sharpe / Fit','换手 / 收益','回撤 / Margin','3Y CV','Self / Prod','状态 / 操作'],rows.map(r=>{
+  table('candidate-table',['等级 / Alpha','范围','金字塔键','表达式','Sharpe / Fit','换手 / 收益','回撤 / Margin','3Y CV','Self / Prod','MutualCorr','状态 / 操作'],rows.map(r=>{
     const mx=r.metrics_json, rb=r.robustness_json, id=encodeURIComponent(r.alpha_id);
     const ops=el('div',null,'actions');
     ops.append(badge(r.status,r.status==='READY'?'ok':'info'));
@@ -145,7 +158,7 @@ function candidates(rows) {
     const expr=el('div',null,'expr');expr.style.minWidth='190px';expr.append(el('code',r.expression),el('br'),action('⧉ 复制',async()=>{await navigator.clipboard.writeText(r.expression);message('已复制表达式');},'','复制完整表达式'));
     const tier=el('div');tier.append(badge(r.tier,r.tier==='A'?'info':'ok'),el('br'),el('code',r.alpha_id),el('br'),el('small',r.props_tagged?'已标记':'未标记'));
     const corr=fmt(r.self_corr,3)+' / '+fmt(r.prod_corr,3);
-    return [tier,[r.region,r.universe,r.dataset_id].join(' / '),expr,fmt(mx.sharpe)+' / '+fmt(mx.fitness),pct(mx.turnover)+' / '+pct(mx.returns),pct(mx.drawdown)+' / '+fmt(typeof mx.margin==='number'?mx.margin*10000:null)+' bp',fmt(rb.recent_3y_cv,3)+' '+r.robustness_verdict,corr,ops];
+    return [tier,[r.track,r.region,r.universe,r.dataset_id].join(' / '),r.pyramid_key||'—',expr,fmt(mx.sharpe)+' / '+fmt(mx.fitness),pct(mx.turnover)+' / '+pct(mx.returns),pct(mx.drawdown)+' / '+fmt(typeof mx.margin==='number'?mx.margin*10000:null)+' bp',fmt(rb.recent_3y_cv,3)+' '+r.robustness_verdict,corr,fmt(r.mutual_corr,3),ops];
   }),'当前没有符合筛选条件的候选');
 }
 function genius(data) {
@@ -175,8 +188,15 @@ async function report() {
 async function load(includeDiagnostics=true) {
   if(current==='overview'){
     const [o,e]=await Promise.all([api('overview'),api('events?limit=80')]);overview(o);events(e);
-  } else if(current==='seeds') seeds(await api('seeds'));
-  else if(current==='candidates') candidates(await api('candidates?status='+encodeURIComponent($('candidate-filter').value)));
+  } else if(current==='seeds' || current==='candidates'){
+    const view=current, track=trackFilters[view], status=view==='candidates'?$('candidate-filter').value:'';
+    const query=new URLSearchParams();
+    if(track)query.set('track',track);
+    if(status)query.set('status',status);
+    const rows=await api(view+'?'+query);
+    if(current===view && trackFilters[view]===track && (view==='seeds'||$('candidate-filter').value===status))
+      (view==='seeds'?seeds:candidates)(rows);
+  }
   else if(includeDiagnostics) {const [rank]=await Promise.all([api('genius?what_if='+encodeURIComponent(whatIf)),reports()]);genius(rank);}
 }
 function activate(tab) {
@@ -209,6 +229,30 @@ $('seed-form').addEventListener('submit',e=>{e.preventDefault();perform(e.submit
   }catch(err){$('seed-message').textContent=err.message;}
 });});
 $('candidate-filter').onchange=()=>load().catch(e=>message(e.message,true));
+for(const group of document.querySelectorAll('[data-track-group]')){
+  const view=group.dataset.trackGroup;
+  for(const [track,label] of [['','全部'],['theme','Theme'],['pyramid','Pyramid']]){
+    const btn=action(label,async()=>{
+      trackFilters[view]=track;
+      for(const item of group.children){
+        item.setAttribute('aria-pressed',item===btn);
+        item.classList.toggle('primary',item===btn);
+      }
+      await load();
+    },track?'':'primary');
+    btn.setAttribute('aria-pressed',!track);group.append(btn);
+  }
+}
+$('fetch-pyramids').onclick=()=>perform($('fetch-pyramids'),async()=>{
+  const data=await api('pyramids');
+  const host=$('pyramid-targets');host.replaceChildren();
+  for(const [key,label] of [['half_lit','半亮'],['high_multiplier_unlit','高倍率未点亮']]){
+    const wrap=el('div',null,'table-wrap');
+    host.append(el('h3',label,'meta'),wrap);
+    table(wrap,['地区','Delay','类别','当前','缺口','倍率'],data[key].map(r=>
+      [r.region,r.delay,r.category,r.count,r.remaining,fmt(r.multiplier)]),'暂无缺口');
+  }
+});
 $('report-date').onchange=()=>report().catch(e=>message(e.message,true));
 $('what-if').addEventListener('submit',e=>{e.preventDefault();perform(e.submitter,async()=>{
   const f=new FormData(e.target);whatIf=['operatorAvg','operatorCount'].filter(k=>f.get(k)!=='').map(k=>k+'='+f.get(k)).concat(f.get('extra')).filter(Boolean).join(',');

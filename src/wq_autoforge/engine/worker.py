@@ -14,7 +14,9 @@ from ..filelock import file_lock
 from ..llm.router import LLMRouter
 from ..notify.feishu import FeishuError, FeishuNotifier
 from ..ops.genius_rank import ny_now
-from ..tracks.theme_track import ThemeTrackRunner, automatic_limit
+from ..tracks.pyramid_track import PyramidTrackRunner
+from ..tracks.theme_track import ThemeTrackRunner
+from .scheduler import SUPPORTED_WORKER_TRACKS, compute_budget_snapshot, select_next_track
 
 
 def notifier_for(root):
@@ -51,17 +53,21 @@ class AutoforgeWorker:
             yield
 
     def _limit(self):
-        return automatic_limit(load_tracks_config(self.config / "tracks.json"), load_plan(self.config / "plan.json"))
+        tracks, plan = load_tracks_config(self.config / "tracks.json"), load_plan(self.config / "plan.json")
+        return compute_budget_snapshot(tracks, plan, 0, {})["automatic_total_limit"]
 
-    def _low_ammo(self, notifier, count):
+    def _low_ammo(self, notifier, track, count):
         now = time.time()
-        last = self.store.get_runtime_kv("last_low_ammo_alert")
+        key = "last_low_ammo_alert" if track == "theme" else f"last_low_ammo_alert:{track}"
+        last = self.store.get_runtime_kv(key)
         if count >= 3 or last is not None and now - last < 6 * 3600:
             return
-        self.store.set_runtime_kv("last_low_ammo_alert", now)
-        self.store.log_event("LOW_AMMO", {"pending_theme_seeds": count}, level="WARNING")
+        self.store.set_runtime_kv(key, now)
+        self.store.log_event("LOW_AMMO", {f"pending_{track}_seeds": count}, level="WARNING", track=track)
         try:
-            notifier.send_card("主题弹药不足", f"当前有 {count} 条待处理主题种子。", "orange")
+            if notifier is not None:
+                label = "主题" if track == "theme" else "金字塔"
+                notifier.send_card(f"{label}弹药不足", f"当前有 {count} 条待处理{label}种子。", "orange")
         except FeishuError as exc:
             self.store.log_event("FEISHU_FAILED", {"kind": "low_ammo", "error": str(exc)}, level="WARNING")
 
@@ -95,7 +101,7 @@ class AutoforgeWorker:
             pause_for_captcha(self.store, notifier)
         return len(interrupted) + len(unknown)
 
-    def _cycle(self, seed_id=None):
+    def _cycle(self, seed_id=None, track_filter=None):
         self.store.set_runtime_kv("worker_heartbeat", datetime.now(timezone.utc).isoformat())
         state = self.store.get_runtime_status()
         if state != "RUNNING":
@@ -112,29 +118,53 @@ class AutoforgeWorker:
         if unresolved:
             return {"status": "WAITING_REMOTE", "unresolved_batches": unresolved}
         day = ny_now().date().isoformat()
-        limit = automatic_limit(tracks, plan)
         count = self.store.get_daily_sim_count(day)
+        track_used = self.store.get_all_track_daily_sim_counts(day)
+        snapshot = compute_budget_snapshot(tracks, plan, count, track_used)
+        limit = snapshot["automatic_total_limit"]
         if count >= limit:
             marker = [day, limit]
             if self.store.get_runtime_kv("budget_exhausted_marker") != marker:
                 self.store.set_runtime_kv("budget_exhausted_marker", marker)
                 self.store.log_event("DAILY_BUDGET_EXHAUSTED", {"ny_date": day, "count": count, "limit": limit})
             return {"status": "BUDGET_EXHAUSTED", "ny_date": day, "count": count, "limit": limit}
-        if "theme" not in plan.active_focus:
-            return {"status": "IDLE", "reason": "theme_not_in_active_focus"}
-        pending = self.store.list_idea_seeds("PENDING", "theme", limit=3)
-        self._low_ammo(notifier, len(pending))
+        pending = {}
+        for track in SUPPORTED_WORKER_TRACKS:
+            if track in plan.active_focus:
+                pending[track] = len(self.store.list_idea_seeds("PENDING", track, limit=3))
+                self._low_ammo(notifier, track, pending[track])
         seed_id = seed_id or None
-        seed = self.store.claim_next_pending_seed(("theme",), seed_id=seed_id)
+        overflow = False
+        if seed_id:
+            candidate = self.store.get_idea_seed(seed_id)
+            if (candidate is None or candidate["track"] not in SUPPORTED_WORKER_TRACKS
+                    or candidate["status"] != "PENDING" or track_filter not in {None, candidate["track"]}):
+                return {"status": "IDLE", "reason": "seed_unavailable"}
+            selected, track_cap = candidate["track"], limit
+        else:
+            selected, track_cap, overflow = select_next_track(
+                tracks, plan, total_used=count, track_used=track_used, pending_by_track=pending,
+                preferred_track=track_filter)
+            if selected is None:
+                return {"status": "IDLE", "reason": "no_eligible_pending_seeds"}
+        seed = self.store.claim_next_pending_seed((selected,), seed_id=seed_id)
         if seed is None:
             return {"status": "IDLE", "reason": "seed_unavailable" if seed_id else "no_pending_seeds"}
+        if overflow:
+            self.store.log_event("BUDGET_OVERFLOW", {"track": selected, "ny_date": day, "track_cap": track_cap},
+                                 track=selected)
         try:
             with ExitStack() as scopes:
                 brain = scopes.enter_context(self.brain_factory(data_dir=self.data))
                 router = scopes.enter_context(self.router_factory(
                     models, on_fallback=lambda data: self.store.log_event("LLM_FALLBACK", data, level="WARNING")))
-                runner = ThemeTrackRunner(self.store, brain, router, tracks, notifier, self.pnl, plan=plan,
-                                          root_dir=self.root, budget_limit=self._limit)
+                args = (self.store, brain, router, tracks, notifier, self.pnl)
+                if selected == "theme":
+                    runner = ThemeTrackRunner(*args, plan=plan, root_dir=self.root, budget_limit=self._limit,
+                                              track_budget_limit=lambda: track_cap)
+                else:
+                    runner = PyramidTrackRunner(*args, plan=plan, root_dir=self.root,
+                                                total_budget_limit=limit, track_budget_limit=track_cap)
                 return runner.run_seed(seed, sleep_fn=self.sleep)
         except CaptchaRequiredError:
             pause_for_captcha(self.store, notifier)
@@ -143,9 +173,9 @@ class AutoforgeWorker:
             self.store.update_seed_status(seed["seed_id"], "STUCK", expected="RUNNING")
             raise
 
-    def run_once(self, seed_id: str | None = None) -> dict:
+    def run_once(self, seed_id: str | None = None, track: str | None = None) -> dict:
         with self._lease():
-            return self._cycle(seed_id)
+            return self._cycle(seed_id, track_filter=track)
 
     def run_forever(self, poll_interval: float = 15.0):
         if not isfinite(poll_interval) or poll_interval <= 0:

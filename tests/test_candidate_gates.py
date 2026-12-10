@@ -95,6 +95,8 @@ def test_pyramid_evaluator_rejects_banned_infix_operator(regular, cfg, expr):
 
 
 def test_pyramid_evaluates_risk_trade_fields_and_403_budget(regular, cfg):
+    regular["is"]["margin"] = 0.0006
+    regular["is"]["checks"][1]["value"] = 1.61
     constraints = dict(field_count=1, prod_corr=0.70, self_corr=0.50, mutual_corr=0.40)
     assert evaluate_pyramid_candidate(regular, cfg, **constraints)[:2] == (True, "S")
     regular["regular"]["operatorCount"] = 12

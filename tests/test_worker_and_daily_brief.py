@@ -24,8 +24,8 @@ def root(tmp_path):
     return tmp_path
 
 
-def seed(store, name, priority=10):
-    store.upsert_idea_seed(seed_id=name, track="theme", priority=priority, region="USA", universe="TOP3000",
+def seed(store, name, priority=10, track="theme"):
+    store.upsert_idea_seed(seed_id=name, track=track, priority=priority, region="USA", universe="TOP3000",
                            delay=1, dataset_id="sample", hypothesis="study", prototype_expressions_json=[],
                            stop_criteria_json={})
 
@@ -49,7 +49,8 @@ def test_worker_hot_budget_and_low_ammo_once(root):
     worker = AutoforgeWorker(root, brain_factory=brain, router_factory=router, notifier_factory=lambda _: notify)
     assert worker.run_once()["status"] == "IDLE"
     assert worker.run_once()["status"] == "IDLE"
-    assert notify.send_card.call_count == 1 and notify.send_card.call_args.args[-1] == "orange"
+    assert notify.send_card.call_count == 2 and all(c.args[-1] == "orange" for c in notify.send_card.call_args_list)
+    assert {event["track"] for event in worker.store.list_events(event_type="LOW_AMMO")} == {"theme", "pyramid"}
     plan = root / "config/plan.json"
     data = json.loads(plan.read_text())
     data["daily_sim_limit"] = 1001
@@ -116,6 +117,7 @@ def test_daily_brief_allowlists_live_shapes_and_uses_actual_24h_counts(root):
     store = AutoforgeStore(root / "data/autoforge.sqlite")
     cfg = load_tracks_config(root / "config/tracks.json")
     seed(store, "pending")
+    seed(store, "pending-pyramid", track="pyramid")
     brain = Mock()
     brain.get_themes.return_value = [{"id": "theme", "name": "An active theme", "multiplier": 3, "user": "PRIVATE"},
                                      {"id": "old", "endDate": "1900-01-01"}]
@@ -132,6 +134,9 @@ def test_daily_brief_allowlists_live_shapes_and_uses_actual_24h_counts(root):
     store.log_event("LLM_USAGE", {"input_tokens": 10, "output_tokens": 3})
     store.log_event("SIMS_RESERVED", {"count": 7})
     store.log_event("THEME_RUN_FINISHED", {"status": "EXHAUSTED"})
+    store.log_event("PYRAMID_RUN_FINISHED", {"status": "STUCK"}, track="pyramid")
+    store.log_event("PYRAMID_DIVERSITY_REVIEW", {"batch_counter": 10}, track="pyramid")
+    store.reserve_simulations(ny_now().date().isoformat(), 4, 3000, track="pyramid")
     report = collect_daily_brief(store, brain, cfg)
     assert "PRIVATE" not in str(report)
     assert report["consultant"]["metrics"]["alphaCount"] == 123
@@ -139,6 +144,10 @@ def test_daily_brief_allowlists_live_shapes_and_uses_actual_24h_counts(root):
     assert [r["category"] for r in report["pyramids"]["high_multiplier_unlit"]] == ["unlit"]
     assert report["last_24h"]["simulations_used"] == 7 and report["last_24h"]["llm_output_tokens"] == 3
     assert report["last_24h"]["pending_theme_seeds"] == 1
+    assert report["last_24h"]["pending_pyramid_seeds"] == 1
+    assert report["last_24h"]["track_sim_counts"] == {"theme": 0, "pyramid": 4, "super_alpha": 0}
+    assert report["last_24h"]["latest_diversity_review"] == {"batch_counter": 10}
+    assert report["last_24h"]["stalled_runs"][0]["track"] == "pyramid"
     assert report["genius"]["status"] == "cache_missing"
     brain.get_genius_board_page.assert_not_called()
     brain.get_self_id.assert_not_called()

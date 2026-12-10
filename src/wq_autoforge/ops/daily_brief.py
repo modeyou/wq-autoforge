@@ -97,7 +97,9 @@ def collect_daily_brief(store, brain, tracks_cfg, *, refresh_genius=False) -> di
     events = store.list_events(limit=None, since=since, event_type="LLM_USAGE")
     used = store.list_events(limit=None, since=since, event_type="SIMS_RESERVED")
     ready = store.list_candidates(status="READY", limit=None, since=since)
-    finished = store.list_events(limit=None, since=since, event_type="THEME_RUN_FINISHED")
+    finished = sorted((e for name in ("THEME_RUN_FINISHED", "PYRAMID_RUN_FINISHED")
+                       for e in store.list_events(limit=None, since=since, event_type=name)),
+                      key=lambda e: e["id"], reverse=True)
     return {"report_date_cst": day, "ny_date": ny_day, "themes": themes, "consultant": account,
             "pyramids": pyramids, "genius": genius, "last_24h": {
                 "runs": [_selected(r, ("run_id", "seed_id", "track", "status", "budget_used")) for r in runs],
@@ -105,11 +107,15 @@ def collect_daily_brief(store, brain, tracks_cfg, *, refresh_genius=False) -> di
                 "llm_calls": len(events),
                 "llm_input_tokens": sum(e["payload_json"].get("input_tokens") or 0 for e in events),
                 "llm_output_tokens": sum(e["payload_json"].get("output_tokens") or 0 for e in events),
-                "ready_candidates": [_selected(c, ("alpha_id", "tier", "region", "track", "dataset_id", "self_corr", "prod_corr"))
+                "ready_candidates": [_selected(c, ("alpha_id", "tier", "region", "track", "dataset_id",
+                                                    "pyramid_key", "self_corr", "prod_corr", "mutual_corr"))
                                      for c in ready],
-                "stalled_runs": [{"run_id": e["run_id"], **e["payload_json"]} for e in finished
+                "stalled_runs": [{"run_id": e["run_id"], "track": e["track"], **e["payload_json"]} for e in finished
                                  if e["payload_json"].get("status") in {"STUCK", "EXHAUSTED"}],
                 "pending_theme_seeds": len(store.list_idea_seeds("PENDING", "theme", limit=None)),
+                "pending_pyramid_seeds": len(store.list_idea_seeds("PENDING", "pyramid", limit=None)),
+                "track_sim_counts": store.get_all_track_daily_sim_counts(ny_day),
+                "latest_diversity_review": store.latest_diversity_review(),
             }}
 
 

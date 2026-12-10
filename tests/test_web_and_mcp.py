@@ -86,6 +86,44 @@ def test_web_genius_get_is_offline_and_explicit_refresh(web):
     factory.assert_called_once()
 
 
+def test_pyramid_overview_seed_filter_candidates_and_explicit_targets(web):
+    client, svc, brain, factory = web
+    store = svc.store
+    store.set_runtime_kv("pyramid_batch_counter", 10)
+    store.log_event("PYRAMID_DIVERSITY_REVIEW", {"batch_counter": 10}, track="pyramid")
+    status = client.get("/api/overview").json()
+    assert status["automatic_total_limit"] == 3000 and status["reserve_sim_buffer"] == 1000
+    assert status["track_base_limits"] == {"theme": 1650, "pyramid": 1050, "super_alpha": 300}
+    assert status["track_sim_counts"] == {"theme": 0, "pyramid": 0, "super_alpha": 0}
+    assert status["pyramid_batch_counter"] == status["latest_diversity_review"]["batch_counter"] == 10
+    fields = dict(region="USA", universe="TOP3000", delay=1, dataset_id="sample")
+    body = dict(**fields, hypothesis="test a signal", prototype_expressions=["rank(signal)"])
+    assert client.post("/api/seeds", json=body).status_code == 201
+    pyramid = client.post("/api/seeds", json=body | {"track": "pyramid", "pyramid_key": "USA:1:model"}).json()
+    assert client.get("/api/seeds?track=pyramid").json() == [pyramid]
+    store.upsert_candidate(**fields, alpha_id="p", track="pyramid", tier="S", expression="rank(signal)",
+                           pyramid_key="USA:1:model", mutual_corr=0.25, settings_json={}, metrics_json={},
+                           robustness_verdict="PASS", robustness_json={})
+    [candidate] = client.get("/api/candidates?track=pyramid").json()
+    assert candidate["pyramid_key"] == "USA:1:model" and candidate["mutual_corr"] == 0.25
+    assert client.get("/api/candidates?track=theme").json() == []
+    assert client.get("/").is_success
+    assert client.get("/api/pyramids?season=invalid").status_code == 422
+    assert client.get("/api/pyramids", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    factory.assert_not_called()
+    cell = {"region": "USA", "delay": 1, "category": {"id": "model", "owner": "PRIVATE"}}
+    brain.get_pyramid_alphas.return_value = {"pyramids": [{**cell, "alphaCount": 2}]}
+    brain.get_pyramid_multipliers.return_value = {"pyramids": [{**cell, "multiplier": 2}]}
+    targets = client.get("/api/pyramids?season=2026-10-01")
+    assert targets.status_code == 200 and "PRIVATE" not in targets.text
+    assert targets.json()["half_lit"][0]["remaining"] == 1
+    brain.get_pyramid_alphas.assert_called_once_with("2026-10-01", "2026-12-31")
+    brain.get_pyramid_multipliers.assert_called_once()
+    store.set_runtime_status("PAUSED_CAPTCHA")
+    assert client.get("/api/pyramids").status_code == 409
+    factory.assert_called_once()
+
+
 def test_fastmcp_registers_exact_surface_and_executes_local_tools(root):
     service = ControlService(root, brain_factory=Mock(side_effect=AssertionError("no real transport")))
     server = create_server(root, service=service)
