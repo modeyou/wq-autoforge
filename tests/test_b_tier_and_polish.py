@@ -9,6 +9,7 @@ from wq_autoforge.engine.worker import AutoforgeWorker
 from wq_autoforge.gates.checks import parse_alpha_checks
 from wq_autoforge.gates.repair_playbook import select_repair_recipes
 from wq_autoforge.ops.control import ControlService
+from wq_autoforge.tracks._common import _flip_sign
 from wq_autoforge.web.app import create_app
 from test_pyramid_track import PyramidBrain, run as run_pyramid, setup as setup_pyramid
 from test_theme_track import Brain as ThemeBrain, Router, setup as setup_theme
@@ -148,3 +149,29 @@ def test_repair_playbook_matches_prod_corr_fitness_and_2y_gaps():
     assert "ts_regression" in joined
     assert "12.5%-14%" in joined
     assert "2Y Sharpe" in joined
+
+
+def test_full_strong_negative_sharpe_triggers_auto_sign_flip_batch(tmp_path):
+    assert _flip_sign("-inverse(rank(signal))") == "inverse(rank(signal))"
+    assert _flip_sign("-(rank(signal))") == "rank(signal)"
+    assert _flip_sign("rank(signal)") == "-(rank(signal))"
+
+    brain = PyramidBrain()
+
+    def flip_sharpe(alpha):
+        code = (alpha.get("regular") or {}).get("code") or ""
+        if code.startswith("-"):
+            alpha["is"].update(sharpe=-3.89, fitness=-1.71, margin=-0.000385)
+            alpha["is"]["checks"] = [
+                {"name": "LOW_SHARPE", "result": "FAIL", "value": -3.89, "limit": 1.58},
+                {"name": "LOW_2Y_SHARPE", "result": "FAIL", "value": -3.25, "limit": 1.58},
+            ]
+        else:
+            alpha["is"].update(sharpe=3.89, fitness=1.71, margin=0.0007)
+
+    brain.change = flip_sharpe
+    runner, seed, store, _, _, _ = setup_pyramid(tmp_path, brain=brain, router=Router(["-rank(signal)"]))
+    out = run_pyramid(runner, seed, max_batches=4)
+    assert out["status"] == "DONE" and out["candidates"]
+    assert any(b["phase"] == "FLIP" for b in store.list_batches(out["run_id"]))
+    assert store.list_events(event_type="AUTO_SIGN_FLIP")

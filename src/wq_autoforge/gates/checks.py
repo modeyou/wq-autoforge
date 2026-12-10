@@ -355,6 +355,8 @@ def near_pass_polish_summary(alpha_details: dict[str, Any], parsed: ParsedChecks
     sharpe = _number(metrics.get("sharpe"))
     if sharpe is None:
         return None
+    if sharpe <= -1.50:
+        return f"inverted strong signal (Sharpe={sharpe:.2f}): flip sign and tune turnover/fitness"
     if not ((parsed.hard_fail_ra_count == 0 and sharpe >= 1.50)
             or (1 <= parsed.hard_fail_ra_count <= 2 and sharpe >= 1.58)):
         return None

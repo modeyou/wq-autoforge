@@ -22,7 +22,7 @@ from ..notify.feishu import FeishuError
 from ..ops.genius_rank import number
 from ._common import (
     BudgetExhausted, GuardedOSClient, RegularTrackRunner, RunInterrupted as RunInterrupted,
-    _ROTATIONS, _enqueue_polish_seed, _fingerprint, _live_choices, _metrics, _regional_lessons, _scorecard, _stage2_best,
+    _ROTATIONS, _enqueue_polish_seed, _fingerprint, _flip_sign, _live_choices, _metrics, _regional_lessons, _scorecard, _stage2_best,
 )
 
 
@@ -442,7 +442,24 @@ class ThemeTrackRunner(RegularTrackRunner):
             self._maybe_auto_polish(results)
         return ("DONE", "qualified candidates") if self.ready else ("STUCK", "no candidate cleared qualification")
 
+    def _flip_negative_results(self, batch_results, seen):
+        inverted = [
+            _flip_sign(expr)
+            for expr, _, alpha, _ in sorted(batch_results, key=lambda r: _metrics(r[2])["sharpe"] or 0.0)
+            if (s := _metrics(alpha)["sharpe"]) is not None and s <= -1.30
+        ]
+        if not inverted or self.batches >= self.max_batches:
+            return []
+        flipped = self._valid(inverted[:4], "FULL", pool=seen)
+        if not flipped:
+            return []
+        seen.extend(flipped)
+        self._event("AUTO_SIGN_FLIP", {"count": len(flipped), "expressions": [e[:140] for e in flipped]})
+        return self._execute_batch(self.run_id, "FLIP", flipped, self.settings, "FULL")
+
     def _improve(self, exprs, results):
+        seen = list(exprs)
+        results.extend(self._flip_negative_results(results, seen))
         originals = list(results)
         # Give the strongest signal the first deterministic setting trials.
         sweep_jobs = 0
@@ -455,7 +472,6 @@ class ThemeTrackRunner(RegularTrackRunner):
                 work = self._execute_batch(self.run_id, "FIT", [expr], variant, "FULL")
                 sweep_jobs += 1
                 results.extend(work)
-        seen = list(exprs)
         best_s, best_2y = _stage2_best(results)
         max_rounds = 6 if (best_s >= 1.3 or best_2y >= 1.2) else 4
         stale_rounds = 0
@@ -482,6 +498,17 @@ class ThemeTrackRunner(RegularTrackRunner):
             seen.extend(repaired)
             batch_res = self._execute_batch(self.run_id, f"REPAIR_{rnd}", repaired, self.settings, "FULL")
             results.extend(batch_res)
+            flipped_res = self._flip_negative_results(batch_res, seen)
+            if flipped_res:
+                results.extend(flipped_res)
+                # Run up to 2 deterministic FIT sweeps on a strong flipped signal if budget allows.
+                for f_expr, f_settings, f_alpha, f_checks in sorted(flipped_res, key=lambda r: -(_metrics(r[2])["sharpe"] or 0))[:1]:
+                    if (_metrics(f_alpha)["sharpe"] or 0) >= 1.3 and not self._qualified((f_expr, f_settings, f_alpha, f_checks)):
+                        for variant in _sweep(f_alpha, f_settings, self.neuts, self.cfg.theme.turnover_sweet_spot)[:2]:
+                            if self.batches >= self.max_batches or sweep_jobs >= 7:
+                                break
+                            results.extend(self._execute_batch(self.run_id, "FIT", [f_expr], variant, "FULL"))
+                            sweep_jobs += 1
             new_s, new_2y = _stage2_best(results)
             if new_s >= best_s + 0.03 or new_2y >= best_2y + 0.03:
                 best_s, best_2y, stale_rounds = max(best_s, new_s), max(best_2y, new_2y), 0

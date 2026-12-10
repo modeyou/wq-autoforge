@@ -63,6 +63,26 @@ def _scorecard(results, *, limit=6):
     return rows
 
 
+def _flip_sign(expr: str) -> str:
+    """Deterministically invert an expression's sign without adding redundant double negation."""
+    text = expr.strip()
+    if text.startswith("-(") and text.endswith(")"):
+        inner = text[2:-1].strip()
+        # Only strip outer -(...) when the parentheses are balanced as a single outer wrapper.
+        depth = 0
+        balanced = True
+        for i, ch in enumerate(inner):
+            depth += (ch == "(") - (ch == ")")
+            if depth < 0 or (depth == 0 and i < len(inner) - 1 and ch == ")"):
+                balanced = False
+                break
+        if balanced and depth == 0:
+            return inner
+    if text.startswith("-") and not text.startswith("--"):
+        return text[1:].strip()
+    return f"-({text})"
+
+
 def _stage2_best(results):
     sharpes = [abs(m["sharpe"]) for _, _, alpha, _ in results if (m := _metrics(alpha))["sharpe"] is not None]
     two_ys = [checks.two_year_sharpe for _, _, _, checks in results if checks.two_year_sharpe is not None]
@@ -90,7 +110,8 @@ def _enqueue_polish_seed(store, parent_seed: dict, *, alpha_id: str, expr: str, 
         f"POLISH {alpha_id} (Sharpe {sharpe:.2f}, Fit {fit_s}, 2Y {two_y_s}, hard_fail={checks.hard_fail_ra_count}): "
         f"fix [{gap_summary}] with bold structural rotation, auxiliary same-dataset fields, or orthogonalization."
     )[:1800]
-    prototypes = list(dict.fromkeys([expr, *(extra_exprs or [])]))[:3]
+    best_expr = _flip_sign(expr) if (metrics["sharpe"] or 0.0) < 0 else expr
+    prototypes = list(dict.fromkeys([best_expr, *(extra_exprs or [])]))[:3]
     criteria = {**parent_criteria, "quick": False, "polish_of": alpha_id}
     store.upsert_idea_seed(
         seed_id=child_id, track=parent_seed["track"], priority=priority,
