@@ -41,7 +41,9 @@
 <div class="section"><div class="section-title"><h3>实时事件</h3><small>每 5 秒更新</small></div><div id="events" class="table-wrap events"></div></div>
 </section>
 <section id="seeds" role="tabpanel" aria-labelledby="tab-seeds" hidden>
-<div class="section"><div class="section-title"><h2>研究种子</h2><div class="actions"><div class="actions" role="group" aria-label="种子赛道" data-track-group="seeds"></div><button class="primary" id="open-seed">＋ 添加种子</button></div></div><div id="seed-table" class="table-wrap"></div></div>
+<div class="section"><div class="section-title"><h2>研究种子</h2><div class="actions"><div class="actions" role="group" aria-label="种子赛道" data-track-group="seeds"></div><button class="primary" id="open-seed">＋ 添加种子</button></div></div>
+<p class="meta" style="margin:0 0 12px">状态说明：<b>待运行(PENDING)</b> 排队中 · <b>运行中(RUNNING)</b> 正在跑批 · <b>已出货(DONE)</b> 已产出过关候选 · <b>早停止损(EXHAUSTED)</b> 初筛未达线/网格跑完自动止损 · <b>受阻待查(STUCK)</b> 跑满批次未过关或中断需复盘 · <b>已取消(CANCELLED)</b> 手动取消</p>
+<div id="seed-table" class="table-wrap"></div></div>
 </section>
 <section id="candidates" role="tabpanel" aria-labelledby="tab-candidates" hidden>
 <div class="section"><div class="section-title"><h2>精选候选池</h2><div class="actions"><div class="actions" role="group" aria-label="候选赛道" data-track-group="candidates"></div><label>状态<select id="candidate-filter"><option value="">全部</option><option value="READY">READY</option><option value="SUBMITTED">SUBMITTED</option><option value="DISCARDED">DISCARDED</option></select></label></div></div><div id="candidate-table" class="table-wrap"></div></div>
@@ -75,6 +77,9 @@
 const $ = id => document.getElementById(id);
 const tabs = [...document.querySelectorAll('[role=tab]')];
 const trackNames={theme:'Theme',pyramid:'Pyramid',super_alpha:'SuperAlpha'};
+const phaseNames={PROFILE:'拉取字段与先验 (PROFILE)',QUICK:'3年快速初筛 (QUICK)',FULL:'10年完整回测 (FULL)',FIT:'换手/中性化调优 (FIT)',REPAIR_1:'结构修复 #1 (REPAIR)',REPAIR_2:'结构修复 #2 (REPAIR)',ROBUSTNESS:'近3年稳健性审计',PRODCORR:'生产相关性查重',PRODCORR_COOLDOWN:'ProdCorr 300s 冷却中',SUPER:'SuperAlpha 回测',SCREEN:'SuperAlpha 筛查',SCAN_REST:'扫描节奏休眠'};
+const seedStatusMeta={PENDING:['待运行','info','排队等待 Worker 领跑'],RUNNING:['运行中','ok','Worker 正在执行该种子'],DONE:['已出货','ok','已产出通过全部门禁与相关性查重的 READY 候选'],EXHAUSTED:['早停止损','info','初筛夏普未达线或网格穷尽，已自动止损省额度'],STUCK:['受阻待查','warn','跑满批次未出过关候选或异常中断，待 Gemini 复盘'],CANCELLED:['已取消','warn','已人工取消不再执行']};
+const candStatusMeta={READY:['待提交','ok'],SUBMITTED:['已提交','info'],DISCARDED:['已丢弃','warn']};
 const trackFilters={seeds:'',candidates:''};
 let current = 'overview', runtime = '', planDirty = false, whatIf = '', loading = false;
 function el(tag, text, cls) {
@@ -127,11 +132,19 @@ function overview(o) {
   const tickets=o.replenishment_tickets||[];
   $('replenishment').textContent=tickets.length?'SuperAlpha 补池工单：'+tickets.map(t=>t.region+'/D'+t.delay+'('+t.pool_size+'/'+t.preferred_pool_size+','+t.reason+')').join(' · '):'';
   const a=o.worker_activity;
-  $('activity').textContent=a?.phase || '空闲';
-  $('activity-id').textContent=a ? [a.seed_id,a.batch_id,a.location].filter(Boolean).join(' / ') : '';
+  $('activity').textContent=a ? (phaseNames[a.phase] || a.phase || '运行中') : '空闲';
+  if(a){
+    const target=[trackNames[a.track]||a.track,a.region,a.universe,a.dataset_id||'POOL'].filter(Boolean).join(' · ')+(a.pyramid_key?' ['+a.pyramid_key+']':'');
+    const simId=a.location?a.location.split('/').filter(Boolean).pop():'';
+    const tech=['种子 '+String(a.seed_id||'').slice(0,8),a.batch_id?'批次 '+String(a.batch_id).slice(0,8):'',simId?'BRAIN #'+simId:''].filter(Boolean).join(' · ');
+    $('activity-id').textContent=target+(tech?' — '+tech:'');
+    $('activity-id').title=[a.seed_id,a.batch_id,a.location].filter(Boolean).join(' / ');
+  } else {
+    $('activity-id').textContent=''; $('activity-id').title='';
+  }
   $('heartbeat').textContent='心跳 '+when(o.worker_heartbeat);
   $('cooldown').textContent=Math.ceil(o.prod_corr_cooldown_remaining)+' s';
-  $('counts').textContent='待处理 '+(o.seed_counts.PENDING||0)+' · 候选 '+o.candidate_counts.reduce((n,r)=>n+r.count,0);
+  $('counts').textContent='待运行 '+(o.seed_counts.PENDING||0)+' · 已出货 '+(o.seed_counts.DONE||0)+' · 精选候选 '+o.candidate_counts.reduce((n,r)=>n+r.count,0);
   $('plan-version').textContent='版本 '+o.latest_plan.version;
   if(!planDirty) {
     const f=$('plan').elements;
@@ -147,14 +160,17 @@ function seeds(rows) {
     const change=el('select');change.setAttribute('aria-label','更改种子状态');
     for(const value of [r.status,...new Set(['PENDING','CANCELLED'].filter(s=>s!==r.status))]){const option=el('option',value);option.value=value;change.append(option);}
     change.addEventListener('change',()=>perform(change,async()=>{await api('seeds/'+encodeURIComponent(r.seed_id)+'/status',{status:change.value});await load();}));
-    return [r.priority,[r.track,r.region,r.universe,r.dataset_id].join(' / '),r.pyramid_key||'—',r.hypothesis,badge(r.status,r.status==='RUNNING'?'ok':r.status==='STUCK'?'warn':'info'),change];
+    const [sLabel,sCls,sTip]=seedStatusMeta[r.status]||[r.status,'info',''];
+    const sPill=badge(sLabel+' '+r.status,sCls); sPill.title=sTip;
+    return [r.priority,[trackNames[r.track]||r.track,r.region,r.universe,r.dataset_id||'POOL'].join(' / '),r.pyramid_key||'—',r.hypothesis,sPill,change];
   }), '当前没有研究种子');
 }
 function candidates(rows) {
   table('candidate-table',['等级 / Alpha','范围','金字塔键','表达式','Sharpe / Fit','换手 / 收益','回撤 / Margin','3Y CV','Self / Prod','MutualCorr','状态 / 操作'],rows.map(r=>{
     const mx=r.metrics_json, rb=r.robustness_json, id=encodeURIComponent(r.alpha_id);
     const ops=el('div',null,'actions');
-    ops.append(badge(r.status,r.status==='READY'?'ok':'info'));
+    const [cLabel,cCls]=candStatusMeta[r.status]||[r.status,'info'];
+    ops.append(badge(cLabel+' '+r.status,cCls));
     if(r.status!=='SUBMITTED')ops.append(action('标记已提交',async()=>{
       if(confirm('确认该 Alpha 已由人工在 BRAIN 提交？')) {await api('candidates/'+id+'/status',{status:'SUBMITTED'}); await load();}
     }));

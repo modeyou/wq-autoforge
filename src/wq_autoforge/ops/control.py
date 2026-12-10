@@ -116,8 +116,13 @@ class ControlService:
         budget = compute_budget_snapshot(tracks, plan, self.store.get_daily_sim_count(day),
                                          self.store.get_all_track_daily_sim_counts(day))
         cooldown = ProdCorrRateLimiter(self.data / ".prod_corr.lock", self.data / ".prod_corr.json")
+        activity = self.store.get_runtime_kv("worker_activity")
+        if isinstance(activity, dict) and activity.get("seed_id"):
+            seed = self.store.get_idea_seed(activity["seed_id"])
+            if seed:
+                activity = {**activity, **{k: seed.get(k) for k in ("region", "universe", "dataset_id", "pyramid_key", "theme_id")}}
         return {"status": self.store.get_runtime_status(), "worker_heartbeat": self.store.get_runtime_kv("worker_heartbeat"),
-                "worker_activity": self.store.get_runtime_kv("worker_activity"), "ny_date": day,
+                "worker_activity": activity, "ny_date": day,
                 "daily_sim_count": budget["total_used"], "daily_sim_limit": budget["effective_daily_limit"],
                 "automatic_theme_limit": budget["track_base_limits"]["theme"],
                 "automatic_total_limit": budget["automatic_total_limit"],

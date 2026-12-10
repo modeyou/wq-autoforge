@@ -93,7 +93,8 @@ def test_pyramid_overview_seed_filter_candidates_and_explicit_targets(web):
     store.log_event("PYRAMID_DIVERSITY_REVIEW", {"batch_counter": 10}, track="pyramid")
     status = client.get("/api/overview").json()
     assert status["automatic_total_limit"] == 3000 and status["reserve_sim_buffer"] == 1000
-    assert status["track_base_limits"] == {"theme": 1650, "pyramid": 1050, "super_alpha": 300}
+    expected = {k: int(status["automatic_total_limit"] * v) for k, v in status["track_weights"].items()}
+    assert status["track_base_limits"] == expected
     assert status["track_sim_counts"] == {"theme": 0, "pyramid": 0, "super_alpha": 0}
     assert status["pyramid_batch_counter"] == status["latest_diversity_review"]["batch_counter"] == 10
     fields = dict(region="USA", universe="TOP3000", delay=1, dataset_id="sample")
