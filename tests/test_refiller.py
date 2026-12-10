@@ -243,3 +243,42 @@ def test_cli_refill_flags_and_json(monkeypatch, capsys):
     main(["refill-now", "--backend", "llm_router_gpt", "--force"])
     trigger.assert_called_once_with(backend="llm_router_gpt", force=True)
     assert json.loads(capsys.readouterr().out)["added"] == 2
+
+
+@pytest.mark.parametrize("chosen", ["deepseek-flash", "qwen4-max"])
+def test_scout_model_selection_prioritizes_chosen_model_with_fallback(root, setup, chosen):
+    store, plan, tracks, models = setup
+    plan.commander_refill.backends = ["llm_router_gpt"]
+    plan.commander_refill.scout_model = chosen
+    seen_candidates = []
+    brain, router = _fake_scout({"seeds": [_proposal("fresh")]})
+
+    def capture_router(effective_models, **_kwargs):
+        seen_candidates.append([c.model for c in effective_models.roles["commander_scout"].candidates])
+        return nullcontext(router)
+
+    instance = CommanderRefiller(
+        root, store, brain_factory=lambda **_: nullcontext(brain), router_factory=capture_router,
+    )
+    res = instance.maybe_refill(plan, tracks, models, total_used=0, automatic_limit=100, force=True)
+    assert res["status"] == "REPLENISHED" and res["added"] == 1
+    assert seen_candidates and seen_candidates[0][0] == chosen
+    assert set(seen_candidates[0]) == {c.model for c in models.roles["commander_scout"].candidates}
+
+
+def test_overview_exposes_available_scout_models_and_persists_choice(root):
+    from fastapi.testclient import TestClient
+    from wq_autoforge.ops.control import ControlService
+    from wq_autoforge.web.app import create_app
+
+    svc = ControlService(root, notifier_factory=lambda _: None)
+    with TestClient(create_app(root, service=svc)) as client:
+        ov = client.get("/api/overview").json()
+        avail = [m["model"] for m in ov["commander_refill_status"]["available_scout_models"]]
+        assert "deepseek-flash" in avail and "qwen4-max" in avail
+        current = ov["latest_plan"]["commander_refill"]
+        res = client.post("/api/control/plan", json={"commander_refill": {**current, "scout_model": "qwen4-max"}})
+        assert res.status_code == 200
+        assert res.json()["commander_refill"]["scout_model"] == "qwen4-max"
+        ov2 = client.get("/api/overview").json()
+        assert ov2["commander_refill_status"]["scout_model"] == "qwen4-max"

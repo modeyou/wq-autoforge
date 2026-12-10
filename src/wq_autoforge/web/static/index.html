@@ -43,12 +43,19 @@
 <div class="fields compact" style="flex-basis:100%;align-items:center">
 <label class="row"><input type="checkbox" name="refill_enabled" style="width:auto">启用自动补弹</label>
 <label>主研策略<select name="refill_backends">
-<option value="antigravity_gemini,llm_router_gpt">Gemini 优先 + GPT 兜底</option>
+<option value="antigravity_gemini,llm_router_gpt">Gemini 优先 + API 模型兜底</option>
 <option value="antigravity_gemini">仅 Gemini</option>
-<option value="llm_router_gpt,antigravity_gemini">GPT 优先 + Gemini 兜底</option>
-<option value="llm_router_gpt">仅 GPT</option>
+<option value="llm_router_gpt,antigravity_gemini">API 模型优先 + Gemini 兜底</option>
+<option value="llm_router_gpt">仅 API 模型</option>
 </select></label>
 <label>Gemini 档位<select name="antigravity_model"><option value="pro">pro</option><option value="flash">flash</option></select></label>
+<label>API 补弹模型<select name="scout_model">
+<option value="auto">自动按链路 (GPT → Qwen4-Max → DeepSeek)</option>
+<option value="gpt-6.2-astra">gpt-6.2-astra (high)</option>
+<option value="gpt-6.2-sol">gpt-6.2-sol (high)</option>
+<option value="qwen4-max">qwen4-max (medium)</option>
+<option value="deepseek-flash">deepseek-flash (medium)</option>
+</select></label>
 <label>最低触发阈值<input required type="number" name="min_pending_total" min="0" max="50"></label>
 <label>冷却分钟<input required type="number" name="cooldown_minutes" min="5" max="1440"></label>
 <label>每日上限<input required type="number" name="max_daily_refills" min="1" max="24"></label>
@@ -95,7 +102,7 @@
 const $ = id => document.getElementById(id);
 const tabs = [...document.querySelectorAll('[role=tab]')];
 const trackNames={theme:'Theme',pyramid:'Pyramid',super_alpha:'SuperAlpha'};
-const phaseNames={PROFILE:'拉取字段与先验 (PROFILE)',QUICK:'3年快速初筛 (QUICK)',QUICK_PIVOT:'灰区诊断转向 (QUICK_PIVOT)',FULL:'10年完整回测 (FULL)',FLIP:'强负信号自动反号 (FLIP)',FIT:'换手/中性化调优 (FIT)',REPAIR_1:'结构修复 #1 (REPAIR)',REPAIR_2:'结构修复 #2 (REPAIR)',REPAIR_3:'结构修复 #3 (REPAIR)',REPAIR_4:'结构修复 #4 (REPAIR)',REPAIR_5:'结构修复 #5 (REPAIR)',REPAIR_6:'结构修复 #6 (REPAIR)',ROBUSTNESS:'近3年稳健性审计',PRODCORR:'生产相关性查重',PRODCORR_COOLDOWN:'ProdCorr 300s 冷却中',SUPER:'SuperAlpha 回测',SCREEN:'SuperAlpha 筛查',SCAN_REST:'扫描节奏休眠'};
+const phaseNames={PROFILE:'拉取字段与先验 (PROFILE)',QUICK:'3年快速初筛 (QUICK)',QUICK_PIVOT:'灰区诊断转向 (QUICK_PIVOT)',FULL:'10年完整回测 (FULL)',FLIP:'强负信号自动反号 (FLIP)',FIT:'换手/中性化调优 (FIT)',REPAIR_1:'结构修复 #1 (REPAIR)',REPAIR_2:'结构修复 #2 (REPAIR)',REPAIR_3:'结构修复 #3 (REPAIR)',REPAIR_4:'结构修复 #4 (REPAIR)',REPAIR_5:'结构修复 #5 (REPAIR)',REPAIR_6:'结构修复 #6 (REPAIR)',ROBUSTNESS:'近3年稳健性审计',PRODCORR:'生产相关性查重',PRODCORR_COOLDOWN:'ProdCorr 冷却中',SUPER:'SuperAlpha 回测',SCREEN:'SuperAlpha 筛查',SCAN_REST:'扫描节奏休眠'};
 const seedStatusMeta={PENDING:['待运行','info','排队等待 Worker 领跑'],RUNNING:['运行中','ok','Worker 正在执行该种子'],DONE:['已出货','ok','已产出通过全部门禁与相关性查重的 READY 候选'],EXHAUSTED:['早停止损','info','初筛夏普未达线或网格穷尽，已自动止损省额度'],STUCK:['受阻待查','warn','跑满批次未出过关候选或异常中断，待 Gemini 复盘'],CANCELLED:['已取消','warn','已人工取消不再执行']};
 const candStatusMeta={READY:['待提交','ok'],SUBMITTED:['已提交','info'],DISCARDED:['已丢弃','warn']};
 const trackFilters={seeds:'',candidates:''};
@@ -135,7 +142,7 @@ const fmt=(n,d=2)=>typeof n==='number'?n.toFixed(d):'—';
 const pct=n=>typeof n==='number'?fmt(n*100,1)+'%':'—';
 const when=s=>s?new Date(s).toLocaleString('zh-CN',{hour12:false}):'—';
 const badge=(s,c)=>el('span',s,'pill '+c);
-const refillBackends={antigravity_gemini:'Gemini',llm_router_gpt:'GPT'};
+const refillBackends={antigravity_gemini:'Gemini',llm_router_gpt:'API模型'};
 const refillNumbers=['min_pending_total','cooldown_minutes','max_daily_refills','target_seeds_per_refill'];
 const refillReasons={paused_captcha:'等待人工验证',worker_not_running:'Worker 未运行',budget_exhausted:'配额已用完',
   sufficient_ammo:'种子充足',cooldown:'冷却中',daily_cap_reached:'已达每日上限',disabled:'自动补弹未启用',in_progress:'已有补弹正在进行'};
@@ -182,6 +189,18 @@ function overview(o) {
     if(model.options.length>2)model.remove(2);
     if(!['pro','flash'].includes(refill.antigravity_model))model.add(new Option(refill.antigravity_model,refill.antigravity_model));
     model.value=refill.antigravity_model;
+    const scout=f.scout_model;
+    const avail=Array.isArray(refill.available_scout_models)?refill.available_scout_models:[];
+    if(avail.length){
+      scout.replaceChildren(new Option('自动按链路 ('+avail.map(m=>m.model).join(' → ')+')','auto'));
+      for(const m of avail){
+        const label=m.reasoning_effort?(m.model+' ('+m.reasoning_effort+')'):m.model;
+        scout.add(new Option(label,m.model));
+      }
+    }
+    const chosenScout=refill.scout_model||'auto';
+    if(![...scout.options].some(opt=>opt.value===chosenScout))scout.add(new Option(chosenScout,chosenScout));
+    scout.value=chosenScout;
     f.reuse_conversation.value=String(refill.reuse_conversation);
     for(const key of refillNumbers)f[key].value=refill[key];
   }
@@ -273,7 +292,8 @@ $('plan').addEventListener('input',()=>planDirty=true);
 $('plan').addEventListener('submit',e=>{e.preventDefault();perform(e.submitter,async()=>{
   const f=new FormData(e.target), track_weights={};for(const key of ['theme','pyramid','super_alpha'])track_weights[key]=+f.get(key)/100;
   const commander_refill={enabled:f.has('refill_enabled'),backends:f.get('refill_backends').split(','),
-    antigravity_model:f.get('antigravity_model'),reuse_conversation:f.get('reuse_conversation')==='true'};
+    antigravity_model:f.get('antigravity_model'),scout_model:f.get('scout_model')||'auto',
+    reuse_conversation:f.get('reuse_conversation')==='true'};
   for(const key of refillNumbers)commander_refill[key]=+f.get(key);
   await api('control/plan',{daily_sim_limit:+f.get('daily_sim_limit'),track_weights,commander_refill});
   planDirty=false;await load();message('计划已保存');

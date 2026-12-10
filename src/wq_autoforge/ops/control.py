@@ -84,6 +84,13 @@ class ControlService:
             seed = self.store.get_idea_seed(activity["seed_id"])
             if seed:
                 activity = {**activity, **{k: seed.get(k) for k in ("region", "universe", "dataset_id", "pyramid_key", "theme_id")}}
+        models = load_models_config(self.config / "models.json")
+        scout_role = models.roles.get("commander_scout") or models.roles.get("expand_variants")
+        scout_models = [
+            {"model": c.model, "provider": c.provider, "reasoning_effort": c.reasoning_effort}
+            for c in (scout_role.candidates if scout_role else ())
+        ]
+        refill_status = {**CommanderRefiller.status_snapshot(self.store, plan), "available_scout_models": scout_models}
         return {"status": self.store.get_runtime_status(), "worker_heartbeat": self.store.get_runtime_kv("worker_heartbeat"),
                 "worker_activity": activity, "ny_date": day,
                 "daily_sim_count": budget["total_used"], "daily_sim_limit": budget["effective_daily_limit"],
@@ -94,7 +101,7 @@ class ControlService:
                 "pyramid_batch_counter": self.store.get_runtime_kv("pyramid_batch_counter", 0),
                 "latest_diversity_review": self.store.latest_diversity_review(),
                 "replenishment_tickets": replenishment_tickets(self.store),
-                "commander_refill_status": CommanderRefiller.status_snapshot(self.store, plan),
+                "commander_refill_status": refill_status,
                 "track_weights": plan.track_weights, "prod_corr_cooldown_remaining": cooldown.remaining(),
                 "seed_counts": counts["seeds"], "candidate_counts": counts["candidates"],
                 "latest_plan": plan.model_dump(mode="json")}

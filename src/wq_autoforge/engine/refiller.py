@@ -312,11 +312,22 @@ class CommanderRefiller:
         }
         prompt = _compact_prompt(packet)
         role = "commander_scout" if "commander_scout" in models.roles else "expand_variants"
+        effective_models = models
+        preferred = (cfg.scout_model or "auto").strip()
+        if preferred and preferred != "auto":
+            role_cfg = models.roles[role]
+            matched = [c for c in role_cfg.candidates if c.model == preferred]
+            if not matched:
+                raise _RefillBackendError(f"unknown_scout_model:{preferred}")
+            reordered = matched + [c for c in role_cfg.candidates if c.model != preferred]
+            effective_models = models.model_copy(update={
+                "roles": {**models.roles, role: role_cfg.model_copy(update={"candidates": reordered})}
+            })
         router_kwargs = {"on_fallback": lambda ev: self.store.log_event("LLM_FALLBACK", ev, level="WARNING")}
         if self.router_factory is LLMRouter:
             router_kwargs["circuit_state"] = self._llm_circuit
         self._check_captcha()
-        with self.router_factory(models, **router_kwargs) as router:
+        with self.router_factory(effective_models, **router_kwargs) as router:
             result = router.call_json(role, _SCOUT_SYSTEM, prompt)
         self._check_captcha()
         if not isinstance(result.data, dict) or not isinstance(seeds := result.data.get("seeds"), list):

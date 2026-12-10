@@ -179,6 +179,7 @@ class CommanderRefillConfig(Config):
         default_factory=lambda: list(REFILL_BACKENDS)
     )
     antigravity_model: Annotated[str, Field(min_length=1, max_length=80)] = "pro"
+    scout_model: Annotated[str, Field(min_length=1, max_length=80)] = "auto"
     reuse_conversation: bool = True
 
     @model_validator(mode="after")
