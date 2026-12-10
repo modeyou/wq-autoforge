@@ -1,5 +1,5 @@
 {
-  "daily_sim_limit": 4000,
+  "daily_sim_limit": 5000,
   "reserve_sim_buffer": 1000,
   "max_concurrent_multisim": 2,
   "track_weights": {

@@ -30,14 +30,14 @@ def test_web_overview_status_and_plan(web):
     assert page.status_code == 200 and "Autoforge 指挥台" in page.text
     for key in ("overview", "seeds", "candidates", "runs", "events", "genius", "reports"):
         assert client.get(f"/api/{key}").status_code == 200
-    assert client.get("/api/overview").json()["daily_sim_limit"] == 4000
+    assert client.get("/api/overview").json()["daily_sim_limit"] == 5000
     assert client.post("/api/control/status", json={"status": "PAUSED"}).json()["status"] == "PAUSED"
     svc.store.set_runtime_status("PAUSED_CAPTCHA")
     for body in ({"status": "RUNNING"}, {"status": "PAUSED"}, {"status": "STOPPED"},
                  {"status": "RUNNING", "confirm_captcha_resolved": "true"}):
         assert client.post("/api/control/status", json=body).status_code == 422
     assert client.post("/api/control/status", json={"status": "RUNNING", "confirm_captcha_resolved": True}).is_success
-    assert client.post("/api/control/plan", json={"daily_sim_limit": 5000}).status_code == 422
+    assert client.post("/api/control/plan", json={"daily_sim_limit": 5001}).status_code == 422
     assert client.post("/api/control/plan", json={"track_weights": {"theme": 1}}).status_code == 422
     updated = client.post("/api/control/plan", json={"daily_sim_limit": 3500, "notes": "tune"}).json()
     assert updated["daily_sim_limit"] == 3500
@@ -78,7 +78,7 @@ def test_refill_plan_hot_reload_and_same_origin_control(web, monkeypatch):
     assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
     assert invoke.call_args.args[0].commander_refill.antigravity_model == "flash"
     assert invoke.call_args.kwargs == {"backend_override": "llm_router_gpt", "force": True,
-                                       "total_used": 0, "automatic_limit": 3000}
+                                       "total_used": 0, "automatic_limit": 4000}
     invoke.side_effect = CaptchaRequiredError()
     assert client.post(path, json={}).status_code == 409
     assert svc.store.get_runtime_status() == "PAUSED_CAPTCHA"
@@ -128,7 +128,7 @@ def test_pyramid_overview_seed_filter_candidates_and_explicit_targets(web):
     store.set_runtime_kv("pyramid_batch_counter", 10)
     store.log_event("PYRAMID_DIVERSITY_REVIEW", {"batch_counter": 10}, track="pyramid")
     status = client.get("/api/overview").json()
-    assert status["automatic_total_limit"] == 3000 and status["reserve_sim_buffer"] == 1000
+    assert status["automatic_total_limit"] == 4000 and status["reserve_sim_buffer"] == 1000
     expected = {k: int(status["automatic_total_limit"] * v) for k, v in status["track_weights"].items()}
     assert status["track_base_limits"] == expected
     assert status["track_sim_counts"] == {"theme": 0, "pyramid": 0, "super_alpha": 0}

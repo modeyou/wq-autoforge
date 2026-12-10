@@ -24,7 +24,7 @@
 <div class="section"><div class="section-title"><h2>Worker 运行状态</h2><div class="actions">
 <button data-status="PAUSED">Ⅱ 暂停</button><button class="primary" data-status="RUNNING">▶ 恢复</button><button class="danger" data-status="STOPPED">■ 停止</button>
 </div></div><div class="metrics">
-<div class="metric"><small>纽约日配额</small><div class="value mono" id="quota">—</div><progress id="quota-bar" aria-label="每日配额使用" max="4000" value="0"></progress><div class="meta" id="quota-note"></div></div>
+<div class="metric"><small>纽约日配额</small><div class="value mono" id="quota">—</div><progress id="quota-bar" aria-label="每日配额使用" max="5000" value="0"></progress><div class="meta" id="quota-note"></div></div>
 <div class="metric"><small>活跃种子 / 批次</small><div class="value" id="activity">—</div><div class="meta mono" id="activity-id"></div><div class="meta" id="heartbeat"></div></div>
 <div class="metric"><small>ProdCorr 冷却</small><div class="value mono" id="cooldown">—</div><div class="meta" id="counts"></div></div>
 </div></div>
@@ -36,7 +36,7 @@
 <p class="meta" id="diversity"></p>
 <p class="meta" id="replenishment"></p></div>
 <div class="section"><div class="section-title"><h3>执行计划</h3><small class="mono" id="plan-version"></small></div>
-<form id="plan" class="fields compact"><label>每日上限<input required type="number" name="daily_sim_limit" min="1" max="4000"></label>
+<form id="plan" class="fields compact"><label>每日上限<input required type="number" name="daily_sim_limit" min="1" max="5000"></label>
 <label>Theme %<input required type="number" name="theme" min="0" max="100" step="any"></label>
 <label>Pyramid %<input required type="number" name="pyramid" min="0" max="100" step="any"></label>
 <label>Super Alpha %<input required type="number" name="super_alpha" min="0" max="100" step="any"></label>

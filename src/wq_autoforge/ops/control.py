@@ -29,7 +29,7 @@ from .genius_rank import (DISCLAIMER, analyze_cached_ranking, current_ny_season,
                           identity_key, ny_now, parse_what_if, read_cached_genius_board, season_date)
 
 class PlanPatch(Config):
-    daily_sim_limit: Annotated[int, Field(ge=1, le=4000)] | None = None
+    daily_sim_limit: Annotated[int, Field(ge=1, le=5000)] | None = None
     track_weights: dict | None = None
     active_focus: list[Track] | None = None
     notes: Annotated[str, Field(max_length=4000)] | None = None

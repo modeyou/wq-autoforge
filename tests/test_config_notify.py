@@ -16,7 +16,7 @@ def test_tracks_are_reloaded_and_cannot_enable_automatic_submission(tmp_path):
     path = tmp_path / "tracks.json"
     config = load_tracks_config().model_dump(mode="json")
     path.write_text(json.dumps(config), encoding="utf-8")
-    assert load_tracks_config(path).daily_sim_limit == 4000
+    assert load_tracks_config(path).daily_sim_limit == 5000
     config["daily_sim_limit"] = 3900
     path.write_text(json.dumps(config), encoding="utf-8")
     assert load_tracks_config(path).daily_sim_limit == 3900
