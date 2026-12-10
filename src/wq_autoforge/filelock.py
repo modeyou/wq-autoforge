@@ -48,11 +48,15 @@ def file_lock(path: Path, timeout: float = 30):
 
 def atomic_write_json(path: Path, data: dict) -> None:
     """Atomically publish JSON from a private temporary file on the same volume."""
+    atomic_write_text(path, json.dumps(data, allow_nan=False, separators=(",", ":")))
+
+
+def atomic_write_text(path: Path, content: str) -> None:
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                      prefix=f"{path.name}.", delete=False) as stream:
         temporary = Path(stream.name)
         try:
-            json.dump(data, stream, allow_nan=False, separators=(",", ":"))
+            stream.write(content)
             stream.close()
             temporary.replace(path)
         finally:

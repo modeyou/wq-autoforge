@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Autoforge 指挥台</title>
+<style>
+:root{color-scheme:dark;--bg:#15191e;--panel:#1c2128;--line:#333c47;--text:#eef3f8;--muted:#a9b5c3;--cyan:#7dded3;--green:#8edca6;--amber:#f2cb83;--red:#ffa6aa;--blue:#a6caff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif}main,header>div{width:min(1320px,100%);margin:auto;padding:0 28px}header{border-bottom:1px solid var(--line);background:#191e24}header>div,.row,.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.brand{display:flex;align-items:center;gap:14px;padding:19px 0;margin-right:auto}.mark{width:34px;height:34px;display:grid;place-items:center;border:1px solid #4f8c87;border-radius:5px;color:var(--cyan);font:700 16px ui-monospace,monospace}h1,h2,h3,p{margin:0}h1{font-size:19px}h2{font-size:21px}h3{font-size:15px}.muted,small{color:var(--muted)}.mono,code{font-family:ui-monospace,Consolas,monospace}.pill{display:inline-block;border:1px solid var(--line);border-radius:4px;padding:2px 8px;font-size:12px;font-weight:700;white-space:nowrap}.ok{color:var(--green);background:#20342a}.warn{color:var(--amber);background:#372e21}.bad{color:var(--red);background:#3b252b}.info{color:var(--blue);background:#253449}nav{display:flex;gap:20px;border-bottom:1px solid var(--line);overflow:auto}button,input,select,textarea{font:inherit;color:inherit;border:1px solid var(--line);border-radius:5px;background:var(--panel);padding:7px 10px}button{cursor:pointer;min-height:35px}button:hover{border-color:var(--cyan)}button:disabled{opacity:.5;cursor:wait}.primary{background:#20403f;border-color:#4f8c87;color:#d2fff7}.danger{color:var(--red)}:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}nav button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;white-space:nowrap;color:var(--muted);padding:14px 0}nav button[aria-selected=true]{border-color:var(--cyan);color:var(--text)}.section{padding:22px 0;border-bottom:1px solid var(--line)}.section-title{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px}.metrics{display:grid;grid-template-columns:1.5fr 1fr 1fr;gap:24px}.metric{min-width:0}.value{font-size:23px;font-weight:650;line-height:1.35;overflow-wrap:anywhere}.meta{margin-top:6px;color:var(--muted);overflow-wrap:anywhere}progress{display:block;width:100%;height:9px;margin:9px 0;accent-color:var(--cyan)}.fields{display:flex;gap:12px;align-items:end;flex-wrap:wrap}label{display:grid;gap:4px;color:var(--muted);font-size:13px}input,textarea,select{width:100%;min-width:0}.compact input{width:105px}.wide{min-width:min(100%,285px);flex:1}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:5px}table{border-collapse:collapse;width:100%;text-align:left}th,td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{background:var(--panel);color:var(--muted);font-weight:600;white-space:nowrap}td{overflow-wrap:anywhere}tbody tr:last-child td{border-bottom:0}td.expr{min-width:190px;max-width:340px}.events{max-height:310px;overflow:auto}.events td:first-child{white-space:nowrap}.empty{color:var(--muted);padding:16px}dialog{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:7px;width:min(630px,calc(100% - 24px));padding:20px}dialog::backdrop{background:#000a}.form-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.span{grid-column:1/-1}textarea{resize:vertical;min-height:65px}pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 0;font:13px/1.55 ui-monospace,monospace}.genius h3{margin:12px 0 6px}.rankbar{width:clamp(80px,14vw,180px);height:7px;background:var(--line);margin-top:4px;border-radius:3px;overflow:hidden}.rankbar i{display:block;height:100%;background:var(--amber)}#message{min-height:35px;padding-top:8px;color:var(--cyan)}#message.error{color:var(--red)}[hidden]{display:none!important}
+@media(max-width:720px){main,header>div{padding:0 14px}.metrics{grid-template-columns:1fr 1fr;gap:14px}.metric:first-child{grid-column:1/-1}.section{padding:16px 0}nav{gap:14px}.form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.value{font-size:20px}.actions{gap:6px}}
+</style>
+</head>
+<body>
+<header><div><div class="brand"><span class="mark" aria-hidden="true">AF</span><div><h1>Autoforge 指挥台</h1><small>WorldQuant BRAIN · Layer 1</small></div></div><span class="pill" id="state">连接中</span></div></header>
+<main>
+<nav aria-label="工作区" role="tablist">
+<button id="tab-overview" role="tab" aria-selected="true" aria-controls="overview">运行总览</button>
+<button id="tab-seeds" role="tab" aria-selected="false" aria-controls="seeds" tabindex="-1">弹药库</button>
+<button id="tab-candidates" role="tab" aria-selected="false" aria-controls="candidates" tabindex="-1">精选候选池</button>
+<button id="tab-diagnostics" role="tab" aria-selected="false" aria-controls="diagnostics" tabindex="-1">顾问诊断 &amp; Genius 排名</button>
+</nav>
+<div id="message" role="status" aria-live="polite"></div>
+<section id="overview" role="tabpanel" aria-labelledby="tab-overview">
+<div class="section"><div class="section-title"><h2>Worker 运行状态</h2><div class="actions">
+<button data-status="PAUSED">Ⅱ 暂停</button><button class="primary" data-status="RUNNING">▶ 恢复</button><button class="danger" data-status="STOPPED">■ 停止</button>
+</div></div><div class="metrics">
+<div class="metric"><small>纽约日配额</small><div class="value mono" id="quota">—</div><progress id="quota-bar" aria-label="每日配额使用" max="4000" value="0"></progress><div class="meta" id="quota-note"></div></div>
+<div class="metric"><small>活跃种子 / 批次</small><div class="value" id="activity">—</div><div class="meta mono" id="activity-id"></div><div class="meta" id="heartbeat"></div></div>
+<div class="metric"><small>ProdCorr 冷却</small><div class="value mono" id="cooldown">—</div><div class="meta" id="counts"></div></div>
+</div></div>
+<div class="section"><div class="section-title"><h3>执行计划</h3><small class="mono" id="plan-version"></small></div>
+<form id="plan" class="fields compact"><label>每日上限<input required type="number" name="daily_sim_limit" min="1" max="4000"></label>
+<label>Theme %<input required type="number" name="theme" min="0" max="100" step="any"></label>
+<label>Pyramid %<input required type="number" name="pyramid" min="0" max="100" step="any"></label>
+<label>Super Alpha %<input required type="number" name="super_alpha" min="0" max="100" step="any"></label>
+<button class="primary">保存计划</button></form></div>
+<div class="section"><div class="section-title"><h3>实时事件</h3><small>每 5 秒更新</small></div><div id="events" class="table-wrap events"></div></div>
+</section>
+<section id="seeds" role="tabpanel" aria-labelledby="tab-seeds" hidden>
+<div class="section"><div class="section-title"><h2>研究种子</h2><button class="primary" id="open-seed">＋ 添加种子</button></div><div id="seed-table" class="table-wrap"></div></div>
+</section>
+<section id="candidates" role="tabpanel" aria-labelledby="tab-candidates" hidden>
+<div class="section"><div class="section-title"><h2>精选候选池</h2><label>状态<select id="candidate-filter"><option value="">全部</option><option value="READY">READY</option><option value="SUBMITTED">SUBMITTED</option><option value="DISCARDED">DISCARDED</option></select></label></div><div id="candidate-table" class="table-wrap"></div></div>
+</section>
+<section id="diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
+<div class="section"><div class="section-title"><h2>Genius 排名</h2><button id="refresh-genius">↻ 刷新排名</button></div>
+<form class="fields" id="what-if"><label>Operator Avg<input type="number" name="operatorAvg" min="0" step="any" placeholder="4.5"></label>
+<label>Operator Count<input type="number" name="operatorCount" min="0" step="1" placeholder="50"></label>
+<label class="wide">其他指标<input name="extra" placeholder="fieldAvg=2.3,fieldCount=85"></label><button class="primary">计算 What-If</button><button type="reset">清除</button></form>
+<div id="genius" class="genius"></div></div>
+<div class="section"><div class="section-title"><h2>Gemini 日报</h2><label>报告日期<select id="report-date"><option value="">选择日期</option></select></label></div><pre id="report" class="muted"></pre></div>
+</section>
+</main>
+<dialog id="seed-dialog" aria-labelledby="seed-title"><form id="seed-form" class="form-grid">
+<div class="span section-title"><h2 id="seed-title">添加种子</h2><button type="button" id="close-seed" aria-label="关闭">×</button></div>
+<label>赛道<select name="track"><option value="theme">Theme</option><option value="pyramid">Pyramid</option><option value="super_alpha">Super Alpha</option></select></label>
+<label>地区<input name="region" required value="USA"></label><label>Universe<input name="universe" required value="TOP3000"></label>
+<label>Delay<input name="delay" type="number" min="0" max="1" value="1" required></label>
+<label>数据集 ID<input name="dataset_id" required></label><label>优先级<input name="priority" type="number" min="0" max="100" value="80" required></label>
+<label>主题 ID<input name="theme_id"></label><label>金字塔键<input name="pyramid_key"></label>
+<label class="span">研究假设<textarea required name="hypothesis" maxlength="2000"></textarea></label>
+<label class="span">原型表达式（每行一条）<textarea name="prototype_expressions"></textarea></label>
+<label class="span">停止条件（JSON）<input name="stop_criteria" placeholder='{"min_quick_sharpe":1}'></label>
+<label class="span">备注<input name="notes" maxlength="4000"></label>
+<div class="span actions"><button class="primary">保存种子</button><span id="seed-message" role="status" class="muted"></span></div>
+</form></dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const tabs = [...document.querySelectorAll('[role=tab]')];
+let current = 'overview', runtime = '', planDirty = false, whatIf = '', loading = false;
+function el(tag, text, cls) {
+  const node=document.createElement(tag);
+  if(text !== undefined && text !== null) node.textContent=String(text);
+  if(cls) node.className=cls;
+  return node;
+}
+function message(value='', error=false) { $('message').textContent=value; $('message').classList.toggle('error',error); }
+async function api(url, body) {
+  const res=await fetch('/api/'+url, body===undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const data=await res.json();
+  if(!res.ok) throw Error(data.detail || res.statusText);
+  return data;
+}
+function action(label, cb, cls='', tooltip='') {
+  const btn=el('button',label,cls);btn.type='button';
+  if(tooltip)btn.title=tooltip;
+  btn.addEventListener('click',()=>perform(btn,cb));
+  return btn;
+}
+async function perform(btn, cb) {
+  btn.disabled=true;
+  try { message(); await cb(); } catch (e) { message(e.message,true); } finally { btn.disabled=false; }
+}
+function table(target, headings, rows, empty) {
+  const host=typeof target==='string' ? $(target) : target;
+  if(!rows.length){host.replaceChildren(el('div',empty,'empty')); return;}
+  const t=el('table'), tr=el('tr'), thead=el('thead'), tbody=el('tbody');
+  headings.forEach(h=>{const th=el('th',h);th.scope='col';tr.append(th);});thead.append(tr);
+  rows.forEach(values=>{const row=el('tr'); values.forEach(v=>{const td=el('td');td.append(v instanceof Node?v:el('span',v??'—'));row.append(td);});tbody.append(row);});
+  t.append(thead,tbody);host.replaceChildren(t);
+}
+const fmt=(n,d=2)=>typeof n==='number'?n.toFixed(d):'—';
+const pct=n=>typeof n==='number'?fmt(n*100,1)+'%':'—';
+const when=s=>s?new Date(s).toLocaleString('zh-CN',{hour12:false}):'—';
+const badge=(s,c)=>el('span',s,'pill '+c);
+function overview(o) {
+  runtime=o.status; $('state').textContent=runtime; $('state').className='pill '+(runtime==='RUNNING'?'ok':runtime==='PAUSED_CAPTCHA'?'bad':'warn');
+  $('quota').textContent=o.daily_sim_count.toLocaleString()+' / '+o.daily_sim_limit.toLocaleString();
+  $('quota-bar').max=o.daily_sim_limit; $('quota-bar').value=o.daily_sim_count;
+  $('quota-note').textContent='NY '+o.ny_date+' · Theme 自动上限 '+o.automatic_theme_limit+' · 预留 '+o.reserve_sim_buffer;
+  const a=o.worker_activity;
+  $('activity').textContent=a?.phase || '空闲';
+  $('activity-id').textContent=a ? [a.seed_id,a.batch_id,a.location].filter(Boolean).join(' / ') : '';
+  $('heartbeat').textContent='心跳 '+when(o.worker_heartbeat);
+  $('cooldown').textContent=Math.ceil(o.prod_corr_cooldown_remaining)+' s';
+  $('counts').textContent='待处理 '+(o.seed_counts.PENDING||0)+' · 候选 '+o.candidate_counts.reduce((n,r)=>n+r.count,0);
+  $('plan-version').textContent='版本 '+o.latest_plan.version;
+  if(!planDirty) {
+    const f=$('plan').elements;
+    f.daily_sim_limit.value=o.latest_plan.daily_sim_limit;
+    for(const key of ['theme','pyramid','super_alpha']) f[key].value=+(o.track_weights[key]*100).toFixed(8);
+  }
+}
+function events(rows) {
+  table('events',['时间','级别','事件','证据'],rows.map(r=>[when(r.created_at),badge(r.level,r.level==='ERROR'?'bad':r.level==='WARNING'?'warn':'info'),r.event_type,el('code',JSON.stringify(r.payload_json))]),'尚无事件');
+}
+function seeds(rows) {
+  table('seed-table',['优先级','范围 / 数据集','假设','状态','操作'],rows.map(r=>{
+    const change=el('select');change.setAttribute('aria-label','更改种子状态');
+    for(const value of [r.status,...new Set(['PENDING','CANCELLED'].filter(s=>s!==r.status))]){const option=el('option',value);option.value=value;change.append(option);}
+    change.addEventListener('change',()=>perform(change,async()=>{await api('seeds/'+encodeURIComponent(r.seed_id)+'/status',{status:change.value});await load();}));
+    return [r.priority,[r.track,r.region,r.universe,r.dataset_id].join(' / '),r.hypothesis,badge(r.status,r.status==='RUNNING'?'ok':r.status==='STUCK'?'warn':'info'),change];
+  }), '当前没有研究种子');
+}
+function candidates(rows) {
+  table('candidate-table',['等级 / Alpha','范围','表达式','Sharpe / Fit','换手 / 收益','回撤 / Margin','3Y CV','Self / Prod','状态 / 操作'],rows.map(r=>{
+    const mx=r.metrics_json, rb=r.robustness_json, id=encodeURIComponent(r.alpha_id);
+    const ops=el('div',null,'actions');
+    ops.append(badge(r.status,r.status==='READY'?'ok':'info'));
+    if(r.status!=='SUBMITTED')ops.append(action('标记已提交',async()=>{
+      if(confirm('确认该 Alpha 已由人工在 BRAIN 提交？')) {await api('candidates/'+id+'/status',{status:'SUBMITTED'}); await load();}
+    }));
+    if(r.status!=='DISCARDED')ops.append(action('丢弃',async()=>{await api('candidates/'+id+'/status',{status:'DISCARDED'});await load();},'danger'));
+    const expr=el('div',null,'expr');expr.style.minWidth='190px';expr.append(el('code',r.expression),el('br'),action('⧉ 复制',async()=>{await navigator.clipboard.writeText(r.expression);message('已复制表达式');},'','复制完整表达式'));
+    const tier=el('div');tier.append(badge(r.tier,r.tier==='A'?'info':'ok'),el('br'),el('code',r.alpha_id),el('br'),el('small',r.props_tagged?'已标记':'未标记'));
+    const corr=fmt(r.self_corr,3)+' / '+fmt(r.prod_corr,3);
+    return [tier,[r.region,r.universe,r.dataset_id].join(' / '),expr,fmt(mx.sharpe)+' / '+fmt(mx.fitness),pct(mx.turnover)+' / '+pct(mx.returns),pct(mx.drawdown)+' / '+fmt(typeof mx.margin==='number'?mx.margin*10000:null)+' bp',fmt(rb.recent_3y_cv,3)+' '+r.robustness_verdict,corr,ops];
+  }),'当前没有符合筛选条件的候选');
+}
+function genius(data) {
+  const host=$('genius');host.replaceChildren(el('p',data.season+' · '+data.disclaimer,'meta'));
+  if(data.status!=='ok'){host.append(el('p',data.status==='cache_missing'?'尚无排名缓存。':'排名中没有本账号的数据。','empty'));return;}
+  for(const tier of ['grandmaster','master','expert']) {
+    const r=data.tiers[tier], wrap=el('div',null,'table-wrap');
+    host.append(el('h3',tier.toUpperCase()+' · '+(r.tier_position??'—')+' / 预计名额 '+r.quota_cutoff+' · 排名和 '+(r.rank_sum??'—')));
+    host.append(el('p','Alpha 缺口 '+(r.alpha_gap??'—')+' · 金字塔缺口 '+(r.pyramid_gap??'—')+' · 综合值缺口 '+fmt(r.combined_gap),'meta'),wrap);
+    table(wrap,['维度','当前值','位次','名额内中位数','单维目标'],r.dimensions.map(d=>{
+      const rank=el('div',d.rank??'—');
+      if(d.rank&&r.pool_size){const bar=el('div',null,'rankbar'), fill=el('i');fill.style.width=Math.min(100,d.rank/r.pool_size*100)+'%';bar.append(fill);rank.append(bar);}
+      return [d.dimension,fmt(d.value),rank,fmt(d.in_quota_median),fmt(d.need_single_dim)];
+    }),'暂无排名数据');
+  }
+}
+async function reports() {
+  const rows=await api('reports'), sel=$('report-date'), was=sel.value;
+  sel.replaceChildren(new Option('选择日期',''),...rows.map(r=>new Option(r.report_date,r.report_date)));
+  sel.value=was || rows[0]?.report_date || '';
+  await report();
+}
+async function report() {
+  const date=$('report-date').value;
+  $('report').textContent=date?(await api('reports/'+encodeURIComponent(date))).markdown:'暂无日报';
+}
+async function load(includeDiagnostics=true) {
+  if(current==='overview'){
+    const [o,e]=await Promise.all([api('overview'),api('events?limit=80')]);overview(o);events(e);
+  } else if(current==='seeds') seeds(await api('seeds'));
+  else if(current==='candidates') candidates(await api('candidates?status='+encodeURIComponent($('candidate-filter').value)));
+  else if(includeDiagnostics) {const [rank]=await Promise.all([api('genius?what_if='+encodeURIComponent(whatIf)),reports()]);genius(rank);}
+}
+function activate(tab) {
+  current=tab.getAttribute('aria-controls');
+  for(const t of tabs) { const active=t===tab;t.setAttribute('aria-selected',active);t.tabIndex=active?0:-1;$(t.getAttribute('aria-controls')).hidden=!active; }
+  load().catch(e=>message(e.message,true));
+}
+tabs.forEach((t,i)=>{
+  t.addEventListener('click',()=>activate(t));
+  t.addEventListener('keydown',e=>{const j={ArrowLeft:(i+tabs.length-1)%tabs.length,ArrowRight:(i+1)%tabs.length,Home:0,End:tabs.length-1}[e.key];if(j===undefined)return;e.preventDefault();tabs[j].focus();activate(tabs[j]);});
+});
+document.querySelectorAll('[data-status]').forEach(b=>b.addEventListener('click',()=>perform(b,async()=>{
+  const status=b.dataset.status, captcha=runtime==='PAUSED_CAPTCHA';
+  if(captcha&&!confirm('确认已在 BRAIN 人工解决验证挑战？'))return;
+  await api('control/status',{status,confirm_captcha_resolved:captcha});await load();message('状态已更新');
+})));
+$('plan').addEventListener('input',()=>planDirty=true);
+$('plan').addEventListener('submit',e=>{e.preventDefault();perform(e.submitter,async()=>{
+  const f=new FormData(e.target), track_weights={};for(const key of ['theme','pyramid','super_alpha'])track_weights[key]=+f.get(key)/100;
+  await api('control/plan',{daily_sim_limit:+f.get('daily_sim_limit'),track_weights});planDirty=false;await load();message('计划已保存');
+});});
+$('open-seed').onclick=()=>{$('seed-message').textContent='';$('seed-dialog').showModal();};
+$('close-seed').onclick=()=>$('seed-dialog').close();
+$('seed-form').addEventListener('submit',e=>{e.preventDefault();perform(e.submitter,async()=>{
+  try{
+    const body=Object.fromEntries(new FormData(e.target));body.delay=+body.delay;body.priority=+body.priority;
+    body.prototype_expressions=body.prototype_expressions.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+    body.stop_criteria=JSON.parse(body.stop_criteria||'{}');
+    await api('seeds',body);e.target.reset();$('seed-dialog').close();await load();message('种子已添加');
+  }catch(err){$('seed-message').textContent=err.message;}
+});});
+$('candidate-filter').onchange=()=>load().catch(e=>message(e.message,true));
+$('report-date').onchange=()=>report().catch(e=>message(e.message,true));
+$('what-if').addEventListener('submit',e=>{e.preventDefault();perform(e.submitter,async()=>{
+  const f=new FormData(e.target);whatIf=['operatorAvg','operatorCount'].filter(k=>f.get(k)!=='').map(k=>k+'='+f.get(k)).concat(f.get('extra')).filter(Boolean).join(',');
+  genius(await api('genius?what_if='+encodeURIComponent(whatIf)));
+});});
+$('what-if').addEventListener('reset',()=>{whatIf='';api('genius').then(genius).catch(e=>message(e.message,true));});
+$('refresh-genius').onclick=()=>perform($('refresh-genius'),async()=>{message('正在刷新排名…');await api('genius/refresh',{});await load();message('排名已刷新');});
+async function tick(){
+  if(loading || current==='diagnostics' || $('seed-dialog').open)return;
+  loading=true;try{await load(false);}catch(e){message(e.message,true);}finally{loading=false;}
+}
+tick();setInterval(tick,5000);
+</script>
+</body>
+</html>

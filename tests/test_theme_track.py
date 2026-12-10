@@ -1,0 +1,252 @@
+from datetime import date, timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from wq_autoforge.brain.pnl_cache import LocalOSPoolCache
+from wq_autoforge.config import load_tracks_config
+from wq_autoforge.db.store import AutoforgeStore
+from wq_autoforge.gates.correlation import pnl_to_daily_returns
+from wq_autoforge.ops.genius_rank import ny_now
+from wq_autoforge.tracks.theme_track import ThemeTrackRunner
+from test_brain import auth, client, response
+
+
+def operators():
+    return [{"name": op, "definition": f"{op}({args})", "scope": ["REGULAR"], "level": "ALL"}
+            for op, args in (("rank", "x"), ("ts_mean", "x, d"), ("reverse", "x"), ("zscore", "x"),
+                             ("ts_rank", "x, d"), ("vec_avg", "x"))]
+
+
+def pnl_data():
+    values = {}
+    cumulative = 0
+    day = date(2021, 12, 31)
+    while day < date(2024, 12, 31):
+        delta = (day.day % 5) - 2
+        cumulative += delta
+        values[day.isoformat()] = cumulative
+        day += timedelta(days=1)
+    return [{"date": day, "pnl": value} for day, value in values.items()]
+
+
+class Brain:
+    def __init__(self, *, quick=True, quick_sharpe=-1.6, gate="PASS", fitness=3.2, turnover=0.13, prod=0.23):
+        self.quick = quick
+        self.quick_sharpe = quick_sharpe
+        self.gate, self.fitness, self.turnover, self.prod = gate, fitness, turnover, prod
+        self.submissions = []
+        self.tagging = []
+        self.audit = []
+        self.pending = set()
+
+    def get_operators(self):
+        return operators()
+
+    def get_platform_setting_options(self):
+        return {"actions": {"POST": {
+            **({"simulationMode": {"choices": ["QUICK", "FULL"]}} if self.quick else {}),
+            "settings": {"children": {"neutralization": {"choices": {"instrumentType": {"EQUITY":
+                {"region": {"USA": [{"value": "SUBINDUSTRY"}, {"value": "INDUSTRY"}, {"value": "SECTOR"}]}}}}},
+                "delay": {"choices": [1]}, "universe": {"choices": ["TOP3000"]}}}}}}
+
+    def get_datafields(self, *args, theme=None, **kwargs):
+        row = {"id": "signal", "type": "MATRIX", "dataset": {"id": "sample"}, "alphaCount": 1}
+        fields = [row] if theme else [row, {"id": "vec", "type": "VECTOR", "dataset": "sample"},
+                                      {"id": "event", "type": "EVENT", "dataset": "sample"}]
+        return {"count": len(fields), "results": fields}
+
+    def submit_multi_simulation(self, exprs, settings, *, simulation_mode=None):
+        self.submissions.append((exprs, settings, simulation_mode))
+        token = f"/simulations/{len(self.submissions)}"
+        self.pending.add(token)
+        return token
+
+    def check_simulation(self, location):
+        if location in self.pending:
+            self.pending.remove(location)
+            return {"status": "IN_PROGRESS", "retry_after": 2}
+        return {"status": "COMPLETE", "children": ["child"]}
+
+    def fetch_multi_simulation_result(self, location):
+        idx = int(location.split("/")[-1])
+        exprs, settings, mode = self.submissions[idx - 1]
+        checks = [{"name": "LOW_SHARPE", "result": "PASS" if self.gate != "FAIL" else "FAIL", "limit": 1.58},
+                  {"name": "MATCHES_THEMES", "result": self.gate, "themes": [{"id": "th", "multiplier": 3}]}]
+        return [{"simulation": {"status": "COMPLETE"}, "alpha": {
+            "id": f"a{idx}_{i}", "regular": {"code": expr, "operatorCount": 2},
+            "classifications": [{"id": "DATA_USAGE:SINGLE_DATA_SET"}],
+            "is": {"sharpe": self.quick_sharpe if mode == "QUICK" else 2.2,
+                   "fitness": self.fitness, "turnover": self.turnover, "margin": 0.0005,
+                   "returns": 0.10, "checks": checks},
+        }} for i, expr in enumerate(exprs)]
+
+    def get_alpha_yearly_stats(self, aid):
+        self.audit.append(("year", aid))
+        return [{"year": year, "sharpe": sharpe} for year, sharpe in [(2022, 2), (2023, 2.1), (2024, 2.2)]]
+
+    def get_alpha_pnl(self, aid):
+        self.audit.append(("pnl", aid))
+        return pnl_data()
+
+    def poll_prod_correlation(self, aid, **kwargs):
+        self.audit.append(("prod", aid))
+        return {"max": self.prod}
+
+    def set_alpha_properties(self, aid, **properties):
+        self.tagging.append((aid, properties))
+
+
+class Router:
+    def __init__(self, candidates=None):
+        self.roles = []
+        self.candidates = candidates or ["ghost(signal)", "rank(vec)", "ts_mean(event,20)", "rank(ts_mean(signal,20))",
+                                          "rank(ts_mean(signal,40))"]
+        self.repairs = iter((["zscore(signal)"], ["ts_rank(signal, 21)"]))
+
+    def call_json(self, role, system, prompt):
+        self.roles.append(role)
+        assert len((system + prompt).encode("utf-8")) < 6000
+        if role == "expand_variants":
+            data = {"expressions": self.candidates}
+        elif role == "repair_candidate":
+            data = {"expressions": next(self.repairs)}
+        else:
+            data = {"idea": "Signal", "data_rationale": "Live field", "operator_rationale": "Smooth and rank"}
+        return SimpleNamespace(data=data, model="mock", provider="mock", input_tokens=10, output_tokens=5,
+                               fallbacks_used=0)
+
+
+def setup(tmp_path, *, brain=None, router=None, budget=None, stop=None, pool=None):
+    store = AutoforgeStore(tmp_path / "test.sqlite")
+    store.upsert_idea_seed(seed_id="s", track="theme", region="USA", universe="TOP3000", delay=1,
+                           dataset_id="sample", hypothesis="smoothed signal", theme_id="th",
+                           prototype_expressions_json=[], stop_criteria_json=stop or {})
+    seed = store.claim_next_pending_seed()
+    # The OS pool is constructed with the same dates but opposite daily changes.
+    daily = {day: -value for day, value in pnl_to_daily_returns(pnl_data()).items()}
+    cache = Mock()
+    cache.sync_region.return_value = {"existing": daily} if pool is None else pool
+    brain, router, notify = brain or Brain(), router or Router(), Mock()
+    runner = ThemeTrackRunner(store, brain, router, load_tracks_config(), notify, cache,
+                              root_dir=tmp_path, budget_limit=None if budget is None else lambda: budget)
+    return runner, seed, store, brain, router, notify
+
+
+def test_quick_negates_promotes_and_tags_after_all_gates(tmp_path):
+    runner, seed, store, brain, router, notify = setup(tmp_path)
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+    assert out["status"] == "DONE" and out["candidates"] == ["a2_0"]
+    assert [(mode, len(expr)) for expr, _, mode in brain.submissions] == [("QUICK", 1), ("FULL", 1)]
+    assert brain.submissions[1][0][0].startswith("-")
+    assert router.roles == ["expand_variants", "describe_and_summarize"]
+    assert [stage for stage, _ in brain.audit] == ["year", "pnl", "prod"]
+    candidate = store.get_candidate("a2_0")
+    assert candidate["tier"] == "S+" and candidate["props_tagged"] == 1
+    assert candidate["self_corr"] == pytest.approx(-1) and candidate["robustness_verdict"] == "PASS"
+    assert brain.tagging[0][1]["color"] == "BLUE" and len(candidate["description"].split("\n\n")) == 3
+    assert notify.send_card.call_args.args[-1] == "green"
+    assert store.get_daily_sim_count(ny_now().date().isoformat()) == 2
+    assert len(store.list_simulations(out["run_id"])) == 2
+    assert store.get_run(out["run_id"])["budget_used"] == 2
+
+
+def test_quick_early_stop_never_spends_full(tmp_path):
+    runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick_sharpe=0.9))
+    assert runner.run_seed(seed, sleep_fn=lambda _: None)["status"] == "EXHAUSTED"
+    assert len(brain.submissions) == 1 and not brain.audit
+    assert store.list_events(event_type="QUICK_EARLY_STOP")[0]["payload_json"]["best_abs_sharpe"] == 0.9
+    notify.send_card.assert_not_called()
+
+
+def test_fit_optimizer_is_deterministic_and_bounded(tmp_path):
+    runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick=False, turnover=0.22, fitness=1.8))
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+    assert out["status"] == "STUCK" and len(brain.submissions) == 6
+    assert all(mode is None for _, _, mode in brain.submissions)
+    assert [settings["decay"] for _, settings, _ in brain.submissions[:5]] == [0, 2, 4, 8, 12]
+    assert brain.submissions[-1][1]["neutralization"] == "INDUSTRY"
+    assert router.roles == ["expand_variants"] and not brain.audit
+    assert len(store.list_simulations(out["run_id"])) == 6
+
+
+@pytest.mark.parametrize("gate", ["FAIL", "WARNING", "PENDING"])
+def test_two_repair_rounds_then_stuck_without_expensive_gates(tmp_path, gate):
+    runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick=False, gate=gate))
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+    assert out["status"] == "STUCK" and brain.audit == [] and brain.tagging == []
+    assert router.roles == ["expand_variants", "repair_candidate", "repair_candidate"]
+    assert len(brain.submissions) == 3 and store.get_idea_seed("s")["status"] == "STUCK"
+
+
+@pytest.mark.parametrize(("prod", "tier"), [(0.30, "A"), (0.70, "A"), (0.701, None), (None, None)])
+def test_corr_boundaries_and_missing_prod_are_not_passes(tmp_path, prod, tier):
+    runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick=False, prod=prod))
+    result = runner.run_seed(seed, sleep_fn=lambda _: None)
+    if tier:
+        assert store.get_candidate("a1_0")["tier"] == tier and brain.tagging[0][1]["color"] == "GREEN"
+    else:
+        assert result["status"] == "STUCK" and not brain.tagging
+    notify.send_card.assert_not_called()
+
+
+def test_empty_os_pool_rejects_before_prod(tmp_path):
+    runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick=False), pool={})
+    assert runner.run_seed(seed, sleep_fn=lambda _: None)["status"] == "STUCK"
+    assert [kind for kind, _ in brain.audit] == ["year", "pnl"]
+
+
+def test_stop_during_poll_preserves_location_and_quota(tmp_path):
+    runner, seed, store, brain, router, notify = setup(tmp_path)
+    out = runner.run_seed(seed, sleep_fn=lambda _: store.set_runtime_status("STOPPED"))
+    batch = store.list_batches(out["run_id"])[0]
+    assert batch["status"] == "INTERRUPTED" and batch["location"] == "/simulations/1"
+    assert store.get_run(out["run_id"])["status"] == "INTERRUPTED" and len(brain.submissions) == 1
+    assert store.get_daily_sim_count(ny_now().date().isoformat()) == 1
+
+
+def test_partial_quota_allows_only_remaining_expressions(tmp_path):
+    runner, seed, store, brain, _, _ = setup(tmp_path, budget=1, router=Router(["rank(signal)", "zscore(signal)"]))
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+    assert out["status"] == "STUCK" and len(brain.submissions) == 1 and len(brain.submissions[0][0]) == 1
+    assert store.get_daily_sim_count(ny_now().date().isoformat()) == 1
+
+
+def test_reaching_quota_during_fit_still_audits_completed_full(tmp_path):
+    runner, seed, store, brain, _, _ = setup(tmp_path, budget=1, brain=Brain(quick=False, turnover=0.25))
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+    assert out["status"] == "DONE" and len(brain.submissions) == 1
+    assert store.get_candidate("a1_0")["props_tagged"] == 1
+    assert store.list_events(event_type="THEME_BUDGET_REACHED")
+
+
+def test_os_cache_incremental_and_prunes_inactive(tmp_path):
+    cache = LocalOSPoolCache(tmp_path)
+    brain = Mock()
+    brain.get_user_alphas.side_effect = [
+        {"count": 1, "results": [{"id": "one", "dateModified": "v1"}]},
+        {"count": 2, "results": [{"id": "one", "dateModified": "v1"}, {"id": "two", "dateModified": "v2"}]},
+        {"count": 1, "results": [{"id": "two", "dateModified": "v2"}]},
+    ]
+    brain.get_alpha_pnl.return_value = [{"date": "2024-01-01", "pnl": 1}, {"date": "2024-01-02", "pnl": 3}]
+    assert cache.sync_region(brain, "USA") == {"one": {"2024-01-02": 2}}
+    cache.sync_region(brain, "USA")
+    assert brain.get_user_alphas.call_count == 1
+    assert set(cache.sync_region(brain, "USA", max_age_hours=0)) == {"one", "two"}
+    assert set(cache.sync_region(brain, "USA", max_age_hours=0)) == {"two"}
+    assert brain.get_alpha_pnl.call_count == 2
+    assert brain.get_user_alphas.call_args.kwargs["settings.region"] == "USA"
+
+
+def test_single_member_batch_uses_platform_singleton_format(tmp_path, monkeypatch):
+    from uuid import uuid4
+    monkeypatch.setenv("BRAIN_EMAIL", uuid4().hex + "@example.invalid")
+    monkeypatch.setenv("BRAIN_PASSWORD", uuid4().hex)
+    sim = "/simulations/a"
+    c = client(tmp_path, auth(), ("POST", "/simulations", response(201, Location=sim)),
+               ("GET", sim, response(body={"status": "COMPLETE", "alpha": "result"})),
+               ("GET", "/alphas/result", response(body={"id": "result"})))
+    assert c.submit_multi_simulation(["rank(signal)"], {"region": "USA"}) == sim
+    assert isinstance(c.session.calls[-1][2]["json"], dict)
+    assert c.fetch_multi_simulation_result(sim)[0]["alpha"]["id"] == "result"

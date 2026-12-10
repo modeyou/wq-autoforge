@@ -112,20 +112,20 @@ class ProdCorrRateLimiter:
             raise ValueError("Production-correlation cooldown must be positive and finite")
         self.cooldown_seconds = cooldown_seconds
 
+    def remaining(self) -> float:
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return 0.0
+        if not isinstance(data, dict) or "last_requested_at" not in data:
+            raise ValueError("Invalid production-correlation cooldown state")
+        return max(0.0, _number(data["last_requested_at"]) + self.cooldown_seconds - time())
+
     def acquire(self) -> None:
         """Reserve one call now, or fail immediately with the remaining cooldown."""
         with file_lock(self.lock_path):
-            now = time()
-            try:
-                data = json.loads(self.state_path.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                data = None
-            if data is not None:
-                if not isinstance(data, dict) or "last_requested_at" not in data:
-                    raise ValueError("Invalid production-correlation cooldown state")
-                last = _number(data["last_requested_at"])
-                remaining = last + self.cooldown_seconds - now
-                if remaining > 0:
-                    raise ProdCorrCooldownError(remaining)
+            remaining = self.remaining()
+            if remaining > 0:
+                raise ProdCorrCooldownError(remaining)
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_json(self.state_path, {"last_requested_at": now})
+            atomic_write_json(self.state_path, {"last_requested_at": time()})

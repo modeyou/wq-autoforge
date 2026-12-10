@@ -1,0 +1,103 @@
+import asyncio
+from contextlib import nullcontext
+from unittest.mock import Mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from wq_autoforge.mcp_bridge.server import create_server
+from wq_autoforge.ops.control import ControlService
+from wq_autoforge.web.app import create_app, serve
+from test_genius_rank import row
+from test_worker_and_daily_brief import root
+
+
+@pytest.fixture
+def web(root):
+    brain = Mock()
+    brain.get_self_id.return_value = "mock-self"
+    brain.get_genius_board_page.return_value = {"results": [row("mock-self")], "count": 1}
+    factory = Mock(side_effect=lambda **_: nullcontext(brain))
+    service = ControlService(root, brain_factory=factory, notifier_factory=lambda _: Mock())
+    with TestClient(create_app(root, service=service)) as client:
+        yield client, service, brain, factory
+
+
+def test_web_overview_status_and_plan(web):
+    client, svc, _, _ = web
+    page = client.get("/")
+    assert page.status_code == 200 and "Autoforge 指挥台" in page.text
+    for key in ("overview", "seeds", "candidates", "runs", "events", "genius", "reports"):
+        assert client.get(f"/api/{key}").status_code == 200
+    assert client.get("/api/overview").json()["daily_sim_limit"] == 4000
+    assert client.post("/api/control/status", json={"status": "PAUSED"}).json()["status"] == "PAUSED"
+    svc.store.set_runtime_status("PAUSED_CAPTCHA")
+    for body in ({"status": "RUNNING"}, {"status": "PAUSED"}, {"status": "STOPPED"},
+                 {"status": "RUNNING", "confirm_captcha_resolved": "true"}):
+        assert client.post("/api/control/status", json=body).status_code == 422
+    assert client.post("/api/control/status", json={"status": "RUNNING", "confirm_captcha_resolved": True}).is_success
+    assert client.post("/api/control/plan", json={"daily_sim_limit": 5000}).status_code == 422
+    assert client.post("/api/control/plan", json={"track_weights": {"theme": 1}}).status_code == 422
+    updated = client.post("/api/control/plan", json={"daily_sim_limit": 3500, "notes": "tune"}).json()
+    assert updated["daily_sim_limit"] == 3500
+    assert svc.store.get_latest_plan()["payload_json"]["notes"] == "tune"
+    assert client.get("/api/overview").json()["daily_sim_limit"] == 3500
+    assert client.post("/api/control/status", data={"status": "STOPPED"}).status_code == 403
+    assert client.post("/api/control/status", headers={"Origin": "https://other.invalid"},
+                       json={"status": "STOPPED"}).status_code == 403
+    assert client.get("/", headers={"Host": "other.invalid"}).status_code == 400
+    with pytest.raises(ValueError):
+        serve(host="0.0.0.0")
+
+
+def test_web_seed_candidate_and_report_endpoints(web):
+    client, svc, _, _ = web
+    body = dict(region="USA", universe="TOP3000", delay=1, dataset_id="sample", hypothesis="test a signal",
+                prototype_expressions=["rank(signal)"], stop_criteria={"min_quick_sharpe": 1})
+    assert client.post("/api/seeds", json=body | {"region": "../"}).status_code == 422
+    added = client.post("/api/seeds", json=body)
+    assert added.status_code == 201
+    sid = added.json()["seed_id"]
+    assert client.get("/api/seeds?status=PENDING").json()[0]["seed_id"] == sid
+    assert client.post(f"/api/seeds/{sid}/status", json={"status": "CANCELLED"}).json()["status"] == "CANCELLED"
+    assert client.post("/api/seeds/missing/status", json={"status": "PENDING"}).status_code == 404
+    svc.store.upsert_candidate(alpha_id="fixture", track="theme", tier="S", region="USA", universe="TOP3000",
+                               delay=1, expression="rank(signal)", settings_json={}, metrics_json={},
+                               robustness_verdict="PASS", robustness_json={})
+    assert len(client.get("/api/candidates?status=READY").json()) == 1
+    assert client.post("/api/candidates/fixture/status", json={"status": "SUBMITTED"}).json()["status"] == "SUBMITTED"
+    assert client.post("/api/candidates/missing/status", json={"status": "READY"}).status_code == 404
+    assert client.get("/api/reports/2026-10-01").status_code == 404
+    svc.save_report("2026-10-01", "# locally saved", {"ready": 1}, False)
+    assert client.get("/api/reports").json()[0]["report_date"] == "2026-10-01"
+    assert client.get("/api/reports/2026-10-01").json()["markdown"] == "# locally saved"
+
+
+def test_web_genius_get_is_offline_and_explicit_refresh(web):
+    client, svc, brain, factory = web
+    assert client.get("/api/genius").json()["status"] == "cache_missing"
+    assert client.get("/api/genius?what_if=operatorAvg%3Dnan").status_code == 422
+    factory.assert_not_called()
+    assert client.post("/api/genius/refresh", json={}).json()["status"] == "ok"
+    assert client.get("/api/genius?what_if=operatorCount%3D50").json()["self"]["operatorCount"] == 50
+    brain.get_genius_board_page.assert_called_once()
+    svc.store.set_runtime_status("PAUSED_CAPTCHA")
+    assert client.post("/api/genius/refresh", json={}).status_code == 409
+    factory.assert_called_once()
+
+
+def test_fastmcp_registers_exact_surface_and_executes_local_tools(root):
+    service = ControlService(root, brain_factory=Mock(side_effect=AssertionError("no real transport")))
+    server = create_server(root, service=service)
+
+    async def verify():
+        tools = await server.list_tools()
+        assert {t.name for t in tools} == {"autoforge_" + op for op in (
+            "overview", "daily_brief", "genius_rank", "list_themes", "dataset_brief", "list_seeds", "add_seed",
+            "update_plan", "list_candidates", "mark_candidate", "save_daily_report", "control_worker")}
+        for name, args in (("overview", {}), ("control_worker", {"status": "PAUSED"}),
+                           ("list_seeds", {}), ("genius_rank", {})):
+            await server.call_tool(f"autoforge_{name}", args)
+
+    asyncio.run(verify())
+    assert service.store.get_runtime_status() == "PAUSED"

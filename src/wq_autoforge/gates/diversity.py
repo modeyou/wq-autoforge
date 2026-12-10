@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 from collections import Counter
 from dataclasses import dataclass
 from itertools import combinations
 
+from .ast_corrector import _operator_name, _parse_expression
 from .fingerprint import _features, _jaccard, _render, _skeleton_tree, normalize_expression
 
 
@@ -60,6 +62,22 @@ def check_batch_diversity(expressions: list[str]) -> DiversityCheck:
         reasons.append(f"{len(similar_pairs)} pair(s) at or above Jaccard {NEAR_DUPLICATE_THRESHOLD}")
     return DiversityCheck(not reasons, len(expressions), len(normalized), len(set(structures)), similar_pairs,
                           similarities / pair_count if pair_count else None, maximum if pair_count else None, reasons)
+
+
+def theme_diversity_axes(expressions: list[str]) -> dict:
+    wrappers, windows = set(), set()
+    for expression in expressions:
+        root = _parse_expression(expression).body
+        wrappers.add(_operator_name(root.func) if isinstance(root, ast.Call) else type(root).__name__)
+        for node in ast.walk(root):
+            if not isinstance(node, ast.Call) or not _operator_name(node.func).startswith("ts_"):
+                continue
+            args = node.args[1:] + [kw.value for kw in node.keywords if kw.arg in {"d", "window", "lookback"}]
+            for arg in args:
+                if isinstance(arg, ast.Constant) and type(arg.value) is int and arg.value > 0:
+                    windows.add("short" if arg.value <= 20 else "medium" if arg.value <= 63 else "long")
+                    break
+    return {"outer_wrappers": sorted(wrappers), "window_buckets": sorted(windows)}
 
 
 def compute_diversity_scorecard(simulations: list[dict]) -> dict:

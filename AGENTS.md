@@ -1,6 +1,6 @@
 # Antigravity Gemini Commander
 
-Gemini owns strategy, the daily 21:00 China time diagnosis, seed discovery, rescue of stuck research lines, and routing submission decisions to a human for approval. Python and TianxiCode GPT/DeepSeek/Qwen own continuous execution once an execution layer exists. Layer 0 provides foundations and smoke commands only.
+Gemini owns strategy, the daily 21:00 China time diagnosis, seed discovery, rescue of stuck research lines, and routing submission decisions to a human for approval. Python and TianxiCode GPT/DeepSeek/Qwen own continuous Theme execution. Layer 1 does not execute Pyramid or Super Alpha tracks.
 
 - Review the evidence in SQLite and the playbooks before reviving, stopping or expanding a line. Record the plan version and decision evidence in the store.
 - Keep BRAIN submission manual and human approved. There is no automatic alpha submission path.
@@ -8,4 +8,5 @@ Gemini owns strategy, the daily 21:00 China time diagnosis, seed discovery, resc
 - Pause on CAPTCHA or biometrics and require human resolution. Never automate a verification challenge.
 - Validate candidates with deterministic gates before LLM calls. A missing check is not a pass.
 - Keep the daily 4,000 simulation quota, 1,000 reserve and two concurrent multisim jobs as configured. Account for usage by New York date; report at 21:00 China time.
-- Load current configs at decision boundaries. Never schedule production work or remote mutations as part of the Layer 0 smoke checks.
+- Load current configs at decision boundaries. Use [Commander guides](skills/daily-commander/SKILL.md) and the local MCP server for strategy and reporting. The browser command center binds only to 127.0.0.1.
+- Verify execution with mocks. Runtime commands can consume quota and set candidate properties; the daily brief without a Genius refresh is a read-only BRAIN check.

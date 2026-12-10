@@ -6,10 +6,12 @@ from collections.abc import Iterable, Mapping
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 SCHEMA_VERSION = 1
-RuntimeStatus = Literal["RUNNING", "PAUSED", "PAUSED_CAPTCHA"]
+RuntimeStatus = Literal["RUNNING", "PAUSED", "PAUSED_CAPTCHA", "STOPPED"]
+SEED_STATUSES = {"PENDING", "RUNNING", "DONE", "STUCK", "EXHAUSTED", "CANCELLED"}
+CANDIDATE_STATUSES = {"READY", "SUBMITTED", "DISCARDED"}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -202,6 +204,7 @@ class AutoforgeStore:
                 )
             elif version[0] != str(SCHEMA_VERSION):
                 raise RuntimeError(f"Unsupported SQLite schema version: {version[0]}")
+            db.execute("CREATE INDEX IF NOT EXISTS seed_queue ON idea_seeds(status, track, priority DESC, created_at)")
 
     @contextmanager
     def _connection(self):
@@ -274,8 +277,105 @@ class AutoforgeStore:
     def upsert_candidate(self, **fields) -> None:
         self._record("candidates", fields, upsert="alpha_id", updated=True)
 
-    def upsert_daily_report(self, **fields) -> None:
-        self._record("daily_reports", fields, upsert="report_date")
+    def mark_candidate_tagged(self, alpha_id: str) -> None:
+        with self._connection() as db:
+            db.execute("UPDATE candidates SET props_tagged=1, updated_at=? WHERE alpha_id=?", (_now(), alpha_id))
+
+    def upsert_daily_report(self, report_date: str, report_path: str, summary: Mapping,
+                            sent_feishu: bool = False) -> None:
+        self._record("daily_reports", dict(report_date=report_date, report_path=report_path,
+                    summary_json=summary, sent_feishu=int(sent_feishu)), upsert="report_date")
+
+    def _list(self, table, order, limit, *, since=None, **filters) -> list[dict]:
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError("limit must be a positive integer")
+        where = [f"{key} = ?" for key, value in filters.items() if value is not None]
+        args = [value for value in filters.values() if value is not None]
+        if since is not None:
+            where.append("created_at >= ?")
+            args.append(since)
+        sql = f"SELECT * FROM {table}" + (" WHERE " + " AND ".join(where) if where else "")
+        with self._connection() as db:
+            return [self._decoded_row(row) for row in db.execute(
+                f"{sql} ORDER BY {order} LIMIT ?", (*args, -1 if limit is None else limit))]
+
+    def list_idea_seeds(self, status=None, track=None, limit=100) -> list[dict]:
+        return self._list("idea_seeds", "priority DESC, created_at, seed_id", limit, status=status, track=track)
+
+    def claim_next_pending_seed(self, tracks=("theme",), *, seed_id=None) -> dict | None:
+        tracks = tuple(tracks)
+        if not tracks:
+            return None
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._status(db) != "RUNNING":
+                return None
+            placeholders = ", ".join("?" for _ in tracks)
+            suffix = " AND seed_id=?" if seed_id is not None else ""
+            row = db.execute(f"SELECT * FROM idea_seeds WHERE status='PENDING' AND track IN ({placeholders})"
+                             f"{suffix} ORDER BY priority DESC, created_at, seed_id LIMIT 1",
+                             (*tracks, *((seed_id,) if seed_id is not None else ()))).fetchone()
+            if row is None:
+                return None
+            seed = self._decoded_row(row)
+            seed.update(status="RUNNING", updated_at=_now())
+            db.execute("UPDATE idea_seeds SET status=?, updated_at=? WHERE seed_id=?",
+                       (seed["status"], seed["updated_at"], seed["seed_id"]))
+            return seed
+
+    def _update_status(self, table, key, value, status, allowed, *, notes=None, expected=None) -> bool:
+        if status not in allowed:
+            raise ValueError(f"Invalid status: {status!r}")
+        with self._connection() as db:
+            sql = f"UPDATE {table} SET status=?, updated_at=?"
+            args = [status, _now()]
+            if notes is not None:
+                sql += ", notes=?"
+                args.append(notes)
+            sql += f" WHERE {key}=?"
+            args.append(value)
+            if expected is not None:
+                sql += " AND status=?"
+                args.append(expected)
+            changed = db.execute(sql, args).rowcount == 1
+            if not changed and not db.execute(f"SELECT 1 FROM {table} WHERE {key}=?", (value,)).fetchone():
+                raise KeyError(value)
+            return changed
+
+    def update_seed_status(self, seed_id: str, status: str, notes: str | None = None, *, expected=None) -> None:
+        self._update_status("idea_seeds", "seed_id", seed_id, status, SEED_STATUSES, notes=notes, expected=expected)
+
+    def update_candidate_status(self, alpha_id: str, status: str) -> None:
+        self._update_status("candidates", "alpha_id", alpha_id, status, CANDIDATE_STATUSES)
+
+    def list_runs(self, track=None, status=None, limit=50, *, since=None) -> list[dict]:
+        return self._list("runs", "created_at DESC, run_id", limit, since=since, track=track, status=status)
+
+    def list_batches(self, run_id=None, limit=100, *, status=None) -> list[dict]:
+        return self._list("batches", "created_at DESC, batch_id", limit, run_id=run_id, status=status)
+
+    def list_simulations(self, run_id=None, limit=200, *, since=None) -> list[dict]:
+        return self._list("simulations", "sim_id DESC", limit, since=since, run_id=run_id)
+
+    def list_candidates(self, track=None, status=None, limit=200, *, since=None) -> list[dict]:
+        return self._list("candidates", "created_at DESC, alpha_id", limit, since=since, track=track, status=status)
+
+    def list_events(self, limit=100, event_type=None, level=None, *, since=None) -> list[dict]:
+        return self._list("events", "id DESC", limit, since=since, event_type=event_type, level=level)
+
+    def list_daily_reports(self, limit=30) -> list[dict]:
+        return self._list("daily_reports", "report_date DESC", limit)
+
+    def list_lessons(self, region=None, category=None, limit=100) -> list[dict]:
+        return self._list("lessons", "updated_at DESC, lesson_id", limit, region=region, category=category)
+
+    def status_counts(self) -> dict:
+        with self._connection() as db:
+            return {
+                "seeds": {status: n for status, n in db.execute("SELECT status, count(*) FROM idea_seeds GROUP BY status")},
+                "candidates": [dict(row) for row in db.execute(
+                    "SELECT track, tier, count(*) AS count FROM candidates GROUP BY track, tier ORDER BY track, tier")],
+            }
 
     @staticmethod
     def _decoded_row(row) -> dict | None:
@@ -351,16 +451,84 @@ class AutoforgeStore:
         with self._connection() as db:
             self._set_state(db, key, value)
 
+    def set_runtime_kv(self, key: str, value: Any) -> None:
+        self.set_runtime_state(key, value)
+
+    def get_runtime_kv(self, key: str, default=None):
+        return self.get_runtime_state(key, default)
+
+    @staticmethod
+    def _status(db) -> RuntimeStatus:
+        row = db.execute("SELECT value_json FROM runtime_state WHERE key='status'").fetchone()
+        return json.loads(row[0]) if row else "RUNNING"
+
     def get_runtime_status(self) -> RuntimeStatus:
         return self.get_runtime_state("status", "RUNNING")
 
-    def set_runtime_status(self, status: RuntimeStatus) -> None:
-        if status not in {"RUNNING", "PAUSED", "PAUSED_CAPTCHA"}:
+    def set_runtime_status(self, status: RuntimeStatus, *, confirm_captcha_resolved=False) -> None:
+        if status not in {"RUNNING", "PAUSED", "PAUSED_CAPTCHA", "STOPPED"}:
             raise ValueError(f"Invalid runtime status: {status!r}")
-        self.set_runtime_state("status", status)
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._status(db) == "PAUSED_CAPTCHA" and status != "PAUSED_CAPTCHA" and confirm_captcha_resolved is not True:
+                raise ValueError("Confirm CAPTCHA was resolved manually before clearing PAUSED_CAPTCHA")
+            self._set_state(db, "status", status)
 
     def get_daily_sim_count(self, ny_date: str) -> int:
         return self.get_runtime_state(_ny_date_key(ny_date), 0)
+
+    def reserve_simulations(self, ny_date: str, requested: int, limit: int, *, batch=None, jobs=()) -> int:
+        """Charge before sending. An ambiguous transport error may already have started a batch."""
+        key = _ny_date_key(ny_date)
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._status(db) != "RUNNING":
+                return 0
+            row = db.execute("SELECT value_json FROM runtime_state WHERE key=?", (key,)).fetchone()
+            used = json.loads(row[0]) if row else 0
+            count = min(requested, max(0, limit - used))
+            if count > 0:
+                stamp = _now()
+                if batch is not None:
+                    self._insert(db, "batches", {**batch, "expression_count": count,
+                                                "created_at": stamp, "updated_at": stamp})
+                    for job in jobs[:count]:
+                        self._insert(db, "simulations", {**job, "created_at": stamp})
+                    db.execute("UPDATE runs SET budget_used=budget_used+?, updated_at=? WHERE run_id=?",
+                               (count, stamp, batch["run_id"]))
+                self._set_state(db, key, used + count)
+            return count
+
+    def update_batch(self, batch_id: str, status: str, *, location: str | None = None) -> None:
+        with self._connection() as db:
+            db.execute("UPDATE batches SET status=?, location=coalesce(?, location), updated_at=? WHERE batch_id=?",
+                       (status, location, _now(), batch_id))
+
+    def finish_simulation(self, fingerprint: str, fields: Mapping, checks: Iterable[Mapping] = ()) -> None:
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM simulations WHERE fingerprint=?", (fingerprint,)).fetchone()
+            if row is None:
+                raise KeyError(fingerprint)
+            self._insert(db, "simulations", {**self._decoded_row(row), **fields}, "fingerprint")
+            for check in checks:
+                self._insert(db, "checks", {**check, "created_at": _now()})
+
+    def finish_run(self, run_id: str, status: str) -> None:
+        with self._connection() as db:
+            db.execute("UPDATE runs SET status=?, updated_at=? WHERE run_id=?", (status, _now(), run_id))
+
+    def recover_interrupted_runs(self) -> None:
+        """Called only while holding the worker lease; preserve charged jobs for review."""
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            stamp = _now()
+            db.execute("UPDATE batches SET status=CASE WHEN location IS NULL THEN 'SUBMIT_UNKNOWN' ELSE 'INTERRUPTED' END, "
+                       "updated_at=? WHERE status IN ('RESERVED', 'RUNNING') AND run_id IN "
+                       "(SELECT run_id FROM runs WHERE status='RUNNING')", (stamp,))
+            db.execute("UPDATE runs SET status='INTERRUPTED', updated_at=? WHERE status='RUNNING'", (stamp,))
+            db.execute("UPDATE idea_seeds SET status='STUCK', updated_at=? WHERE track='theme' AND status='RUNNING'",
+                       (stamp,))
 
     def increment_daily_sim_count(self, ny_date: str, n: int) -> int:
         if type(n) is not int or n < 0:

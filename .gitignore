@@ -2,6 +2,7 @@
 data/
 reports/
 config/notify.json
+config/plan.lock
 **/__pycache__/
 *.pyc
 *.sqlite*

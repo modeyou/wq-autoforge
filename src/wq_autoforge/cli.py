@@ -1,4 +1,4 @@
-"""Layer 0 database initialization and bounded service probes."""
+"""Autoforge worker, command center, diagnostics and bounded service probes."""
 
 import argparse
 import json
@@ -115,11 +115,27 @@ def main(argv: list[str] | None = None) -> int:
         "smoke-llm": _smoke_llm, "smoke-feishu": _smoke_feishu,
     }
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=commands)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for command in commands:
+        sub.add_parser(command)
+    rank = sub.add_parser("genius-rank")
+    rank.add_argument("--season", default="")
+    rank.add_argument("--what-if", default="")
+    rank.add_argument("--refresh", action="store_true")
+    sub.add_parser("daily-brief").add_argument("--refresh-genius", action="store_true")
+    sub.add_parser("run-once").add_argument("--seed-id")
+    sub.add_parser("worker").add_argument("--poll-interval", type=float, default=15)
+    web = sub.add_parser("web")
+    web.add_argument("--host", choices=["127.0.0.1"], default="127.0.0.1")
+    web.add_argument("--port", type=int, default=8899)
+    sub.add_parser("mcp")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING)
     try:
-        commands[args.command]()
+        if args.command in commands:
+            commands[args.command]()
+        else:
+            _layer_one(args)
     except ValidationError as exc:
         fields = ", ".join(".".join(map(str, item["loc"])) or "(root)" for item in exc.errors())
         print(f"{args.command}: invalid configuration at {fields}", file=sys.stderr)
@@ -128,6 +144,30 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{args.command}: {exc}", file=sys.stderr)
         return 1
     return 0
+
+
+def _layer_one(args):
+    if args.command == "web":
+        from wq_autoforge.web.app import serve
+        serve(host=args.host, port=args.port)
+    elif args.command == "mcp":
+        from wq_autoforge.mcp_bridge.server import main as run_mcp
+        run_mcp()
+    elif args.command in {"worker", "run-once"}:
+        from wq_autoforge.engine.worker import AutoforgeWorker
+        worker = AutoforgeWorker()
+        if args.command == "worker":
+            worker.run_forever(args.poll_interval)
+        else:
+            _print_json(worker.run_once(args.seed_id))
+    else:
+        from wq_autoforge.ops.control import ControlService
+        service = ControlService()
+        if args.command == "daily-brief":
+            _print_json(service.daily_brief(args.refresh_genius))
+        else:
+            _print_json(service.genius_rank(season=args.season, what_if=args.what_if,
+                                           refresh=args.refresh, cache_only=False))
 
 
 if __name__ == "__main__":

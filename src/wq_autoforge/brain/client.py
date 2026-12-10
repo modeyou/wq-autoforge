@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+from threading import RLock
 import time
 from urllib.parse import quote, urljoin, urlsplit
 from uuid import uuid4
@@ -168,6 +169,8 @@ class BrainClient:
         self._expires = 0.0
         self._generation: str | None = None
         self._captcha = False
+        self._auth_lock = RLock()
+        self._self_id: str | None = None
 
     def close(self) -> None:
         self.session.close()
@@ -209,6 +212,10 @@ class BrainClient:
 
     def _auth(self, force: bool = False) -> bool:
         """Return True when an existing session was reused."""
+        with self._auth_lock:
+            return self._auth_locked(force)
+
+    def _auth_locked(self, force: bool) -> bool:
         if self._captcha and not force:
             raise CaptchaRequiredError()
         if not force and self._expires > time.time():
@@ -262,6 +269,10 @@ class BrainClient:
         return {"status": "authenticated", "reused": self._auth(force)}
 
     def _invalidate(self) -> None:
+        with self._auth_lock:
+            self._invalidate_locked()
+
+    def _invalidate_locked(self) -> None:
         generation = self._generation
         self._expires, self._generation = 0.0, None
         self.session.cookies.clear()
@@ -317,8 +328,21 @@ class BrainClient:
         return self._get("/users/self/consultant/summary")
 
     def get_leaderboard(self, user_id: str | None = None):
-        user_id = user_id or self._get("/users/self")["id"]
+        user_id = user_id or self.get_self_id()
         return self._get("/consultant/boards/leader", user=user_id)
+
+    def get_self_id(self) -> str:
+        with self._auth_lock:
+            if self._self_id is None:
+                body = self._get("/users/self")
+                identity = body.get("id") if isinstance(body, dict) else None
+                if not isinstance(identity, str) or not identity:
+                    raise BrainError("BRAIN user response has no identifier")
+                self._self_id = identity
+            return self._self_id
+
+    def get_genius_board_page(self, season: str, *, offset: int = 0, limit: int = 100) -> dict:
+        return self._get("/consultant/boards/genius", date=season, aggregate="user", limit=limit, offset=offset)
 
     def get_pyramid_multipliers(self):
         return self._get("/users/self/activities/pyramid-multipliers")
@@ -408,7 +432,8 @@ class BrainClient:
                 raise BrainError(f"Platform does not advertise simulationMode {simulation_mode}")
             for job in payload:
                 (job["settings"] if location == "settings" else job)["simulationMode"] = simulation_mode
-        return self._start_simulation(payload)
+        # The platform requires 2–10 children for an array; a singleton still uses the same polling API.
+        return self._start_simulation(payload[0] if len(payload) == 1 else payload)
 
     def submit_single_simulation(self, expression: str | None = None, settings: dict | None = None, *,
                                  type: str = "REGULAR", selection: str | None = None, combo: str | None = None) -> str:
@@ -437,6 +462,8 @@ class BrainClient:
 
     def fetch_multi_simulation_result(self, location: str) -> list[dict]:
         parent = self.check_simulation(location)
+        if not parent.get("retry_after") and isinstance(parent.get("alpha"), str):
+            return [{"location": location, "simulation": parent, "alpha": self.get_alpha_details(parent["alpha"])}]
         children = parent.get("children")
         if parent.get("retry_after", 0) > 0 or not isinstance(children, list) or not children:
             raise BrainError("BRAIN multi-simulation has no ready child results")
@@ -463,6 +490,29 @@ class BrainClient:
         if not response.content and wait is not None:
             return {"status": "pending", "max": None, "retry_after": wait}
         return self._json(response)
+
+    def poll_prod_correlation(self, alpha_id: str, *, poll_timeout: float = 1800.0,
+                              sleep_fn=time.sleep) -> dict:
+        if not math.isfinite(poll_timeout) or poll_timeout <= 0:
+            raise ValueError("Poll timeout must be positive and finite")
+        path = f"/alphas/{_segment(alpha_id)}/correlations/prod"
+        self._auth()
+        self._prod_corr.acquire()
+        remaining = poll_timeout
+        while remaining > 0:
+            started = time.monotonic()
+            response = self._request("GET", path, retry=False)
+            body = self._json(response) if response.content else {}
+            value = body.get("max") if isinstance(body, dict) else None
+            if type(value) in (int, float) and math.isfinite(value):
+                return body
+            remaining -= time.monotonic() - started
+            retry = _retry_after(response)
+            wait = min(remaining, max(2, min(60, 5 if retry is None else retry)))
+            if wait > 0:
+                sleep_fn(wait)
+                remaining -= wait
+        return {"status": "pending", "max": None, "timed_out": True}
 
     def set_alpha_properties(self, alpha_id: str, name: str | None = None, color: str | None = None,
                              tags: list[str] | None = None, description: str | None = None,
