@@ -95,7 +95,7 @@
 const $ = id => document.getElementById(id);
 const tabs = [...document.querySelectorAll('[role=tab]')];
 const trackNames={theme:'Theme',pyramid:'Pyramid',super_alpha:'SuperAlpha'};
-const phaseNames={PROFILE:'拉取字段与先验 (PROFILE)',QUICK:'3年快速初筛 (QUICK)',FULL:'10年完整回测 (FULL)',FIT:'换手/中性化调优 (FIT)',REPAIR_1:'结构修复 #1 (REPAIR)',REPAIR_2:'结构修复 #2 (REPAIR)',ROBUSTNESS:'近3年稳健性审计',PRODCORR:'生产相关性查重',PRODCORR_COOLDOWN:'ProdCorr 300s 冷却中',SUPER:'SuperAlpha 回测',SCREEN:'SuperAlpha 筛查',SCAN_REST:'扫描节奏休眠'};
+const phaseNames={PROFILE:'拉取字段与先验 (PROFILE)',QUICK:'3年快速初筛 (QUICK)',QUICK_PIVOT:'灰区诊断转向 (QUICK_PIVOT)',FULL:'10年完整回测 (FULL)',FLIP:'强负信号自动反号 (FLIP)',FIT:'换手/中性化调优 (FIT)',REPAIR_1:'结构修复 #1 (REPAIR)',REPAIR_2:'结构修复 #2 (REPAIR)',REPAIR_3:'结构修复 #3 (REPAIR)',REPAIR_4:'结构修复 #4 (REPAIR)',REPAIR_5:'结构修复 #5 (REPAIR)',REPAIR_6:'结构修复 #6 (REPAIR)',ROBUSTNESS:'近3年稳健性审计',PRODCORR:'生产相关性查重',PRODCORR_COOLDOWN:'ProdCorr 300s 冷却中',SUPER:'SuperAlpha 回测',SCREEN:'SuperAlpha 筛查',SCAN_REST:'扫描节奏休眠'};
 const seedStatusMeta={PENDING:['待运行','info','排队等待 Worker 领跑'],RUNNING:['运行中','ok','Worker 正在执行该种子'],DONE:['已出货','ok','已产出通过全部门禁与相关性查重的 READY 候选'],EXHAUSTED:['早停止损','info','初筛夏普未达线或网格穷尽，已自动止损省额度'],STUCK:['受阻待查','warn','跑满批次未出过关候选或异常中断，待 Gemini 复盘'],CANCELLED:['已取消','warn','已人工取消不再执行']};
 const candStatusMeta={READY:['待提交','ok'],SUBMITTED:['已提交','info'],DISCARDED:['已丢弃','warn']};
 const trackFilters={seeds:'',candidates:''};
