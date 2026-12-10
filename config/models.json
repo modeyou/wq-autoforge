@@ -21,8 +21,8 @@
       "candidates": [
         {"provider": "tianxi", "model": "gpt-6.2-astra", "reasoning_effort": "high"},
         {"provider": "tianxi", "model": "gpt-6.2-sol", "reasoning_effort": "high"},
-        {"provider": "tianxi", "model": "qwen4-max", "reasoning_effort": "medium"},
-        {"provider": "tianxi", "model": "deepseek-flash", "reasoning_effort": "medium"}
+        {"provider": "tianxi", "model": "qwen4-max", "reasoning_effort": "high"},
+        {"provider": "tianxi", "model": "deepseek-flash", "reasoning_effort": "high"}
       ]
     },
     "expand_variants": {
@@ -42,12 +42,12 @@
         {
           "provider": "tianxi",
           "model": "deepseek-flash",
-          "reasoning_effort": "medium"
+          "reasoning_effort": "high"
         },
         {
           "provider": "tianxi",
           "model": "qwen4-max",
-          "reasoning_effort": "medium"
+          "reasoning_effort": "high"
         }
       ]
     },
@@ -68,12 +68,12 @@
         {
           "provider": "tianxi",
           "model": "deepseek-flash",
-          "reasoning_effort": "medium"
+          "reasoning_effort": "high"
         },
         {
           "provider": "tianxi",
           "model": "qwen4-max",
-          "reasoning_effort": "medium"
+          "reasoning_effort": "high"
         }
       ]
     },
@@ -84,22 +84,22 @@
         {
           "provider": "tianxi",
           "model": "gpt-6.2-astra",
-          "reasoning_effort": "low"
+          "reasoning_effort": "high"
         },
         {
           "provider": "tianxi",
           "model": "gpt-6.2-sol",
-          "reasoning_effort": "low"
+          "reasoning_effort": "high"
         },
         {
           "provider": "tianxi",
           "model": "qwen4-max",
-          "reasoning_effort": "low"
+          "reasoning_effort": "high"
         },
         {
           "provider": "tianxi",
           "model": "deepseek-flash",
-          "reasoning_effort": "low"
+          "reasoning_effort": "high"
         }
       ]
     }
