@@ -123,6 +123,29 @@ def main(argv: list[str] | None = None) -> int:
     rank.add_argument("--season", default="")
     rank.add_argument("--what-if", default="")
     rank.add_argument("--refresh", action="store_true")
+    sub.add_parser("overview")
+    seeds_cmd = sub.add_parser("list-seeds")
+    seeds_cmd.add_argument("--status", default="")
+    seeds_cmd.add_argument("--track", default="")
+    seeds_cmd.add_argument("--limit", type=int, default=50)
+    sub.add_parser("list-themes")
+    ds_cmd = sub.add_parser("dataset-brief")
+    ds_cmd.add_argument("--region", required=True)
+    ds_cmd.add_argument("--universe", required=True)
+    ds_cmd.add_argument("--delay", type=int, default=1)
+    ds_cmd.add_argument("--dataset-id", required=True)
+    ds_cmd.add_argument("--all-fields", action="store_true")
+    add_cmd = sub.add_parser("add-seeds-file")
+    add_cmd.add_argument("--file", required=True)
+    rep_cmd = sub.add_parser("save-report")
+    rep_cmd.add_argument("--date", required=True)
+    rep_cmd.add_argument("--markdown-file", required=True)
+    rep_cmd.add_argument("--summary-file", required=True)
+    rep_cmd.add_argument("--send-feishu", action="store_true")
+    card_cmd = sub.add_parser("send-card")
+    card_cmd.add_argument("--title", required=True)
+    card_cmd.add_argument("--markdown-file", required=True)
+    card_cmd.add_argument("--color", choices=["green", "red", "blue", "orange"], default="blue")
     sub.add_parser("daily-brief").add_argument("--refresh-genius", action="store_true")
     sub.add_parser("account-ops")
     once = sub.add_parser("run-once")
@@ -165,9 +188,32 @@ def _runtime_command(args):
         else:
             _print_json(worker.run_once(args.seed_id, track=args.track))
     else:
-        from wq_autoforge.ops.control import ControlService
+        from wq_autoforge.ops.control import ControlService, SeedInput
         service = ControlService()
-        if args.command == "daily-brief":
+        if args.command == "overview":
+            _print_json(service.overview())
+        elif args.command == "list-seeds":
+            _print_json(service.store.list_idea_seeds(args.status or None, args.track or None, args.limit))
+        elif args.command == "list-themes":
+            _print_json(service.list_themes())
+        elif args.command == "dataset-brief":
+            _print_json(service.dataset_brief(args.region, args.universe, args.delay, args.dataset_id,
+                                              theme_only=not args.all_fields))
+        elif args.command == "add-seeds-file":
+            raw = json.loads(Path(args.file).read_text(encoding="utf-8-sig"))
+            items = raw if isinstance(raw, list) else [raw]
+            created = [service.add_seed(SeedInput.model_validate(item), source="gemini") for item in items]
+            _print_json({"added": len(created), "seed_ids": [c["seed_id"] for c in created]})
+        elif args.command == "save-report":
+            body = Path(args.markdown_file).read_text(encoding="utf-8-sig")
+            summary = json.loads(Path(args.summary_file).read_text(encoding="utf-8-sig"))
+            _print_json(service.save_report(args.date, body, summary, args.send_feishu))
+        elif args.command == "send-card":
+            body = Path(args.markdown_file).read_text(encoding="utf-8-sig")
+            notifier = service.notifier_factory(service.root)
+            sent = notifier.send_card(args.title, body[:2500], args.color)
+            _print_json({"sent": sent, "title": args.title, "color": args.color})
+        elif args.command == "daily-brief":
             _print_json(service.daily_brief(args.refresh_genius))
         elif args.command == "account-ops":
             _print_json(service.account_ops())
