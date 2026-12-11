@@ -289,3 +289,26 @@ def test_waiting_remote_10m_feishu_alert_and_shelve_retry_endpoints(root):
         res2 = client.post("/api/control/retry-shelved", json={})
         assert res2.status_code == 200 and res2.json()["requeued_seeds"] == 1
         assert store.get_idea_seed("s_wait")["status"] == "PENDING"
+
+
+def test_full_mode_allows_window_tuning_while_quick_keeps_strict_dedup(tmp_path):
+    runner, seed, store, _, _, _ = setup_pyramid(tmp_path, brain=PyramidBrain(), router=Router(["rank(signal)"]))
+    store.upsert_run(run_id="r_dedup", seed_id=seed["seed_id"], track="pyramid", objective="h", status="RUNNING",
+                     budget_total=100, budget_used=0, region="USA", universe="TOP3000", delay=1)
+    runner.seed = seed
+    runner.run_id = "r_dedup"
+    runner._init_seed()
+    runner._profile()
+    prior = ["rank(ts_mean(signal, 63))"]
+    tweaks = [
+        "rank(ts_mean(signal, 21))",
+        "rank(ts_mean(signal, 126))",
+        "rank(ts_mean(signal, 252))",
+        "rank(ts_mean(signal, 504))",
+        "zscore(ts_mean(signal, 126))",
+    ]
+    assert runner._valid(tweaks, "QUICK", pool=prior) == ["zscore(ts_mean(signal, 126))"]
+    full_ok = runner._valid(tweaks, "FULL", pool=prior, allow_tuning=True)
+    # 3 same-skeleton window tweaks + 1 different outer wrapper = 4 allowed; 4th identical skeleton capped.
+    assert len(full_ok) == 4
+    assert "zscore(ts_mean(signal, 126))" in full_ok

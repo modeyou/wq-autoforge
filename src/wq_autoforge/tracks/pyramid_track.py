@@ -107,7 +107,7 @@ class PyramidTrackRunner(RegularTrackRunner):
             return corrected, "banned operator"
         return corrected, None
 
-    def _valid(self, exprs, mode, *, pool=(), settings=None):
+    def _valid(self, exprs, mode, *, pool=(), settings=None, allow_tuning=False):
         valid = []
         for raw in exprs:
             if not isinstance(raw, str) or len(raw) > 2000:
@@ -118,8 +118,11 @@ class PyramidTrackRunner(RegularTrackRunner):
             if reason is None:
                 if self.store.has_fingerprint(_fingerprint(expr, settings or self.settings, mode)):
                     reason = "duplicate fingerprint"
-                elif any(expression_similarity(expr, old) > 0.85 for old in (*pool, *valid)):
-                    reason = "near duplicate expression"
+                elif not allow_tuning:
+                    if any(expression_similarity(expr, old) > 0.85 for old in (*pool, *valid)):
+                        reason = "near duplicate expression"
+                elif sum(1 for old in valid if expression_similarity(expr, old) > 0.98) >= 3:
+                    reason = "same-skeleton batch cap"
             if reason is not None:
                 self._event("EXPRESSION_REJECTED", {"reason": reason, "errors": corrected.errors[:3]}, "WARNING")
                 continue
@@ -230,7 +233,7 @@ class PyramidTrackRunner(RegularTrackRunner):
             if is_polish else "Focus on clean single-dataset signals."
         )
         raw = self._prompt("expand_variants", expand_msg, prototypes=[s[:155] for s in prototypes[:4]], **extra_kw)
-        expressions = self._valid([*prototypes[:4], *raw], "QUICK" if self.quick else "FULL")
+        expressions = self._valid([*prototypes[:4], *raw], "QUICK" if self.quick else "FULL", allow_tuning=is_polish)
         if not expressions:
             return "STUCK", "no expression passed deterministic preflight"
         if self.quick:
@@ -249,7 +252,7 @@ class PyramidTrackRunner(RegularTrackRunner):
                     )
                     if diag:
                         self._event("QUICK_DIAGNOSIS", {"best_abs_sharpe": best, "diagnosis": diag})
-                    pivot_exprs = self._valid(pivot_raw, "QUICK", pool=expressions)
+                    pivot_exprs = self._valid(pivot_raw, "QUICK", pool=expressions, allow_tuning=True)
                     if pivot_exprs:
                         more = self._execute_batch(self.run_id, "QUICK_PIVOT", pivot_exprs, self.settings, "QUICK")
                         quick.extend(more)
@@ -306,7 +309,7 @@ class PyramidTrackRunner(RegularTrackRunner):
         ]
         if not inverted or self.batches >= self.max_batches:
             return []
-        flipped = self._valid(inverted[:4], "FULL", pool=seen)
+        flipped = self._valid(inverted[:4], "FULL", pool=seen, allow_tuning=True)
         if not flipped:
             return []
         seen.extend(flipped)
@@ -345,7 +348,7 @@ class PyramidTrackRunner(RegularTrackRunner):
             )
             if diag:
                 self._event("REPAIR_DIAGNOSIS", {"round": rnd, "diagnosis": diag})
-            repaired = self._valid(raw, "FULL", pool=seen)
+            repaired = self._valid(raw, "FULL", pool=seen, allow_tuning=True)
             seen.extend(repaired)
             batch_res = self._execute_batch(self.run_id, f"REPAIR_{rnd}", repaired, self.settings, "FULL")
             results.extend(batch_res)

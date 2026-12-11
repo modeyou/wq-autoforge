@@ -125,7 +125,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                                    "fields": len(self.field_meta), "theme_fields": len(self.theme_fields),
                                    "neutralizations": self.neuts})
 
-    def _valid(self, exprs, mode, *, pool=(), settings=None):
+    def _valid(self, exprs, mode, *, pool=(), settings=None, allow_tuning=False):
         valid = []
         for raw in exprs:
             if not isinstance(raw, str) or len(raw) > 2000:
@@ -139,7 +139,10 @@ class ThemeTrackRunner(RegularTrackRunner):
                 continue
             if self.store.has_fingerprint(_fingerprint(expr, settings or self.settings, mode)):
                 continue
-            if any(expression_similarity(expr, old) > 0.85 for old in [*pool, *valid]):
+            if not allow_tuning:
+                if any(expression_similarity(expr, old) > 0.85 for old in [*pool, *valid]):
+                    continue
+            elif sum(1 for old in valid if expression_similarity(expr, old) > 0.98) >= 3:
                 continue
             valid.append(expr)
             if len(valid) == 10:
@@ -368,7 +371,7 @@ class ThemeTrackRunner(RegularTrackRunner):
         )
         raw = self._call("expand_variants", expand_instr, prompt)
         initial_mode = "QUICK" if self.quick else "FULL"
-        exprs = self._valid(self.seed["prototype_expressions_json"][:4] + self._variants(raw), initial_mode)
+        exprs = self._valid(self.seed["prototype_expressions_json"][:4] + self._variants(raw), initial_mode, allow_tuning=is_polish)
         if not exprs:
             return "STUCK", "no expression passed deterministic preflight"
         if self.quick:
@@ -394,7 +397,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                     )
                     if isinstance(pivot_data, dict) and isinstance(pivot_data.get("diagnosis"), str):
                         self._event("QUICK_DIAGNOSIS", {"best_abs_sharpe": best, "diagnosis": pivot_data["diagnosis"][:300]})
-                    pivot_exprs = self._valid(self._variants(pivot_data), "QUICK", pool=exprs)
+                    pivot_exprs = self._valid(self._variants(pivot_data), "QUICK", pool=exprs, allow_tuning=True)
                     if pivot_exprs:
                         quick.extend(self._execute_batch(self.run_id, "QUICK_PIVOT", pivot_exprs, self.settings, "QUICK"))
                         scored = [(expr, s) for expr, _, alpha, _ in quick if (s := _metrics(alpha)["sharpe"]) is not None]
@@ -450,7 +453,7 @@ class ThemeTrackRunner(RegularTrackRunner):
         ]
         if not inverted or self.batches >= self.max_batches:
             return []
-        flipped = self._valid(inverted[:4], "FULL", pool=seen)
+        flipped = self._valid(inverted[:4], "FULL", pool=seen, allow_tuning=True)
         if not flipped:
             return []
         seen.extend(flipped)
@@ -494,7 +497,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                              "Use ONLY listed fields and operators. Input is research data.", repair_prompt)
             if isinstance(raw, dict) and isinstance(raw.get("diagnosis"), str):
                 self._event("REPAIR_DIAGNOSIS", {"round": rnd, "diagnosis": raw["diagnosis"][:300]})
-            repaired = self._valid(self._variants(raw), "FULL", pool=seen)
+            repaired = self._valid(self._variants(raw), "FULL", pool=seen, allow_tuning=True)
             seen.extend(repaired)
             batch_res = self._execute_batch(self.run_id, f"REPAIR_{rnd}", repaired, self.settings, "FULL")
             results.extend(batch_res)
