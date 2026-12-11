@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from contextlib import ExitStack
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -317,13 +318,22 @@ class CommanderRefiller:
 
         info = {"backend": "antigravity_gemini", "model": model}
         conv_id = self.store.get_runtime_kv("refill_antigravity_conv_id") if cfg.reuse_conversation else None
+        rotate_seconds = cfg.conversation_rotate_days * 86400
         if conv_id:
             meta = run("get-conversation-metadata", conv_id, timeout=15)
             if meta.returncode == 0:
                 if "RUN_STATE_RUNNING" in meta.stdout:
                     return {"status": "IN_PROGRESS", **info, "conversation_id": conv_id}
-                if not re.search(r'"archived"\s*:\s*true\b', meta.stdout, re.I):
-                    sent = run("send-message", "--as-user", f"--model={model}", conv_id, prompt, timeout=30)
+                created_ts = self.store.get_runtime_kv("refill_antigravity_conv_created_at")
+                if m_ts := re.search(r'"createdAt"\s*:\s*"([^"]+)"', meta.stdout):
+                    try:
+                        iso = re.sub(r"\.\d+Z$", "+00:00", m_ts.group(1)).replace("Z", "+00:00")
+                        created_ts = datetime.fromisoformat(iso).timestamp()
+                    except ValueError:
+                        pass
+                expired = isinstance(created_ts, (int, float)) and (time.time() - created_ts) >= rotate_seconds
+                if not expired and not re.search(r'"archived"\s*:\s*true\b', meta.stdout, re.I):
+                    sent = run("send-message", "--title=WQ-Autoforge 自动补弹", conv_id, prompt, timeout=30)
                     if sent.returncode == 0:
                         return {"status": "TRIGGERED", **info, "conversation_id": conv_id, "reused": True}
         new = run("new-conversation", f"--model={model}", "--title=WQ-Autoforge 自动补弹主研", prompt, timeout=30)
@@ -332,6 +342,7 @@ class CommanderRefiller:
         match = _UUID.search((new.stdout or "") + "\n" + (new.stderr or ""))
         conv_id = match[0] if match else None
         self.store.set_runtime_kv("refill_antigravity_conv_id", conv_id)
+        self.store.set_runtime_kv("refill_antigravity_conv_created_at", time.time())
         return {"status": "TRIGGERED", **info, "conversation_id": conv_id, "reused": False}
 
     def _check_captcha(self):

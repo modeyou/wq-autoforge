@@ -181,6 +181,7 @@ class CommanderRefillConfig(Config):
     antigravity_model: Annotated[str, Field(min_length=1, max_length=80)] = "pro"
     scout_model: Annotated[str, Field(min_length=1, max_length=80)] = "auto"
     reuse_conversation: bool = True
+    conversation_rotate_days: Annotated[int, Field(ge=1, le=30)] = 2
 
     @model_validator(mode="after")
     def validate_backends(self):

@@ -112,7 +112,11 @@ def test_antigravity_session_reuse(root, setup, monkeypatch, existing_state, exp
         assert result["reused"] is reused and status["last_refill"] == result and status["daily_count"] == 1
         assert _run(instance, setup)["reason"] == "cooldown"
         args = runner.call_args.args[0]
-        assert "--model=flash" in args and "research-memory --limit-runs 40" in args[-1]
+        if reused:
+            assert args[1] == "send-message" and "--as-user" not in args
+        else:
+            assert "--model=flash" in args
+        assert "research-memory --limit-runs 40" in args[-1]
         assert "add-seeds-file" in args[-1] and "Never submit any alpha" in args[-1]
     else:
         assert status["daily_count"] == 0 and status["last_refill"] is None
@@ -333,3 +337,19 @@ def test_scout_excludes_zero_alpha_pyramid_regions(root, setup):
     assert res["status"] == "REPLENISHED" and res["added"] == 1 and res["rejected"] == 2
     saved = store.get_idea_seed(res["seed_ids"][0])
     assert saved["region"] == "USA"
+
+
+def test_antigravity_conversation_rotates_after_two_days(root, setup, monkeypatch):
+    import time
+    _mock_agent(monkeypatch)
+    store, plan, *_ = setup
+    old_id, new_id = str(uuid4()), str(uuid4())
+    store.set_runtime_kv("refill_antigravity_conv_id", old_id)
+    store.set_runtime_kv("refill_antigravity_conv_created_at", time.time() - 49 * 3600)
+    runner = Mock(side_effect=lambda args, **kwargs: (
+        _completed(stdout='{"archived":false}') if args[1] == "get-conversation-metadata" else _completed(stderr=new_id)
+    ))
+    instance = CommanderRefiller(root, store, subprocess_runner=runner, brain_factory=Mock())
+    res = _run(instance, setup)
+    assert res["status"] == "TRIGGERED" and res["reused"] is False and res["conversation_id"] == new_id
+    assert [c.args[0][1] for c in runner.call_args_list] == ["get-conversation-metadata", "new-conversation"]
