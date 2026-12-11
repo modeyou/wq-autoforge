@@ -99,6 +99,15 @@ class Brain:
         self.tagging.append((aid, properties))
 
 
+class MixedSignBrain(Brain):
+    def fetch_multi_simulation_result(self, location):
+        children = super().fetch_multi_simulation_result(location)
+        for index, child in enumerate(children):
+            child["alpha"]["is"]["sharpe"] = -2.2 if index == 0 else 2.2
+            child["alpha"]["is"]["turnover"] = 0.22
+        return children
+
+
 class Router:
     def __init__(self, candidates=None):
         self.roles = []
@@ -201,11 +210,51 @@ def test_fit_optimizer_is_deterministic_and_bounded(tmp_path):
     assert store.get_candidate(out["candidates"][0])["tier"] == "B"
     assert all(mode is None for _, _, mode in brain.submissions)
     fit_variants = brain.submissions[1][1]
-    assert isinstance(fit_variants, list) and len(fit_variants) == 5
+    assert isinstance(fit_variants, list) and len(fit_variants) == 6
     assert [brain.submissions[0][1]["decay"], *[s["decay"] for s in fit_variants[:4]]] == [0, 2, 4, 8, 12]
-    assert fit_variants[-1]["neutralization"] == "INDUSTRY"
+    assert fit_variants[-1]["neutralization"] in {"INDUSTRY", "SECTOR"}
     assert router.roles == ["expand_variants", "describe_and_summarize"]
-    assert len(store.list_simulations(out["run_id"])) == 6
+    assert len(store.list_simulations(out["run_id"])) == 7
+
+
+def test_theme_packs_flip_and_fit_into_one_multisim(tmp_path):
+    runner, seed, store, brain, _, _ = setup(
+        tmp_path,
+        brain=MixedSignBrain(quick=False),
+        router=Router(["rank(signal)", "ts_rank(signal, 21)"]),
+    )
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+    batches = store.list_batches(out["run_id"])
+    assert [batch["phase"] for batch in batches] == ["FLIP_FIT", "FULL"]
+    chronological = list(reversed(batches))
+    merge_index = next(index for index, batch in enumerate(chronological) if batch["phase"] == "FLIP_FIT")
+    packed_exprs, packed_settings, _ = brain.submissions[merge_index]
+    assert 2 <= len(packed_exprs) == len(packed_settings) <= 10
+    assert store.list_events(event_type="AUTO_SIGN_FLIP")[0]["payload_json"]["count"] >= 1
+    assert any(settings["decay"] in {2, 4, 8, 12, 0} and settings["neutralization"] in {
+        "SUBINDUSTRY", "INDUSTRY", "SECTOR",
+    } for settings in packed_settings)
+
+
+def test_execute_batch_hard_caps_multisim_at_ten_children(tmp_path):
+    runner, seed, store, brain, _, _ = setup(tmp_path, brain=Brain(quick=False))
+    store.upsert_run(run_id="manual-run", track="theme", objective="cap test",
+                     status="RUNNING", budget_total=20)
+    runner.run_id = "manual-run"
+    runner.seed = seed
+    runner.sleep = lambda _: None
+    runner.batches, runner.max_batches = 0, 1
+    runner.full_explicit = False
+    runner.activity = {"run_id": "manual-run", "seed_id": "s", "track": "theme", "phase": "PROFILE"}
+    settings = {"region": "USA", "universe": "TOP3000", "delay": 1}
+    results = runner._execute_batch(
+        "manual-run", "FULL",
+        [f"rank(signal_{index})" for index in range(12)],
+        settings, "FULL",
+    )
+    assert len(results) == 10
+    assert len(brain.submissions[0][0]) == 10
+    assert store.get_daily_sim_count(ny_now().date().isoformat()) == 10
 
 
 @pytest.mark.parametrize("gate", ["FAIL", "PENDING"])

@@ -39,6 +39,15 @@ class PyramidBrain(Brain):
         return children
 
 
+class MixedSignPyramidBrain(PyramidBrain):
+    def fetch_multi_simulation_result(self, location):
+        children = super().fetch_multi_simulation_result(location)
+        for index, child in enumerate(children):
+            child["alpha"]["is"]["sharpe"] = -2.2 if index == 0 else 2.2
+            child["alpha"]["is"]["turnover"] = 0.32
+        return children
+
+
 def setup(tmp_path, *, brain=None, router=None, criteria=None, cap=None):
     store = AutoforgeStore(tmp_path / "test.sqlite")
     store.upsert_idea_seed(seed_id="p", track="pyramid", pyramid_key="USA:1:fundamental", region="USA",
@@ -234,6 +243,23 @@ def test_setting_sweep_honors_batch_quota_and_diversity_alert(tmp_path):
     runner._run_diversity_review(20)
     notify.send_card.assert_called_once()
     assert notify.send_card.call_args.args[-1] == "orange"
+
+
+def test_pyramid_packs_flip_and_fit_into_one_multisim(tmp_path):
+    runner, seed, store, brain, _, _ = setup(
+        tmp_path,
+        brain=MixedSignPyramidBrain(),
+        router=Router([wrapped(1), "ts_rank(signal, 21)"]),
+    )
+    out = run(runner, seed, max_batches=5)
+    batches = store.list_batches(out["run_id"])
+    assert "FLIP_FIT" in {batch["phase"] for batch in batches}
+    chronological = list(reversed(batches))
+    merge_index = next(index for index, batch in enumerate(chronological) if batch["phase"] == "FLIP_FIT")
+    packed_exprs, packed_settings, _ = brain.submissions[merge_index]
+    assert 2 <= len(packed_exprs) == len(packed_settings) <= 10
+    assert store.list_events(event_type="AUTO_SIGN_FLIP")
+    assert any(settings["decay"] in {2, 4, 8, 12} for settings in packed_settings)
 
 
 def test_repair_rotates_twice_only_if_prechecks_fail(tmp_path):

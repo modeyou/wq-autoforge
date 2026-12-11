@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import as_completed, ThreadPoolExecutor
+from copy import deepcopy
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -11,7 +13,7 @@ import os
 from pathlib import Path
 import re
 import ssl
-from threading import RLock
+from threading import Lock, RLock
 import time
 from urllib.parse import quote, urljoin, urlsplit
 from uuid import uuid4
@@ -19,6 +21,7 @@ from uuid import uuid4
 import keyring
 import requests
 
+from ..cache import TTLCache
 from ..filelock import atomic_write_json, file_lock
 from ..gates.correlation import ProdCorrRateLimiter
 from ._cookie_cache import decode_cookies, encode_cookies
@@ -28,6 +31,22 @@ SESSION_TTL_SECONDS = 3 * 60 * 60
 RETRYABLE = {429, 500, 502, 503, 504}
 _CHALLENGE = re.compile(r"\b(?:persona|biometrics?|captcha|inquir(?:y|ies))\b", re.I)
 _CHALLENGE_KEYS = {"challenge", "error", "errors", "code", "type", "detail", "status", "message"}
+_AUTH_LOCKS: dict[Path, RLock] = {}
+_AUTH_LOCKS_GUARD = Lock()
+_METADATA_LOCKS: dict[tuple, Lock] = {}
+_METADATA_CACHE = TTLCache()
+_CACHE_MISS = object()
+
+
+def _process_auth_lock(cache_path: Path) -> RLock:
+    key = cache_path.resolve()
+    with _AUTH_LOCKS_GUARD:
+        return _AUTH_LOCKS.setdefault(key, RLock())
+
+
+def _metadata_lock(key: tuple) -> Lock:
+    with _AUTH_LOCKS_GUARD:
+        return _METADATA_LOCKS.setdefault(key, Lock())
 
 
 class BrainError(RuntimeError):
@@ -67,10 +86,10 @@ class CaptchaReadGuard:
 
 
 class _WindowsTLSAdapter(requests.adapters.HTTPAdapter):
-    def __init__(self):
+    def __init__(self, *, pool_connections: int = 4, pool_maxsize: int = 4):
         self._context = ssl.create_default_context()
         self._context.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
-        super().__init__()
+        super().__init__(pool_connections=pool_connections, pool_maxsize=pool_maxsize)
 
     def init_poolmanager(self, *args, **kwargs):
         kwargs["ssl_context"] = self._context
@@ -173,23 +192,43 @@ def supports_simulation_mode(options: dict, mode: str = "QUICK") -> bool:
 class BrainClient:
     def __init__(self, data_dir: Path = Path("data"), *, base_url: str = BRAIN_BASE_URL,
                  session: requests.Session | None = None, timeout: float = 30,
-                 max_get_retries: int = 4):
+                 max_get_retries: int = 4, result_workers: int = 4,
+                 metadata_cache: TTLCache | bool = True, metadata_ttl_seconds: float = 1800.0):
         data_dir = Path(data_dir)
         if not 0 <= max_get_retries <= 4:
             raise ValueError("max_get_retries must be in [0, 4]")
+        if type(result_workers) is not int or not 1 <= result_workers <= 4:
+            raise ValueError("result_workers must be in [1, 4]")
         self.base_url = base_url.rstrip("/")
         self.session = session if session is not None else requests.Session()
         if session is None and os.name == "nt" and hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
-            self.session.mount(self.base_url + "/", _WindowsTLSAdapter())
+            pool_size = max(4, result_workers)
+            self.session.mount("https://", _WindowsTLSAdapter(
+                pool_connections=pool_size, pool_maxsize=pool_size,
+            ))
+        elif session is None:
+            pool_size = max(4, result_workers)
+            adapter = requests.adapters.HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+            self.session.mount("http://", adapter)
+            self.session.mount("https://", adapter)
         self.timeout = timeout
         self.max_get_retries = max_get_retries
+        self.result_workers = result_workers
+        if metadata_cache is True:
+            self._metadata_cache = _METADATA_CACHE
+        elif metadata_cache is False:
+            self._metadata_cache = None
+        elif isinstance(metadata_cache, TTLCache):
+            self._metadata_cache = metadata_cache
+        else:
+            raise TypeError("metadata_cache must be a bool or TTLCache")
         self._cache_path = data_dir / ".brain_session.json"
         self._lock_path = data_dir / ".brain_session.lock"
         self._prod_corr = ProdCorrRateLimiter(data_dir / ".prod_corr.lock", data_dir / ".prod_corr.json")
         self._expires = 0.0
         self._generation: str | None = None
         self._captcha = False
-        self._auth_lock = RLock()
+        self._auth_lock = _process_auth_lock(self._cache_path)
         self._self_id: str | None = None
 
     def close(self) -> None:
@@ -348,6 +387,21 @@ class BrainClient:
         return self._json(self._request("GET", path, pending_json=pending_json,
                                        params={k: v for k, v in params.items() if v is not None}))
 
+    def _metadata(self, namespace: str, loader, **params):
+        if self._metadata_cache is None:
+            return loader()
+        key = (
+            self.base_url, self._audience(), namespace,
+            json.dumps(params, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        )
+        with _metadata_lock(key):
+            cached = self._metadata_cache.get(key, _CACHE_MISS)
+            if cached is not _CACHE_MISS:
+                return deepcopy(cached)
+            value = loader()
+            self._metadata_cache.set(key, deepcopy(value))
+            return deepcopy(value)
+
     def get_themes(self):
         return self._get("/users/self/themes")
 
@@ -381,10 +435,13 @@ class BrainClient:
         return self._get("/users/self/activities/pyramid-alphas", startDate=start_date, endDate=end_date)
 
     def get_operators(self):
-        return self._get("/operators")
+        return self._metadata("operators", lambda: self._get("/operators"))
 
     def get_platform_setting_options(self) -> dict:
-        return self._json(self._request("OPTIONS", "/simulations"))
+        return self._metadata(
+            "simulation_options",
+            lambda: self._json(self._request("OPTIONS", "/simulations")),
+        )
 
     @staticmethod
     def _theme(theme: bool | str | None) -> str | None:
@@ -404,9 +461,17 @@ class BrainClient:
     def get_datafields(self, region: str, universe: str, delay: int = 1, *, instrument_type: str = "EQUITY",
                        dataset_id: str | None = None, data_type: str | None = None, theme: bool | str | None = None,
                        search: str | None = None, limit: int = 50, offset: int = 0):
-        return self._get("/data-fields", region=region, universe=universe, delay=delay,
-                         instrumentType=instrument_type, type=None if data_type == "ALL" else data_type,
-                         **{"dataset.id": dataset_id}, theme=self._theme(theme), search=search, limit=limit, offset=offset)
+        params = {
+            "region": region, "universe": universe, "delay": delay,
+            "instrumentType": instrument_type, "type": None if data_type == "ALL" else data_type,
+            "dataset.id": dataset_id, "theme": self._theme(theme), "search": search,
+            "limit": limit, "offset": offset,
+        }
+        return self._metadata(
+            "datafields",
+            lambda: self._get("/data-fields", **params),
+            **params,
+        )
 
     def get_alpha_details(self, alpha_id: str):
         return self._get(f"/alphas/{_segment(alpha_id)}")
@@ -518,9 +583,9 @@ class BrainClient:
         children = parent.get("children")
         if parent.get("retry_after", 0) > 0 or not isinstance(children, list) or not children:
             raise BrainError("BRAIN multi-simulation has no ready child results")
-        results = []
         terminal = {"COMPLETE", "ERROR", "CANCELLED", "FAIL", "FAILED"}
-        for child in children:
+
+        def fetch_child(child: str) -> dict:
             if not isinstance(child, str):
                 raise BrainError("Invalid BRAIN child simulation identifier")
             path = child if child.startswith(("/", "https://")) else f"/simulations/{_segment(child)}"
@@ -528,9 +593,26 @@ class BrainClient:
             alpha_id = data.get("alpha")
             if data.get("retry_after", 0) > 0 or (not alpha_id and data.get("status") not in terminal):
                 raise BrainError("BRAIN multi-simulation still has unfinished children")
-            results.append({"location": path, "simulation": data,
-                            "alpha": self.get_alpha_details(alpha_id) if alpha_id else None})
-        return results
+            return {"location": path, "simulation": data,
+                    "alpha": self.get_alpha_details(alpha_id) if alpha_id else None}
+
+        pool = ThreadPoolExecutor(max_workers=min(self.result_workers, len(children)),
+                                  thread_name_prefix="brain-multisim-result")
+        futures = [pool.submit(fetch_child, child) for child in children]
+        succeeded = False
+        try:
+            results = [None] * len(children)
+            indexes = {future: index for index, future in enumerate(futures)}
+            for future in as_completed(futures):
+                results[indexes[future]] = future.result()
+            succeeded = True
+            return results
+        except CaptchaRequiredError:
+            for future in futures:
+                future.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=succeeded, cancel_futures=not succeeded)
 
     def _apply_prod_corr_rate_headers(self, response: requests.Response) -> float:
         rem_raw = response.headers.get("RateLimit-Remaining") or response.headers.get("X-RateLimit-Remaining-Minute")

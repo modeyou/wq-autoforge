@@ -101,6 +101,7 @@ def test_worker_idle_pause_and_stop(root):
 
 
 def test_worker_run_forever_catches_unexpected_exception(root, monkeypatch):
+    monkeypatch.setattr("wq_autoforge.engine.worker.CommanderRefiller.maybe_refill", Mock())
     worker = AutoforgeWorker(root, brain_factory=Mock(), notifier_factory=lambda _: Mock())
     seed(worker.store, "one")
     monkeypatch.setattr(

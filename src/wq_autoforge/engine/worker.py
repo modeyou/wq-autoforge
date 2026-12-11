@@ -1,6 +1,6 @@
 """Single workspace worker with hot configuration and a durable CAPTCHA stop."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from math import isfinite
@@ -21,6 +21,7 @@ from ..tracks._common import _enqueue_polish_seed, _fingerprint, _metrics
 from ..tracks.pyramid_track import PyramidTrackRunner
 from ..tracks.super_alpha_track import SuperAlphaTrackRunner
 from ..tracks.theme_track import ThemeTrackRunner
+from .concurrency import SimulationGate
 from .refiller import CommanderRefiller
 from .scheduler import SUPPORTED_WORKER_TRACKS, compute_budget_snapshot, select_next_track
 
@@ -52,6 +53,7 @@ class AutoforgeWorker:
         self.notifier_factory, self.sleep = notifier_factory, sleep_fn
         self.config = self.root / "config"
         self.pnl = LocalOSPoolCache(self.data / "pnl_cache")
+        self.sim_gate = SimulationGate(1)
         self._llm_circuit: dict[tuple[str, str], float] = {}
         self._llm_circuit_lock = Lock()
         self.refiller = CommanderRefiller(self.root, self.store, brain_factory=self.brain_factory,
@@ -246,7 +248,8 @@ class AutoforgeWorker:
             "candidate_review_ids": review_ids,
         })
 
-    def _cycle(self, seed_id=None, track_filter=None, *, skip_unresolved_check: bool = False):
+    def _cycle(self, seed_id=None, track_filter=None, *, skip_unresolved_check: bool = False,
+               allow_refill: bool = True):
         self.store.set_runtime_kv("worker_heartbeat", datetime.now(timezone.utc).isoformat())
         state = self.store.get_runtime_status()
         if state != "RUNNING":
@@ -254,10 +257,12 @@ class AutoforgeWorker:
         tracks = load_tracks_config(self.config / "tracks.json")
         plan = load_plan(self.config / "plan.json")
         models = load_models_config(self.config / "models.json")
+        self.sim_gate.configure(tracks.max_concurrent_multisim)
         notifier = self.notifier_factory(self.root)
         self.store.init_plan(plan.version, plan.model_dump(mode="json"))
         if not skip_unresolved_check:
             unresolved = self._unresolved_batches(notifier)
+            self.sim_gate.set_external_slots(unresolved)
             if self.store.get_runtime_status() != "RUNNING":
                 return {"status": self.store.get_runtime_status()}
             if unresolved:
@@ -284,7 +289,7 @@ class AutoforgeWorker:
                 self.store.set_runtime_kv("budget_exhausted_marker", marker)
                 self.store.log_event("DAILY_BUDGET_EXHAUSTED", {"ny_date": day, "count": count, "limit": limit})
             return {"status": "BUDGET_EXHAUSTED", "ny_date": day, "count": count, "limit": limit}
-        if seed_id is None:
+        if seed_id is None and allow_refill:
             try:
                 self.refiller.maybe_refill(plan, tracks, models, total_used=count, automatic_limit=limit)
             except CaptchaRequiredError:
@@ -332,13 +337,15 @@ class AutoforgeWorker:
                 args = (self.store, brain, router, tracks, notifier, self.pnl)
                 if selected == "theme":
                     runner = ThemeTrackRunner(*args, plan=plan, root_dir=self.root, budget_limit=self._limit,
-                                              track_budget_limit=lambda: track_cap)
+                                              track_budget_limit=lambda: track_cap, sim_gate=self.sim_gate)
                 elif selected == "pyramid":
                     runner = PyramidTrackRunner(*args, plan=plan, root_dir=self.root,
-                                                total_budget_limit=limit, track_budget_limit=track_cap)
+                                                total_budget_limit=limit, track_budget_limit=track_cap,
+                                                sim_gate=self.sim_gate)
                 else:
                     runner = SuperAlphaTrackRunner(*args, plan=plan, root_dir=self.root,
-                                                   total_budget_limit=limit, track_budget_limit=track_cap)
+                                                   total_budget_limit=limit, track_budget_limit=track_cap,
+                                                   sim_gate=self.sim_gate)
                 return runner.run_seed(seed, sleep_fn=self.sleep)
         except CaptchaRequiredError:
             pause_for_captcha(self.store, notifier)
@@ -347,9 +354,11 @@ class AutoforgeWorker:
             self.store.update_seed_status(seed["seed_id"], "STUCK", expected="RUNNING")
             raise
 
-    def _run_cycle(self, seed_id=None, track_filter=None, *, skip_unresolved_check: bool = False):
+    def _run_cycle(self, seed_id=None, track_filter=None, *, skip_unresolved_check: bool = False,
+                   allow_refill: bool = True):
         try:
-            return self._cycle(seed_id, track_filter=track_filter, skip_unresolved_check=skip_unresolved_check)
+            return self._cycle(seed_id, track_filter=track_filter, skip_unresolved_check=skip_unresolved_check,
+                               allow_refill=allow_refill)
         except CaptchaRequiredError:
             if self.store.get_runtime_status() != "PAUSED_CAPTCHA":
                 pause_for_captcha(self.store, self.notifier_factory(self.root))
@@ -359,30 +368,67 @@ class AutoforgeWorker:
         with self._lease():
             return self._run_cycle(seed_id, track_filter=track)
 
+    @staticmethod
+    def pipeline_worker_limit(max_slots: int) -> int:
+        return min(12, max(1, max_slots) * 2)
+
+    def _background_refill(self, plan, tracks, models, *, total_used, automatic_limit):
+        try:
+            return self.refiller.maybe_refill(
+                plan, tracks, models, total_used=total_used, automatic_limit=automatic_limit,
+            )
+        except CaptchaRequiredError:
+            pause_for_captcha(self.store, self.notifier_factory(self.root))
+            return {"status": "PAUSED_CAPTCHA"}
+        except Exception as exc:
+            self.store.log_event(
+                "COMMANDER_REFILL_ERROR",
+                {"error": type(exc).__name__, "plan_version": plan.version},
+                level="WARNING",
+            )
+            return {"status": "ERROR", "error": type(exc).__name__}
+
     def run_forever(self, poll_interval: float = 15.0):
         if not isfinite(poll_interval) or poll_interval <= 0:
             raise ValueError("Worker poll interval must be positive and finite")
         with self._lease():
             tracks_cfg = load_tracks_config(self.config / "tracks.json")
-            max_workers = max(1, min(6, tracks_cfg.max_concurrent_multisim))
+            max_slots = tracks_cfg.max_concurrent_multisim
+            self.sim_gate.configure(max_slots, external_slots=0)
+            max_workers = self.pipeline_worker_limit(max_slots)
             active = set()
             last_unresolved_check = 0.0
             unresolved = 0
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            refill_future = None
+            refill_retry_at = 0.0
+            with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="seed-pipeline") as pool, \
+                    ThreadPoolExecutor(max_workers=1, thread_name_prefix="commander-refill") as refill_pool:
                 while self.store.get_runtime_status() != "STOPPED":
-                    backoff = False
+                    worker_failed = False
                     done = {f for f in active if f.done()}
                     for fut in done:
                         active.remove(fut)
                         try:
-                            res = fut.result()
-                            if isinstance(res, dict) and res.get("status") in {
-                                "IDLE", "BUDGET_EXHAUSTED", "WAITING_REMOTE", "PAUSED", "PAUSED_CAPTCHA", "STOPPED"
-                            }:
-                                backoff = True
+                            fut.result()
                         except Exception as exc:
                             self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")
-                            backoff = True
+                            worker_failed = True
+                    if refill_future is not None and refill_future.done():
+                        try:
+                            refill_future.result()
+                        except Exception as exc:
+                            self.store.log_event(
+                                "COMMANDER_REFILL_ERROR", {"error": type(exc).__name__}, level="WARNING",
+                            )
+                        refill_future = None
+                        refill_retry_at = time.monotonic() + 60.0
+                    if done:
+                        stored_unresolved = (
+                            self.store.list_batches(limit=None, status="INTERRUPTED")
+                            + self.store.list_batches(limit=None, status="SUBMIT_UNKNOWN")
+                        )
+                        if stored_unresolved:
+                            self.sim_gate.set_external_slots(max(unresolved, len(stored_unresolved)))
                     state = self.store.get_runtime_status()
                     if state == "STOPPED":
                         break
@@ -390,22 +436,49 @@ class AutoforgeWorker:
                         self.store.set_runtime_kv("worker_heartbeat", datetime.now(timezone.utc).isoformat())
                         self.sleep(poll_interval)
                         continue
+                    if worker_failed and not active:
+                        self.sleep(min(poll_interval, 1.0))
+                        continue
+                    tracks_cfg = load_tracks_config(self.config / "tracks.json")
+                    plan = load_plan(self.config / "plan.json")
+                    models = load_models_config(self.config / "models.json")
+                    max_slots = tracks_cfg.max_concurrent_multisim
+                    self.sim_gate.configure(max_slots)
                     now_m = time.monotonic()
                     if now_m - last_unresolved_check >= poll_interval or last_unresolved_check == 0.0:
                         last_unresolved_check = now_m
                         self.store.set_runtime_kv("worker_heartbeat", datetime.now(timezone.utc).isoformat())
                         try:
                             unresolved = self._unresolved_batches(self.notifier_factory(self.root))
+                            self.sim_gate.set_external_slots(unresolved)
                         except Exception as exc:
                             self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")
                     if self.store.get_runtime_status() != "RUNNING":
                         self.sleep(poll_interval)
                         continue
-                    # Reserve 1 slot per unresolved remote batch; remaining slots keep running concurrently!
-                    available_slots = max(0, max_workers - unresolved)
-                    if unresolved == 0:
-                        self.store.remove_worker_activity(_SCHEDULER_RUN_ID)
-                    if available_slots == 0 and not active:
+                    day = ny_now().date().isoformat()
+                    total_used = self.store.get_daily_sim_count(day)
+                    snapshot = compute_budget_snapshot(
+                        tracks_cfg, plan, total_used, self.store.get_all_track_daily_sim_counts(day),
+                    )
+                    if refill_future is None and now_m >= refill_retry_at:
+                        try:
+                            skip = self.refiller.skip_reason(
+                                plan, total_used=total_used,
+                                automatic_limit=snapshot["automatic_total_limit"],
+                            )
+                        except Exception as exc:
+                            skip = {"reason": type(exc).__name__}
+                            self.store.log_event(
+                                "COMMANDER_REFILL_ERROR", {"error": type(exc).__name__}, level="WARNING",
+                            )
+                        if skip is None:
+                            refill_future = refill_pool.submit(
+                                self._background_refill, plan, tracks_cfg, models,
+                                total_used=total_used,
+                                automatic_limit=snapshot["automatic_total_limit"],
+                            )
+                    if self.sim_gate.capacity == 0:
                         waiting = (self.store.list_batches(limit=None, status="INTERRUPTED")
                                    + self.store.list_batches(limit=None, status="SUBMIT_UNKNOWN"))
                         oldest_iso = min((b["updated_at"] for b in waiting), default=datetime.now(timezone.utc).isoformat())
@@ -417,28 +490,18 @@ class AutoforgeWorker:
                             "waiting_seconds": round(waiting_s),
                             "stale_timeout_seconds": 1800,
                         })
-                        self.sleep(poll_interval)
-                        continue
-                    if backoff and not active:
-                        self.sleep(poll_interval)
-                        continue
-                    spawned = False
-                    while len(active) < available_slots and self.store.get_runtime_status() == "RUNNING":
+                    elif unresolved == 0:
+                        self.store.remove_worker_activity(_SCHEDULER_RUN_ID)
+                    while len(active) < max_workers and self.store.get_runtime_status() == "RUNNING":
                         if not self.store.list_idea_seeds("PENDING", limit=1):
-                            if not active:
-                                try:
-                                    res = self._run_cycle(skip_unresolved_check=True)
-                                    if res["status"] == "STOPPED":
-                                        return
-                                except Exception as exc:
-                                    self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")
                             break
-                        active.add(pool.submit(self._run_cycle, skip_unresolved_check=True))
-                        spawned = True
-                        # Small stagger prevents simultaneous seed claim collisions on SQLite.
-                        self.sleep(min(0.25, poll_interval))
-                    if not spawned:
-                        self.sleep(min(poll_interval, 3.0) if active else poll_interval)
+                        active.add(pool.submit(
+                            self._run_cycle, skip_unresolved_check=True, allow_refill=False,
+                        ))
+                    if active:
+                        wait(active, timeout=1.0, return_when=FIRST_COMPLETED)
+                    else:
+                        self.sleep(min(poll_interval, 1.0))
                 for fut in active:
                     try:
                         fut.result()

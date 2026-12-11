@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from copy import deepcopy
+from functools import lru_cache
 import json
 from pathlib import Path
 import re
@@ -264,7 +266,7 @@ def _field_profile(field: str, record: dict, years: list[int]) -> dict:
     }
 
 
-def diagnose_dataset(
+def _diagnose_dataset(
     zip_path: str | Path, region: str, delay: int, dataset_id: str, *, universe: str = "TOP3000",
 ) -> dict:
     with ZipFile(zip_path) as archive:
@@ -300,3 +302,25 @@ def diagnose_dataset(
         "flags": dict(Counter(flag.split("(", 1)[0] for row in fields for flag in row["flags"])),
         "cadences": dict(Counter(row["cadence"] or "UNKNOWN" for row in fields)), "fields": fields,
     }
+
+
+@lru_cache(maxsize=64)
+def _diagnose_dataset_cached(
+    zip_path: str, mtime_ns: int, size: int, region: str, delay: int, dataset_id: str, universe: str,
+) -> dict:
+    del mtime_ns, size
+    return _diagnose_dataset(zip_path, region, delay, dataset_id, universe=universe)
+
+
+def diagnose_dataset(
+    zip_path: str | Path, region: str, delay: int, dataset_id: str, *, universe: str = "TOP3000",
+) -> dict:
+    path = Path(zip_path).resolve()
+    stat = path.stat()
+    return deepcopy(_diagnose_dataset_cached(
+        str(path), stat.st_mtime_ns, stat.st_size, region, delay, dataset_id, universe,
+    ))
+
+
+def clear_diagnose_cache() -> None:
+    _diagnose_dataset_cached.cache_clear()

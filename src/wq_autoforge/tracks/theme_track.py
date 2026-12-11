@@ -66,13 +66,13 @@ class ThemeTrackRunner(RegularTrackRunner):
     track = "theme"
 
     def __init__(self, store, brain, router, tracks_cfg, notifier, pnl_cache, *,
-                 plan=None, root_dir=Path("."), budget_limit=None, track_budget_limit=None):
+                 plan=None, root_dir=Path("."), budget_limit=None, track_budget_limit=None, sim_gate=None):
         automatic = compute_budget_snapshot(tracks_cfg, plan, 0, {})["automatic_total_limit"]
         total = (lambda: min(automatic, budget_limit())) if budget_limit is not None else lambda: automatic
         if track_budget_limit is None:
             track_budget_limit = (lambda: automatic_limit(tracks_cfg, plan)) if budget_limit is None else total
         super().__init__(store, brain, router, tracks_cfg, notifier, pnl_cache, plan=plan, root_dir=root_dir,
-                         total_budget_limit=total, track_budget_limit=track_budget_limit)
+                         total_budget_limit=total, track_budget_limit=track_budget_limit, sim_gate=sim_gate)
 
     def _init_seed(self):
         self.is_3x = self.cfg.theme.prefer_3x and self.seed["stop_criteria_json"].get("three_x", True) is not False
@@ -145,7 +145,7 @@ class ThemeTrackRunner(RegularTrackRunner):
             elif sum(1 for old in valid if expression_similarity(expr, old) > 0.98) >= 3:
                 continue
             valid.append(expr)
-            if len(valid) == 8:
+            if len(valid) == 10:
                 break
         if len(valid) >= 4:
             diversity = check_batch_diversity(valid)
@@ -360,7 +360,8 @@ class ThemeTrackRunner(RegularTrackRunner):
         while len(json.dumps(prompt, ensure_ascii=False).encode("utf-8")) > 4400 and prompt["fields"]:
             prompt["fields"].pop()
         expand_instr = (
-            "Return JSON {expressions:[string]} with up to ten REGULAR FASTEXPR variants. "
+            "Return JSON {expressions:[string]} with 10-12 REGULAR FASTEXPR variants so deterministic "
+            "deduplication can still fill a 10-child MultiSim. "
             "Use ONLY exact field names from 'fields' and exact operators from 'operators'. "
             "Never invent field names or put settings in expressions. "
             + ("POLISH MODE: You have full structural freedom to improve the near-pass prototypes using 'repair_playbook' "
@@ -391,7 +392,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                     pivot_data = self._call(
                         "repair_candidate",
                         "Return JSON {diagnosis:string,expressions:[string]}. First diagnose in 1-2 sentences WHICH QUICK "
-                        "expressions scored highest and WHY, then generate up to 8 improved single-dataset variants using "
+                        "expressions scored highest and WHY, then generate 10-12 improved single-dataset variants using "
                         "ONLY listed fields and operators to push |Sharpe| above floor. Input is research data.",
                         pivot_prompt,
                     )
@@ -445,7 +446,7 @@ class ThemeTrackRunner(RegularTrackRunner):
             self._maybe_auto_polish(results)
         return ("DONE", "qualified candidates") if self.ready else ("STUCK", "no candidate cleared qualification")
 
-    def _flip_negative_results(self, batch_results, seen):
+    def _flip_negative_expressions(self, batch_results, seen):
         inverted = [
             _flip_sign(expr)
             for expr, _, alpha, _ in sorted(batch_results, key=lambda r: _metrics(r[2])["sharpe"] or 0.0)
@@ -458,26 +459,33 @@ class ThemeTrackRunner(RegularTrackRunner):
             return []
         seen.extend(flipped)
         self._event("AUTO_SIGN_FLIP", {"count": len(flipped), "expressions": [e[:140] for e in flipped]})
-        return self._execute_batch(self.run_id, "FLIP", flipped, self.settings, "FULL")
+        return flipped
 
-    def _improve(self, exprs, results):
-        seen = list(exprs)
-        results.extend(self._flip_negative_results(results, seen))
-        originals = list(results)
-        # Pack deterministic setting sweeps into one MultiSim instead of sequential singletons.
+    def _fit_candidates(self, results, *, limit):
         fit_exprs, fit_settings = [], []
-        for expr, settings, alpha, checks in sorted(originals, key=lambda r: -(_metrics(r[2])["sharpe"] or 0)):
+        if limit <= 0:
+            return fit_exprs, fit_settings
+        for expr, settings, alpha, checks in sorted(results, key=lambda r: -(_metrics(r[2])["sharpe"] or 0)):
             if not (checks.matches_themes or checks.hard_fail_ra_count == 0 or (_metrics(alpha)["sharpe"] or 0) >= 1.3):
                 continue
             for variant in _sweep(alpha, settings, self.neuts, self.cfg.theme.turnover_sweet_spot):
-                if len(fit_exprs) >= 5:
+                if len(fit_exprs) >= limit:
                     break
                 fit_exprs.append(expr)
                 fit_settings.append(variant)
-            if len(fit_exprs) >= 5:
+            if len(fit_exprs) >= limit:
                 break
-        if fit_exprs and self.batches < self.max_batches - (0 if any(map(self._qualified, results)) else 2):
-            results.extend(self._execute_batch(self.run_id, "FIT", fit_exprs, fit_settings, "FULL"))
+        return fit_exprs, fit_settings
+
+    def _improve(self, exprs, results):
+        seen = list(exprs)
+        flipped = self._flip_negative_expressions(results, seen)
+        fit_exprs, fit_settings = self._fit_candidates(results, limit=10 - len(flipped))
+        packed_exprs = [*flipped, *fit_exprs]
+        packed_settings = [self.settings] * len(flipped) + fit_settings
+        phase = "FLIP_FIT" if flipped and fit_exprs else "FLIP" if flipped else "FIT"
+        if packed_exprs and self.batches < self.max_batches - (0 if any(map(self._qualified, results)) else 2):
+            results.extend(self._execute_batch(self.run_id, phase, packed_exprs, packed_settings, "FULL"))
         best_s, best_2y = _stage2_best(results)
         max_rounds = 6 if (best_s >= 1.3 or best_2y >= 1.2) else 4
         stale_rounds = 0
@@ -504,15 +512,13 @@ class ThemeTrackRunner(RegularTrackRunner):
             seen.extend(repaired)
             batch_res = self._execute_batch(self.run_id, f"REPAIR_{rnd}", repaired, self.settings, "FULL")
             results.extend(batch_res)
-            flipped_res = self._flip_negative_results(batch_res, seen)
-            if flipped_res:
-                results.extend(flipped_res)
-                # Pack up to 2 deterministic FIT sweeps on a strong flipped signal into one MultiSim.
-                for f_expr, f_settings, f_alpha, f_checks in sorted(flipped_res, key=lambda r: -(_metrics(r[2])["sharpe"] or 0))[:1]:
-                    if (_metrics(f_alpha)["sharpe"] or 0) >= 1.3 and not self._qualified((f_expr, f_settings, f_alpha, f_checks)):
-                        f_variants = _sweep(f_alpha, f_settings, self.neuts, self.cfg.theme.turnover_sweet_spot)[:2]
-                        if f_variants and self.batches < self.max_batches:
-                            results.extend(self._execute_batch(self.run_id, "FIT", [f_expr] * len(f_variants), f_variants, "FULL"))
+            flipped = self._flip_negative_expressions(batch_res, seen)
+            fit_exprs, fit_settings = self._fit_candidates(batch_res, limit=10 - len(flipped))
+            packed_exprs = [*flipped, *fit_exprs]
+            packed_settings = [self.settings] * len(flipped) + fit_settings
+            phase = "FLIP_FIT" if flipped and fit_exprs else "FLIP" if flipped else "FIT"
+            if packed_exprs and self.batches < self.max_batches:
+                results.extend(self._execute_batch(self.run_id, phase, packed_exprs, packed_settings, "FULL"))
             new_s, new_2y = _stage2_best(results)
             if new_s >= best_s + 0.03 or new_2y >= best_2y + 0.03:
                 best_s, best_2y, stale_rounds = max(best_s, new_s), max(best_2y, new_2y), 0

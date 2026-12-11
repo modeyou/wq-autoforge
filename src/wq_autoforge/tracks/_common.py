@@ -1,6 +1,7 @@
 """Execution and custody shared by the bounded regular mining tracks."""
 
 from datetime import datetime, timezone
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import time
@@ -18,6 +19,7 @@ from ..ops.genius_rank import number, ny_now
 
 _METRICS = ("sharpe", "fitness", "turnover", "margin", "returns", "drawdown")
 _FAILURE = {"ERROR", "CANCELLED", "FAIL", "FAILED"}
+MAX_MULTISIM_JOBS = 10
 _ROTATIONS = ("outer wrapper", "standardizer", "peer classifier", "signed-power exponent",
               "input asymmetry", "neutralization context")
 
@@ -141,11 +143,12 @@ class GuardedOSClient:
 
 class RegularTrackRunner:
     def __init__(self, store, brain, router, tracks_cfg, notifier, pnl_cache, *, plan, root_dir,
-                 total_budget_limit, track_budget_limit):
+                 total_budget_limit, track_budget_limit, sim_gate=None):
         self.store, self.brain, self.router = store, brain, router
         self.cfg, self.notifier, self.pnl_cache = tracks_cfg, notifier, pnl_cache
         self.plan, self.root = plan, Path(root_dir)
         self.total_budget_limit, self.track_budget_limit = total_budget_limit, track_budget_limit
+        self.sim_gate = sim_gate
 
     def _init_seed(self):
         pass
@@ -197,6 +200,9 @@ class RegularTrackRunner:
         self._wait_ready()
         return getattr(self.brain, method)(*args, **kwargs)
 
+    def _simulation_slot(self):
+        return self.sim_gate.slot(ready_check=self._wait_ready) if self.sim_gate is not None else nullcontext()
+
     def _call(self, role, instruction, payload):
         message = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         if len(message.encode("utf-8")) + len(instruction.encode("utf-8")) >= 6000:
@@ -218,6 +224,9 @@ class RegularTrackRunner:
         if self.batches >= self.max_batches or not exprs:
             return []
         self._wait_ready()
+        exprs = list(exprs[:MAX_MULTISIM_JOBS])
+        if isinstance(settings, list):
+            settings = settings[:MAX_MULTISIM_JOBS]
         batch_id = uuid4().hex
         per_settings = settings if isinstance(settings, list) else [settings] * len(exprs)
         if len(per_settings) != len(exprs):
@@ -248,35 +257,38 @@ class RegularTrackRunner:
         sent = False
         location = None
         try:
-            mode = sim_mode if sim_mode == "QUICK" or self.full_explicit else None
-            self._wait_ready()
-            sent = True
-            job_settings_list = [j["settings_json"] for j in jobs]
-            uniform = all(s == job_settings_list[0] for s in job_settings_list)
-            submit_settings = job_settings_list[0] if uniform else job_settings_list
-            location = self.brain.submit_multi_simulation([j["expression"] for j in jobs], submit_settings, simulation_mode=mode)
-            self.store.update_batch(batch_id, "RUNNING", location=location)
-            self._activity(location=location)
-            remaining = 1800.0
-            while remaining > 0:
-                started = time.monotonic()
-                progress = self._brain("check_simulation", location)
-                status = progress.get("status")
-                retry = number(progress.get("retry_after")) or 0
-                if not retry and (progress.get("children") or progress.get("alpha")):
-                    break
-                if status in _FAILURE:
-                    for job in jobs:
-                        self.store.finish_simulation(job["fingerprint"], {"status": status})
-                    self.store.update_batch(batch_id, status)
-                    self._event("BATCH_FAILED", {"batch_id": batch_id, "status": status}, "WARNING")
-                    return []
-                wait = max(2, min(60, retry or 5))
-                self._wait(wait)
-                remaining -= max(wait, time.monotonic() - started)
-            else:
-                raise BrainError("BRAIN multisim polling timed out")
-            children = self._brain("fetch_multi_simulation_result", location)
+            with self._simulation_slot():
+                mode = sim_mode if sim_mode == "QUICK" or self.full_explicit else None
+                self._wait_ready()
+                sent = True
+                job_settings_list = [j["settings_json"] for j in jobs]
+                uniform = all(s == job_settings_list[0] for s in job_settings_list)
+                submit_settings = job_settings_list[0] if uniform else job_settings_list
+                location = self.brain.submit_multi_simulation(
+                    [j["expression"] for j in jobs], submit_settings, simulation_mode=mode,
+                )
+                self.store.update_batch(batch_id, "RUNNING", location=location)
+                self._activity(location=location)
+                remaining = 1800.0
+                while remaining > 0:
+                    started = time.monotonic()
+                    progress = self._brain("check_simulation", location)
+                    status = progress.get("status")
+                    retry = number(progress.get("retry_after")) or 0
+                    if not retry and (progress.get("children") or progress.get("alpha")):
+                        break
+                    if status in _FAILURE:
+                        for job in jobs:
+                            self.store.finish_simulation(job["fingerprint"], {"status": status})
+                        self.store.update_batch(batch_id, status)
+                        self._event("BATCH_FAILED", {"batch_id": batch_id, "status": status}, "WARNING")
+                        return []
+                    wait = max(2, min(60, retry or 5))
+                    self._wait(wait)
+                    remaining -= max(wait, time.monotonic() - started)
+                else:
+                    raise BrainError("BRAIN multisim polling timed out")
+                children = self._brain("fetch_multi_simulation_result", location)
             if len(children) != len(jobs):
                 raise BrainError("BRAIN multisim child count does not match batch")
             results = []

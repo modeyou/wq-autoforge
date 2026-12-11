@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 import json
@@ -5,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from threading import Barrier, Event, Lock
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -13,6 +15,7 @@ import requests
 
 from wq_autoforge.brain import BrainClient, BrainError, BrainHTTPError, CaptchaRequiredError
 from wq_autoforge.brain import client as brain
+from wq_autoforge.cache import TTLCache
 from wq_autoforge.filelock import file_lock
 from wq_autoforge.gates.correlation import ProdCorrCooldownError
 
@@ -53,6 +56,7 @@ def environment_credentials(monkeypatch):
 
 
 def client(tmp_path, *steps, **kwargs):
+    kwargs.setdefault("result_workers", 1)
     return BrainClient(tmp_path, base_url=_ORIGIN, session=ScriptedSession(steps), **kwargs)
 
 
@@ -215,6 +219,117 @@ def test_mocked_simulation_flow_and_properties(tmp_path):
     ]
     assert payloads[1] == {"type": "SUPER", "settings": {}, "selection": "1", "combo": "1"}
     assert payloads[2] == {"tags": [], "regular": {"description": "note"}, "combo": {"description": "combo"}}
+
+
+def test_fetch_multi_simulation_results_concurrently_preserves_child_order(tmp_path):
+    probe = BrainClient(tmp_path, session=requests.Session(), result_workers=4, metadata_cache=False)
+    children = ["slow", "fast", "middle", "last"]
+    barrier = Barrier(len(children))
+    state_lock = Lock()
+    active = maximum = 0
+
+    def check(path):
+        nonlocal active, maximum
+        if path == "/simulations/parent":
+            return {"children": children}
+        with state_lock:
+            active += 1
+            maximum = max(maximum, active)
+        barrier.wait(timeout=2)
+        delay = {"slow": 0.04, "fast": 0.01, "middle": 0.02, "last": 0.03}[path.rsplit("/", 1)[-1]]
+        brain.time.sleep(delay)
+        with state_lock:
+            active -= 1
+        return {"alpha": path.rsplit("/", 1)[-1].upper(), "status": "COMPLETE"}
+
+    probe.check_simulation = check
+    probe.get_alpha_details = lambda alpha_id: {"id": alpha_id}
+    results = probe.fetch_multi_simulation_result("/simulations/parent")
+    assert [row["location"] for row in results] == [
+        "/simulations/slow", "/simulations/fast", "/simulations/middle", "/simulations/last",
+    ]
+    assert [row["alpha"]["id"] for row in results] == ["SLOW", "FAST", "MIDDLE", "LAST"]
+    assert maximum == 4
+
+
+def test_fetch_multi_simulation_result_propagates_captcha_from_worker(tmp_path):
+    probe = BrainClient(tmp_path, session=requests.Session(), result_workers=4, metadata_cache=False)
+    slow_started = Event()
+    release_slow = Event()
+
+    def check(path):
+        if path == "/simulations/parent":
+            return {"children": ["slow", "challenge", "good-2"]}
+        if path.endswith("/challenge"):
+            raise CaptchaRequiredError()
+        if path.endswith("/slow"):
+            slow_started.set()
+            assert release_slow.wait(2)
+        return {"alpha": path.rsplit("/", 1)[-1], "status": "COMPLETE"}
+
+    probe.check_simulation = check
+    probe.get_alpha_details = lambda alpha_id: {"id": alpha_id}
+    try:
+        with pytest.raises(CaptchaRequiredError):
+            probe.fetch_multi_simulation_result("/simulations/parent")
+        assert slow_started.is_set()
+    finally:
+        release_slow.set()
+
+
+def test_metadata_cache_is_shared_and_returns_isolated_copies(tmp_path):
+    cache = TTLCache(ttl_seconds=60)
+    probe = client(
+        tmp_path, auth(), ("GET", "/operators", response(body=[{"name": "rank"}])),
+        metadata_cache=cache,
+    )
+    first = probe.get_operators()
+    first.append({"name": "mutated"})
+    assert probe.get_operators() == [{"name": "rank"}]
+    assert [path for method, path, _ in probe.session.calls if path == "/operators"] == ["/operators"]
+
+
+def test_concurrent_401_refreshes_shared_generation_once(tmp_path):
+    bootstrap = client(tmp_path, auth())
+    assert bootstrap.authenticate()["reused"] is False
+    barrier = Barrier(2)
+    auth_lock = Lock()
+    auth_posts = 0
+
+    class RefreshingSession(requests.Session):
+        def __init__(self):
+            super().__init__()
+            self.first_operators = True
+            self.operator_calls = 0
+
+        def request(self, method, url, **kwargs):
+            nonlocal auth_posts
+            path = urlsplit(url).path
+            assert kwargs["allow_redirects"] is False
+            if path == "/operators":
+                self.operator_calls += 1
+                if self.first_operators:
+                    self.first_operators = False
+                    barrier.wait(timeout=2)
+                    return response(401)
+                return response(body=[])
+            if method == "POST" and path == "/authentication":
+                with auth_lock:
+                    auth_posts += 1
+                self.cookies.set("t", uuid4().hex, domain=urlsplit(url).hostname, secure=True)
+                return response(201)
+            raise AssertionError((method, path))
+
+    sessions = [RefreshingSession(), RefreshingSession()]
+    probes = [
+        BrainClient(tmp_path, base_url=_ORIGIN, session=session, metadata_cache=False)
+        for session in sessions
+    ]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda probe: probe.get_operators(), probes))
+    assert results == [[], []]
+    assert [session.operator_calls for session in sessions] == [2, 2]
+    assert auth_posts == 1
 
 
 def test_no_request_for_invalid_location_and_unsupported_mode(tmp_path):

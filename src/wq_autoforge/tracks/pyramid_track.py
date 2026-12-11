@@ -31,12 +31,12 @@ class PyramidTrackRunner(RegularTrackRunner):
     track = "pyramid"
 
     def __init__(self, store, brain, router, tracks_cfg, notifier, pnl_cache, *,
-                 plan=None, root_dir=Path("."), total_budget_limit=None, track_budget_limit=None):
+                 plan=None, root_dir=Path("."), total_budget_limit=None, track_budget_limit=None, sim_gate=None):
         automatic = compute_budget_snapshot(tracks_cfg, plan, 0, {})["automatic_total_limit"]
         total = automatic if total_budget_limit is None else min(automatic, total_budget_limit)
         track_cap = total if track_budget_limit is None else min(total, track_budget_limit)
         super().__init__(store, brain, router, tracks_cfg, notifier, pnl_cache, plan=plan, root_dir=root_dir,
-                         total_budget_limit=lambda: total, track_budget_limit=lambda: track_cap)
+                         total_budget_limit=lambda: total, track_budget_limit=lambda: track_cap, sim_gate=sim_gate)
         self.basket_pnl = {}
 
     def _init_seed(self):
@@ -128,7 +128,7 @@ class PyramidTrackRunner(RegularTrackRunner):
                 self._event("EXPRESSION_REJECTED", {"reason": reason, "errors": corrected.errors[:3]}, "WARNING")
                 continue
             valid.append(expr)
-            if len(valid) == 8:
+            if len(valid) == 10:
                 break
         if len(valid) >= 4:
             diversity = check_batch_diversity(valid)
@@ -153,7 +153,10 @@ class PyramidTrackRunner(RegularTrackRunner):
                    "fields": list(self.field_profiles), "operators": operators, "target_new_operators": targets,
                    **({"lessons": lessons} if lessons else {}), **payload}
         schema = "{diagnosis:string,expressions:[string]}" if return_diagnosis else "{expressions:[string]}"
-        instruction = f"Return JSON {schema} with up to ten REGULAR FASTEXPR variants. " + instruction
+        instruction = (
+            f"Return JSON {schema} with 10-12 REGULAR FASTEXPR variants so deterministic "
+            "deduplication can still fill a 10-child MultiSim. "
+        ) + instruction
         instruction += " " + self._rules()
         for key in ("prototypes", "lessons", "repair_playbook", "scorecard", "top_performers", "failures", "fields", "operators", "target_new_operators"):
             while message.get(key) and len(json.dumps(message, ensure_ascii=False).encode("utf-8")) > 4400:
@@ -302,7 +305,7 @@ class PyramidTrackRunner(RegularTrackRunner):
             self._maybe_auto_polish(results)
         return ("DONE", "qualified candidates") if self.ready else ("STUCK", "no candidate cleared qualification")
 
-    def _flip_negative_results(self, batch_results, seen):
+    def _flip_negative_expressions(self, batch_results, seen):
         inverted = [
             _flip_sign(expr)
             for expr, _, alpha, _ in sorted(batch_results, key=lambda r: _metrics(r[2])["sharpe"] or 0.0)
@@ -315,22 +318,31 @@ class PyramidTrackRunner(RegularTrackRunner):
             return []
         seen.extend(flipped)
         self._event("AUTO_SIGN_FLIP", {"count": len(flipped), "expressions": [e[:140] for e in flipped]})
-        return self._execute_batch(self.run_id, "FLIP", flipped, self.settings, "FULL")
+        return flipped
 
-    def _improve(self, expressions, results):
-        seen = list(expressions)
-        results.extend(self._flip_negative_results(results, seen))
+    def _fit_candidates(self, results, *, limit):
         fit_exprs, fit_settings = [], []
+        if limit <= 0:
+            return fit_exprs, fit_settings
         for expr, settings, alpha, checks in sorted(results, key=lambda r: -(_metrics(r[2])["sharpe"] or 0)):
             for variant in self._sweep(settings, alpha, checks):
-                if len(fit_exprs) >= 6:
+                if len(fit_exprs) >= limit:
                     break
                 fit_exprs.append(expr)
                 fit_settings.append(variant)
-            if len(fit_exprs) >= 6:
+            if len(fit_exprs) >= limit:
                 break
-        if fit_exprs and self.batches < self.max_batches - (0 if any(map(self._qualified, results)) else 2):
-            results.extend(self._execute_batch(self.run_id, "FIT", fit_exprs, fit_settings, "FULL"))
+        return fit_exprs, fit_settings
+
+    def _improve(self, expressions, results):
+        seen = list(expressions)
+        flipped = self._flip_negative_expressions(results, seen)
+        fit_exprs, fit_settings = self._fit_candidates(results, limit=10 - len(flipped))
+        packed_exprs = [*flipped, *fit_exprs]
+        packed_settings = [self.settings] * len(flipped) + fit_settings
+        phase = "FLIP_FIT" if flipped and fit_exprs else "FLIP" if flipped else "FIT"
+        if packed_exprs and self.batches < self.max_batches - (0 if any(map(self._qualified, results)) else 2):
+            results.extend(self._execute_batch(self.run_id, phase, packed_exprs, packed_settings, "FULL"))
         best_s, best_2y = _stage2_best(results)
         max_rounds = 6 if (best_s >= 1.3 or best_2y >= 1.2) else 4
         stale_rounds = 0
@@ -354,14 +366,13 @@ class PyramidTrackRunner(RegularTrackRunner):
             seen.extend(repaired)
             batch_res = self._execute_batch(self.run_id, f"REPAIR_{rnd}", repaired, self.settings, "FULL")
             results.extend(batch_res)
-            flipped_res = self._flip_negative_results(batch_res, seen)
-            if flipped_res:
-                results.extend(flipped_res)
-                for f_expr, f_settings, f_alpha, f_checks in sorted(flipped_res, key=lambda r: -(_metrics(r[2])["sharpe"] or 0))[:1]:
-                    if not self._qualified((f_expr, f_settings, f_alpha, f_checks)):
-                        f_variants = self._sweep(f_settings, f_alpha, f_checks)[:2]
-                        if f_variants and self.batches < self.max_batches:
-                            results.extend(self._execute_batch(self.run_id, "FIT", [f_expr] * len(f_variants), f_variants, "FULL"))
+            flipped = self._flip_negative_expressions(batch_res, seen)
+            fit_exprs, fit_settings = self._fit_candidates(batch_res, limit=10 - len(flipped))
+            packed_exprs = [*flipped, *fit_exprs]
+            packed_settings = [self.settings] * len(flipped) + fit_settings
+            phase = "FLIP_FIT" if flipped and fit_exprs else "FLIP" if flipped else "FIT"
+            if packed_exprs and self.batches < self.max_batches:
+                results.extend(self._execute_batch(self.run_id, phase, packed_exprs, packed_settings, "FULL"))
             new_s, new_2y = _stage2_best(results)
             if new_s >= best_s + 0.03 or new_2y >= best_2y + 0.03:
                 best_s, best_2y, stale_rounds = max(best_s, new_s), max(best_2y, new_2y), 0

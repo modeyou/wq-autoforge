@@ -5,6 +5,7 @@ import zlib
 import msgpack
 import pytest
 
+from wq_autoforge.gates import webdata_prior
 from wq_autoforge.gates.webdata_prior import diagnose_dataset, inventory, rank_region
 
 
@@ -79,3 +80,20 @@ def test_diagnose_reports_universe_resolution_and_missing_data(webdata_zip):
     assert diagnose_dataset(webdata_zip, "USA", 1, "profileonly")["community"]["count"] is None
     with pytest.raises(ValueError, match="No field profile"):
         diagnose_dataset(webdata_zip, "USA", 1, "dataset2")
+
+
+def test_diagnose_cache_key_uses_file_and_returns_isolated_copies(webdata_zip, monkeypatch):
+    webdata_prior.clear_diagnose_cache()
+    calls = []
+    original = webdata_prior._diagnose_dataset
+
+    def counted(*args, **kwargs):
+        calls.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(webdata_prior, "_diagnose_dataset", counted)
+    first = diagnose_dataset(webdata_zip, "USA", 1, "dataset1")
+    first["profile"]["universe"] = "MUTATED"
+    second = diagnose_dataset(webdata_zip, "USA", 1, "dataset1")
+    assert len(calls) == 1
+    assert second["profile"]["universe"] == "TOP1000"

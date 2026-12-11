@@ -47,12 +47,12 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
     track = "super_alpha"
 
     def __init__(self, store, brain, router, tracks_cfg, notifier, pnl_cache, *,
-                 plan=None, root_dir=Path("."), total_budget_limit=None, track_budget_limit=None):
+                 plan=None, root_dir=Path("."), total_budget_limit=None, track_budget_limit=None, sim_gate=None):
         automatic = compute_budget_snapshot(tracks_cfg, plan, 0, {})["automatic_total_limit"]
         total = automatic if total_budget_limit is None else min(automatic, total_budget_limit)
         track_cap = total if track_budget_limit is None else min(total, track_budget_limit)
         super().__init__(store, brain, router, tracks_cfg, notifier, pnl_cache, plan=plan, root_dir=root_dir,
-                         total_budget_limit=lambda: total, track_budget_limit=lambda: track_cap)
+                         total_budget_limit=lambda: total, track_budget_limit=lambda: track_cap, sim_gate=sim_gate)
 
     def run_seed(self, seed, *, max_batches=8, sleep_fn=time.sleep):
         if seed["region"].upper() == "ALL":
@@ -172,39 +172,43 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
         self._activity(batch_id=batch_id, phase="SUPER", location=None)
         location, uncertain = None, False
         try:
-            for attempt in range(4):
-                self._wait_ready()
-                uncertain = True
-                try:
-                    location = self.brain.submit_single_simulation(type="SUPER", selection=item.selection,
-                                                                  combo=item.combo, settings=item.settings)
-                    break
-                except BrainHTTPError as exc:
-                    uncertain = exc.status_code >= 500
-                    if exc.status_code != 429 or attempt == 3:
-                        raise
-                    wait = exc.retry_after or 45
-                    self._event("SA_SIMULATION_BACKOFF", {"retry_after": wait, "attempt": attempt + 1}, "WARNING")
+            with self._simulation_slot():
+                for attempt in range(4):
+                    self._wait_ready()
+                    uncertain = True
+                    try:
+                        location = self.brain.submit_single_simulation(
+                            type="SUPER", selection=item.selection, combo=item.combo, settings=item.settings,
+                        )
+                        break
+                    except BrainHTTPError as exc:
+                        uncertain = exc.status_code >= 500
+                        if exc.status_code != 429 or attempt == 3:
+                            raise
+                        wait = exc.retry_after or 45
+                        self._event("SA_SIMULATION_BACKOFF", {
+                            "retry_after": wait, "attempt": attempt + 1,
+                        }, "WARNING")
+                        self._wait(wait)
+                self.store.update_batch(batch_id, "RUNNING", location=location)
+                self._activity(location=location)
+                remaining = 3600.0
+                while remaining > 0:
+                    started = time.monotonic()
+                    progress = self._brain("check_simulation", location)
+                    status = progress.get("status")
+                    if status in _FAILURE:
+                        self.store.finish_simulation(fp, {"status": status})
+                        self.store.update_batch(batch_id, status)
+                        self._event("BATCH_FAILED", {"batch_id": batch_id, "status": status}, "WARNING")
+                        return None
+                    if isinstance(aid := progress.get("alpha"), str) and aid:
+                        self.store.record_super_simulation_result(batch_id, aid)
+                        return self.store.get_simulation(fp)
+                    wait = min(remaining, max(2, min(60, number(progress.get("retry_after")) or 5)))
                     self._wait(wait)
-            self.store.update_batch(batch_id, "RUNNING", location=location)
-            self._activity(location=location)
-            remaining = 3600.0
-            while remaining > 0:
-                started = time.monotonic()
-                progress = self._brain("check_simulation", location)
-                status = progress.get("status")
-                if status in _FAILURE:
-                    self.store.finish_simulation(fp, {"status": status})
-                    self.store.update_batch(batch_id, status)
-                    self._event("BATCH_FAILED", {"batch_id": batch_id, "status": status}, "WARNING")
-                    return None
-                if isinstance(aid := progress.get("alpha"), str) and aid:
-                    self.store.record_super_simulation_result(batch_id, aid)
-                    return self.store.get_simulation(fp)
-                wait = min(remaining, max(2, min(60, number(progress.get("retry_after")) or 5)))
-                self._wait(wait)
-                remaining -= max(wait, time.monotonic() - started)
-            raise BrainError("BRAIN SUPER simulation polling timed out")
+                    remaining -= max(wait, time.monotonic() - started)
+                raise BrainError("BRAIN SUPER simulation polling timed out")
         except Exception as exc:
             status = ("INTERRUPTED" if location else "SUBMIT_UNKNOWN" if uncertain else
                       "NOT_SENT" if isinstance(exc, (RunInterrupted, CaptchaRequiredError)) else "ERROR")

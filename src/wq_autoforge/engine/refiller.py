@@ -235,6 +235,9 @@ class CommanderRefiller:
             return {"reason": "daily_cap_reached", "daily_count": state["daily_count"]}
         return None
 
+    def skip_reason(self, plan, *, total_used: int, automatic_limit: int, force: bool = False) -> dict | None:
+        return self._skip_reason(plan, total_used, automatic_limit, force)
+
     def maybe_refill(self, plan, tracks, models, *, total_used: int, automatic_limit: int,
                      backend_override: str | None = None, force: bool = False) -> dict:
         if backend_override is not None and backend_override not in REFILL_BACKENDS:
