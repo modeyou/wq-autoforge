@@ -241,6 +241,75 @@ def test_scout_repairs_defects_and_stops_when_target_is_reached(root, setup, mon
     assert repair_packet["queued_expression_summaries"]["theme:USA:seed1"] == [["rank(signal)"]]
 
 
+@pytest.mark.parametrize("failure", ["llm_error", "invalid_seeds"])
+def test_scout_returns_partial_success_when_repair_round_fails(root, setup, monkeypatch, failure):
+    store, plan, tracks, models = setup
+    plan.commander_refill.backends = ["llm_router_gpt"]
+    plan.commander_refill.target_seeds_per_refill = 2
+    monkeypatch.setattr(
+        refiller, "build_research_memory",
+        lambda *args, **kwargs: {"dead_datasets_cooldown": [], "promising_to_iterate": [], "lessons": []},
+    )
+    brain, router = _fake_scout({})
+    failed_result = (
+        LLMError("temporary model failure")
+        if failure == "llm_error"
+        else Mock(data={"seeds": "invalid"}, model="mock-scout")
+    )
+    router.call_json.side_effect = [
+        Mock(data={"seeds": [_proposal("seed1", hypothesis="h1")]}, model="mock-scout"),
+        failed_result,
+    ]
+    instance = CommanderRefiller(
+        root, store, brain_factory=lambda **_: nullcontext(brain),
+        router_factory=lambda *_, **__: nullcontext(router),
+    )
+
+    result = instance.maybe_refill(plan, tracks, models, total_used=0, automatic_limit=3000, force=True)
+
+    assert result["status"] == "REPLENISHED"
+    assert result["added"] == 1 and result["attempts"] == 2
+    assert router.call_json.call_count == 2
+    assert not store.list_events(event_type="COMMANDER_REFILL_FAILED")
+
+
+def test_scout_repair_prompt_only_contains_previous_round_defects(root, setup, monkeypatch):
+    store, plan, tracks, models = setup
+    plan.commander_refill.backends = ["llm_router_gpt"]
+    plan.commander_refill.target_seeds_per_refill = 3
+    monkeypatch.setattr(
+        refiller, "build_research_memory",
+        lambda *args, **kwargs: {"dead_datasets_cooldown": [], "promising_to_iterate": [], "lessons": []},
+    )
+    brain, router = _fake_scout({})
+    router.call_json.side_effect = [
+        Mock(data={"seeds": [
+            _proposal("seed1", hypothesis="h1"),
+            _proposal("bad_one", hypothesis="bad1", expr="rank("),
+        ]}, model="mock-scout"),
+        Mock(data={"seeds": [
+            _proposal("seed2", hypothesis="h2"),
+            _proposal("bad_two", hypothesis="bad2", expr="rank("),
+        ]}, model="mock-scout"),
+        Mock(data={"seeds": [_proposal("seed3", hypothesis="h3")]}, model="mock-scout"),
+    ]
+    instance = CommanderRefiller(
+        root, store, brain_factory=lambda **_: nullcontext(brain),
+        router_factory=lambda *_, **__: nullcontext(router),
+    )
+
+    result = instance.maybe_refill(plan, tracks, models, total_used=0, automatic_limit=3000, force=True)
+
+    assert result["status"] == "REPLENISHED" and result["attempts"] == 3
+    second_prompt = json.loads(router.call_json.call_args_list[1].args[2])
+    third_prompt = json.loads(router.call_json.call_args_list[2].args[2])
+    second_defects = {item["dataset_id"] for item in second_prompt["defect_list"]}
+    third_defects = {item["dataset_id"] for item in third_prompt["defect_list"]}
+    assert "bad_one" in second_defects
+    assert "bad_two" in third_defects
+    assert "bad_one" not in third_defects
+
+
 def test_scout_repair_loop_uses_at_most_five_rounds(root, setup, monkeypatch):
     store, plan, tracks, models = setup
     plan.commander_refill.backends = ["llm_router_gpt"]

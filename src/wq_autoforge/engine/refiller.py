@@ -600,10 +600,18 @@ class CommanderRefiller:
                         ),
                     })
                 attempts = attempt
+                round_defects = []
                 self._check_captcha()
-                result = router.call_json(role, _SCOUT_SYSTEM, prompt)
+                try:
+                    result = router.call_json(role, _SCOUT_SYSTEM, prompt)
+                except LLMError:
+                    if attempt > 1 and added:
+                        break
+                    raise
                 self._check_captcha()
                 if not isinstance(result.data, dict) or not isinstance(seeds := result.data.get("seeds"), list):
+                    if attempt > 1 and added:
+                        break
                     raise _RefillBackendError("gpt_invalid_response")
                 last_model = result.model
                 total_returned += len(seeds)
@@ -623,14 +631,14 @@ class CommanderRefiller:
                     batch_scope_exprs=batch_scope_exprs,
                     batch_scope_hypotheses=batch_scope_hypotheses,
                     queued_expression_summaries=queued_expression_summaries,
-                    defect_list=defect_list,
+                    defect_list=round_defects,
                 )
                 added.extend(round_added)
                 rejected += round_rejected
                 for reason, count in round_reasons.items():
                     reject_reasons[reason] += count
-                if len(added) < cfg.target_seeds_per_refill and len(defect_list) < _MAX_DEFECTS:
-                    defect_list.append({
+                if len(added) < cfg.target_seeds_per_refill and len(round_defects) < _MAX_DEFECTS:
+                    round_defects.append({
                         "track": "",
                         "region": "",
                         "dataset_id": "",
@@ -640,6 +648,7 @@ class CommanderRefiller:
                             f"remaining={max(0, cfg.target_seeds_per_refill - len(added))}"
                         ),
                     })
+                defect_list = round_defects
 
                 lessons = result.data.get("lessons")
                 if isinstance(lessons, list):
