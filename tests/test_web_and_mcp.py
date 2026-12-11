@@ -29,6 +29,7 @@ def test_web_overview_status_and_plan(web):
     page = client.get("/")
     assert page.status_code == 200 and "Autoforge 指挥台" in page.text
     assert "MultiSim 槽位" in page.text and "activity-list" in page.text
+    assert 'name="max_daily_refills" min="1" max="24"' not in page.text
     for key in ("overview", "seeds", "candidates", "runs", "events", "genius", "reports"):
         assert client.get(f"/api/{key}").status_code == 200
     assert client.get("/api/overview").json()["daily_sim_limit"] == 5000
@@ -77,7 +78,7 @@ def test_refill_plan_hot_reload_and_same_origin_control(web, monkeypatch):
     assert initial["enabled"] and initial["daily_count"] == 0
     assert client.post("/api/control/plan", json={"commander_refill": {"backends": []}}).status_code == 422
     update = {"enabled": False, "backends": ["llm_router_gpt", "antigravity_gemini"], "min_pending_total": 4,
-              "antigravity_model": "flash", "reuse_conversation": False}
+              "max_daily_refills": 100, "antigravity_model": "flash", "reuse_conversation": False}
     res = client.post("/api/control/plan", json={"commander_refill": update})
     assert res.is_success
     assert update.items() <= client.get("/api/overview").json()["commander_refill_status"].items()
