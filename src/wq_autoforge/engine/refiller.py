@@ -34,14 +34,23 @@ _REGION_UNIVERSES = {
     "ASI": "MINVOL1M", "CHN": "TOP2000", "EUR": "TOP2500", "GBR": "TOP500", "IND": "TOP500",
     "JPN": "TOP1600", "KOR": "TOP500", "TWN": "TOP500", "HKG": "TOP500",
 }
-_PROMPT_LIMIT_BYTES = 14_000
+_PROMPT_LIMIT_BYTES = 50_000
+_MAX_SCOUT_ATTEMPTS = 5
+_MAX_SCOPE_HYPOTHESES = 3
+_MAX_DEFECTS = 8
+_FAILURE_BACKOFF_CAP_SECONDS = 600
 _SCOUT_SYSTEM = (
     "Scout research seeds using the supplied BRAIN evidence. Return a JSON object with 'seeds' and optional "
     "'lessons' arrays. Prefer verified, lightly used fields in active tracks and respect track weights. "
+    "Diversify across datasets first. A dataset may receive at most three substantively different economic "
+    "hypotheses; do not fill a batch with parameter variants of one idea. "
     "For Pyramid track, ONLY target regions in 'pyramid_focus_regions' (regions where the account already has "
     "submitted alphas and multiple lit pyramids); NEVER create Pyramid seeds for 0-alpha regions (such as CHN/DEU/AMR). "
     "Do not reuse pending or cooling datasets. Only use listed data and valid operators; apply vector aggregation "
-    "to VECTOR fields and avoid banned operators in Pyramid. Allowed seed keys ONLY: track, region, universe, delay, "
+    "to VECTOR fields and avoid banned operators in Pyramid. Keep prototype_expressions to concise two-field or "
+    "light-operator economic signal expressions. Prefer basic arithmetic, required VECTOR aggregation, rank and "
+    "ts_delta; leave complex high-order operator stacks for downstream variant expansion. "
+    "Allowed seed keys ONLY: track, region, universe, delay, "
     "dataset_id, hypothesis, prototype_expressions, priority, theme_id, pyramid_key, stop_criteria, notes. "
     "Use empty string '' instead of null for unused optional string fields (theme_id, pyramid_key, dataset_id, notes), "
     "and stop_criteria MUST be a JSON object such as {\"min_quick_sharpe\":0.85} (never a string). "
@@ -154,11 +163,17 @@ def _theme_datasets(brain, themes, dead, field_meta_by_scope=None):
 
 
 def _pyramid_datasets(brain, targets, dead, field_meta_by_scope=None):
+    active_regions = set(targets.get("active_regions") or ())
+
     def d1(key, limit):
-        return [cell for cell in targets[key] if cell["delay"] == 1][:limit]
+        cells = [cell for cell in targets.get(key, []) if cell["delay"] == 1]
+        if active_regions:
+            cells = [cell for cell in cells if cell.get("region") in active_regions]
+        return cells[:limit]
 
     output = []
-    for cell in d1("half_lit", 4) + d1("high_multiplier_unlit", 4):
+    cells = d1("half_lit", 4) + d1("high_multiplier_unlit", 4)
+    for cell in cells:
         region = cell["region"]
         universe = _REGION_UNIVERSES.get(region, "TOP3000")
         options = _rows(brain.get_datasets(region=region, universe=universe, delay=1,
@@ -181,14 +196,15 @@ def _pyramid_datasets(brain, targets, dead, field_meta_by_scope=None):
 
 def _compact_prompt(packet):
     # Drop complete lower-priority records so the JSON remains readable and valid.
-    optional = ("lessons", "pending_scopes", "promising_to_iterate", "pyramid_target_datasets",
-                "theme_blue_ocean_datasets", "active_themes")
+    packet = {key: list(value) if isinstance(value, list) else value for key, value in packet.items()}
+    optional = ("lessons", "operators", "pending_scopes", "promising_to_iterate",
+                "theme_blue_ocean_datasets", "pyramid_target_datasets", "active_themes")
     while True:
         prompt = json.dumps(packet, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         if len(prompt.encode("utf-8")) <= _PROMPT_LIMIT_BYTES:
             return prompt
         for key in optional:
-            if packet[key]:
+            if packet.get(key):
                 packet[key].pop()
                 break
         else:
@@ -209,12 +225,20 @@ class CommanderRefiller:
     @staticmethod
     def status_snapshot(store, plan) -> dict:
         cfg = plan.commander_refill
+        now = time.time()
         last_at = store.get_runtime_kv("refill_last_at")
-        remaining = max(0.0, cfg.cooldown_minutes * 60 - (time.time() - last_at)) if last_at is not None else 0.0
+        remaining = max(0.0, cfg.cooldown_minutes * 60 - (now - last_at)) if last_at is not None else 0.0
+        fail_streak = store.get_runtime_kv("refill_fail_streak", 0)
+        if type(fail_streak) is not int or fail_streak < 0:
+            fail_streak = 0
+        backoff_until = number(store.get_runtime_kv("refill_fail_backoff_until"))
+        backoff_remaining = max(0.0, backoff_until - now) if backoff_until is not None else 0.0
         day = ny_now().date().isoformat()
         return {**cfg.model_dump(mode="json"),
                 "daily_count": store.get_runtime_kv("refill_daily_counts", {}).get(day, 0),
-                "cooldown_remaining_seconds": remaining, "last_refill": store.get_runtime_kv("refill_last_result"),
+                "cooldown_remaining_seconds": remaining, "fail_streak": fail_streak,
+                "backoff_remaining_seconds": backoff_remaining,
+                "last_refill": store.get_runtime_kv("refill_last_result"),
                 "conversation_id": store.get_runtime_kv("refill_antigravity_conv_id")}
 
     def _skip_reason(self, plan, total_used, automatic_limit, force):
@@ -237,6 +261,9 @@ class CommanderRefiller:
         if pending >= cfg.min_pending_total:
             return {"reason": "sufficient_ammo", "pending_total": pending}
         state = self.status_snapshot(self.store, plan)
+        if state["backoff_remaining_seconds"] > 0:
+            return {"reason": "failure_backoff",
+                    "backoff_remaining_seconds": state["backoff_remaining_seconds"]}
         if state["cooldown_remaining_seconds"] > 0:
             return {"reason": "cooldown", "cooldown_remaining_seconds": state["cooldown_remaining_seconds"]}
         if state["daily_count"] >= cfg.max_daily_refills:
@@ -300,13 +327,29 @@ class CommanderRefiller:
             counts = self.store.get_runtime_kv("refill_daily_counts", {})
             counts[day] = counts.get(day, 0) + 1
             self.store.set_runtime_kv("refill_daily_counts", counts)
+            self.store.set_runtime_kv("refill_fail_streak", 0)
+            self.store.set_runtime_kv("refill_fail_backoff_until", None)
             self.store.set_runtime_kv("refill_last_at", time.time())
             self.store.set_runtime_kv("refill_last_result", result)
             self.store.log_event("COMMANDER_REFILL_TRIGGERED", {**result, "plan_version": plan.version, "ny_date": day})
             return result
+        fail_streak = self.store.get_runtime_kv("refill_fail_streak", 0)
+        fail_streak = fail_streak + 1 if type(fail_streak) is int and fail_streak >= 0 else 1
+        backoff_seconds = min(
+            _FAILURE_BACKOFF_CAP_SECONDS,
+            30 * (3 ** min(fail_streak - 1, 3)),
+        )
+        backoff_until = time.time() + backoff_seconds
+        self.store.set_runtime_kv("refill_fail_streak", fail_streak)
+        self.store.set_runtime_kv("refill_fail_backoff_until", backoff_until)
         result = {"status": "FAILED", "errors": errors}
         self.store.set_runtime_kv("refill_last_result", result)
-        self.store.log_event("COMMANDER_REFILL_FAILED", {**result, "plan_version": plan.version}, level="WARNING")
+        self.store.log_event(
+            "COMMANDER_REFILL_FAILED",
+            {**result, "plan_version": plan.version, "fail_streak": fail_streak,
+             "backoff_seconds": backoff_seconds},
+            level="WARNING",
+        )
         return result
 
     def _antigravity(self, plan):
@@ -376,11 +419,107 @@ class CommanderRefiller:
         if self.store.get_runtime_status() == "PAUSED_CAPTCHA":
             raise CaptchaRequiredError()
 
+    @staticmethod
+    def _scope_key(scope):
+        return ":".join(scope)
+
+    def _accept_scout_seeds(
+        self, seeds, *, plan, tracks, catalog, field_meta_by_scope, dead, active_pyramid_regions,
+        model, remaining, existing_pending, batch_scope_counts, batch_scope_exprs,
+        batch_scope_hypotheses, queued_expression_summaries, defect_list,
+    ):
+        added = []
+        rejected = 0
+        reject_reasons = defaultdict(int)
+
+        def reject(reason, detail, *, seed=None, item=None):
+            nonlocal rejected
+            rejected += 1
+            reject_reasons[reason] += 1
+            if len(defect_list) >= _MAX_DEFECTS:
+                return
+            raw = item if isinstance(item, dict) else {}
+            defect_list.append({
+                "track": seed.track if seed is not None else str(raw.get("track") or "")[:40],
+                "region": seed.region if seed is not None else str(raw.get("region") or "")[:40],
+                "dataset_id": seed.dataset_id if seed is not None else str(raw.get("dataset_id") or "")[:100],
+                "reason": reason,
+                "detail": " ".join(str(detail or "").split())[:240],
+            })
+
+        for item in seeds:
+            if len(added) >= remaining:
+                break
+            try:
+                seed = SeedInput.model_validate(_sanitize_seed_item(item))
+            except ValidationError as exc:
+                first = exc.errors()[0] if exc.errors() else {}
+                err_key = ".".join(str(part) for part in first.get("loc", ())) or "schema"
+                detail = f"{err_key}: {first.get('msg', 'invalid seed')}"
+                reject(f"schema:{err_key}", detail, item=item)
+                continue
+
+            scope = (seed.track, seed.region, seed.dataset_id)
+            if seed.track == "pyramid" and active_pyramid_regions and seed.region not in active_pyramid_regions:
+                reject("zero_alpha_region", "Pyramid region is not in active_regions", seed=seed)
+                continue
+            if seed.track not in plan.active_focus or scope[1:] in dead or scope in existing_pending:
+                reject("scope_filtered", "Track, dataset or pending queue excludes this scope", seed=seed)
+                continue
+
+            if seed.track in {"theme", "pyramid"}:
+                banned = tracks.pyramid.banned_operators if seed.track == "pyramid" else ()
+                field_meta = field_meta_by_scope.get((seed.region, seed.universe, seed.delay, seed.dataset_id))
+                valid_prototypes = []
+                first_error = None
+                for expression in seed.prototype_expressions:
+                    check = correct_expression(
+                        expression, catalog, track=seed.track, banned_operators=banned, field_meta=field_meta,
+                    )
+                    if check.ok and check.fixed_expr:
+                        valid_prototypes.append(check.fixed_expr)
+                    elif first_error is None:
+                        first_error = (
+                            check.errors[0] if check.errors else f"expression rejected: {expression[:120]}"
+                        )
+                seed.prototype_expressions = list(dict.fromkeys(valid_prototypes))
+                if not seed.prototype_expressions:
+                    reject("ast_or_op_preflight", first_error or "no preflight-valid prototype", seed=seed)
+                    continue
+
+            expression_signature = tuple(sorted(seed.prototype_expressions))
+            if expression_signature and expression_signature in batch_scope_exprs[scope]:
+                reject(
+                    "duplicate_expression",
+                    "All prototype expressions duplicate an accepted seed in this scope",
+                    seed=seed,
+                )
+                continue
+            hypothesis_signature = " ".join(seed.hypothesis.split()).casefold()
+            if hypothesis_signature in batch_scope_hypotheses[scope]:
+                reject("duplicate_hypothesis", "Hypothesis duplicates an accepted seed in this scope", seed=seed)
+                continue
+            if batch_scope_counts[scope] >= _MAX_SCOPE_HYPOTHESES:
+                reject(
+                    "scope_cap_reached",
+                    f"Scope already has {_MAX_SCOPE_HYPOTHESES} accepted hypotheses",
+                    seed=seed,
+                )
+                continue
+
+            seed.priority = min(seed.priority, 65)
+            added.append(seed.enqueue(self.store, source=f"refiller:{model}"))
+            batch_scope_counts[scope] += 1
+            batch_scope_exprs[scope].add(expression_signature)
+            batch_scope_hypotheses[scope].add(hypothesis_signature)
+            queued_expression_summaries[scope].append(list(seed.prototype_expressions))
+        return added, rejected, reject_reasons
+
     def _scout(self, plan, tracks, models):
         memory = build_research_memory(self.store, limit_runs=50)
         dead = {(row["region"], row["dataset_id"]) for row in memory["dead_datasets_cooldown"]}
-        pending = {(s["track"], s["region"], s["dataset_id"])
-                   for s in self.store.list_idea_seeds("PENDING", limit=200)}
+        existing_pending = {(s["track"], s["region"], s["dataset_id"])
+                            for s in self.store.list_idea_seeds("PENDING", limit=200)}
         field_meta_by_scope = {}
         self._check_captcha()
         with self.brain_factory(data_dir=self.data) as client:
@@ -391,17 +530,25 @@ class CommanderRefiller:
             pyramid_data = _pyramid_datasets(brain, targets, dead, field_meta_by_scope)
             catalog = OperatorCatalog.from_platform_json(brain.get_operators())
         cfg = plan.commander_refill
+        include_vector = any(
+            field.get("type") == "VECTOR"
+            for dataset in (*theme_data, *pyramid_data)
+            for field in dataset.get("fields", ())
+        )
         packet = {
             "target_count": cfg.target_seeds_per_refill, "active_focus": plan.active_focus,
             "track_weights": plan.track_weights, "active_themes": themes, "theme_blue_ocean_datasets": theme_data,
             "pyramid_focus_regions": targets.get("active_regions") or [],
-            "pyramid_target_datasets": pyramid_data, "pending_scopes": sorted(pending)[:20],
+            "pyramid_target_datasets": pyramid_data, "pending_scopes": sorted(existing_pending)[:20],
             "promising_to_iterate": [{**row, "diagnoses": row["diagnoses"][:2]}
                                      for row in memory["promising_to_iterate"][:5]],
             "dead_datasets_cooldown": sorted(dead), "lessons": memory["lessons"][:8],
             "banned_operators": tracks.pyramid.banned_operators,
+            "operators": catalog.prompt_subset(
+                include_vector=include_vector, banned_operators=tracks.pyramid.banned_operators,
+            ),
         }
-        prompt = _compact_prompt(packet)
+        base_prompt = _compact_prompt(packet)
         role = "commander_scout" if "commander_scout" in models.roles else "expand_variants"
         effective_models = models
         preferred = (cfg.scout_model or "auto").strip()
@@ -418,67 +565,126 @@ class CommanderRefiller:
         if self.router_factory is LLMRouter:
             router_kwargs["circuit_state"] = self._llm_circuit
             router_kwargs["circuit_lock"] = self._circuit_lock
+        active_pyramid_regions = set(targets.get("active_regions") or ())
+        batch_scope_counts = defaultdict(int)
+        batch_scope_exprs = defaultdict(set)
+        batch_scope_hypotheses = defaultdict(set)
+        queued_expression_summaries = defaultdict(list)
+        added, rejected, reject_reasons, defect_list = [], 0, defaultdict(int), []
+        attempts = total_returned = zero_added_rounds = 0
+        last_model = None
         self._check_captcha()
         with self.router_factory(effective_models, **router_kwargs) as router:
-            result = router.call_json(role, _SCOUT_SYSTEM, prompt)
-        self._check_captcha()
-        if not isinstance(result.data, dict) or not isinstance(seeds := result.data.get("seeds"), list):
-            raise _RefillBackendError("gpt_invalid_response")
-        active_pyramid_regions = set(targets.get("active_regions") or ())
-        added, rejected, reject_reasons = [], 0, defaultdict(int)
-        for item in seeds:
-            if len(added) == cfg.target_seeds_per_refill:
-                break
-            try:
-                seed = SeedInput.model_validate(_sanitize_seed_item(item))
-            except ValidationError as exc:
-                rejected += 1
-                err_key = ".".join(str(p) for p in exc.errors()[0]["loc"]) if exc.errors() else "schema"
-                reject_reasons[f"schema:{err_key}"] += 1
-                continue
-            scope = (seed.track, seed.region, seed.dataset_id)
-            if seed.track == "pyramid" and active_pyramid_regions and seed.region not in active_pyramid_regions:
-                rejected += 1
-                reject_reasons["zero_alpha_region"] += 1
-                continue
-            if seed.track not in plan.active_focus or scope[1:] in dead or scope in pending:
-                rejected += 1
-                reject_reasons["scope_filtered"] += 1
-                continue
-            if seed.track in {"theme", "pyramid"}:
-                banned = tracks.pyramid.banned_operators if seed.track == "pyramid" else ()
-                field_meta = field_meta_by_scope.get((seed.region, seed.universe, seed.delay, seed.dataset_id))
-                seed.prototype_expressions = list(dict.fromkeys(
-                    check.fixed_expr for expr in seed.prototype_expressions
-                    if (check := correct_expression(
-                        expr, catalog, track=seed.track, banned_operators=banned, field_meta=field_meta,
-                    )).ok
-                    and check.fixed_expr
-                ))
-                if not seed.prototype_expressions:
-                    rejected += 1
-                    reject_reasons["ast_or_op_preflight"] += 1
-                    continue
-            seed.priority = min(seed.priority, 65)
-            added.append(seed.enqueue(self.store, source=f"refiller:{result.model}"))
-            pending.add(scope)
+            for attempt in range(1, _MAX_SCOUT_ATTEMPTS + 1):
+                if attempt == 1:
+                    prompt = base_prompt
+                else:
+                    prompt = _compact_prompt({
+                        **packet,
+                        "repair_round": attempt,
+                        "remaining_needed": max(0, cfg.target_seeds_per_refill - len(added)),
+                        "reject_reasons": dict(reject_reasons),
+                        "defect_list": defect_list,
+                        "scope_cap_reached": [
+                            self._scope_key(scope) for scope, count in batch_scope_counts.items()
+                            if count >= _MAX_SCOPE_HYPOTHESES
+                        ],
+                        "queued_expression_summaries": {
+                            self._scope_key(scope): summaries[:6]
+                            for scope, summaries in queued_expression_summaries.items()
+                        },
+                        "instructions": (
+                            "Strictly repair every listed defect. Return only enough new valid seeds to satisfy "
+                            "remaining_needed. Do not repeat queued expressions or hypotheses, and do not add more "
+                            "seeds to scope_cap_reached scopes."
+                        ),
+                    })
+                attempts = attempt
+                self._check_captcha()
+                result = router.call_json(role, _SCOUT_SYSTEM, prompt)
+                self._check_captcha()
+                if not isinstance(result.data, dict) or not isinstance(seeds := result.data.get("seeds"), list):
+                    raise _RefillBackendError("gpt_invalid_response")
+                last_model = result.model
+                total_returned += len(seeds)
+                remaining = max(0, cfg.target_seeds_per_refill - len(added))
+                round_added, round_rejected, round_reasons = self._accept_scout_seeds(
+                    seeds,
+                    plan=plan,
+                    tracks=tracks,
+                    catalog=catalog,
+                    field_meta_by_scope=field_meta_by_scope,
+                    dead=dead,
+                    active_pyramid_regions=active_pyramid_regions,
+                    model=result.model,
+                    remaining=remaining,
+                    existing_pending=existing_pending,
+                    batch_scope_counts=batch_scope_counts,
+                    batch_scope_exprs=batch_scope_exprs,
+                    batch_scope_hypotheses=batch_scope_hypotheses,
+                    queued_expression_summaries=queued_expression_summaries,
+                    defect_list=defect_list,
+                )
+                added.extend(round_added)
+                rejected += round_rejected
+                for reason, count in round_reasons.items():
+                    reject_reasons[reason] += count
+                if len(added) < cfg.target_seeds_per_refill and len(defect_list) < _MAX_DEFECTS:
+                    defect_list.append({
+                        "track": "",
+                        "region": "",
+                        "dataset_id": "",
+                        "reason": "insufficient_output",
+                        "detail": (
+                            f"returned={len(seeds)} added={len(round_added)} "
+                            f"remaining={max(0, cfg.target_seeds_per_refill - len(added))}"
+                        ),
+                    })
+
+                lessons = result.data.get("lessons")
+                if isinstance(lessons, list):
+                    for item in lessons[:8]:
+                        try:
+                            lesson = _LessonInput.model_validate(item)
+                            # Scout observations start as hypotheses until independent runs confirm them.
+                            self.store.record_lesson_with_promotion(
+                                lesson.id,
+                                **lesson.model_dump(exclude={"id"}),
+                                evidence_runs=(),
+                                allow_unevidenced=True,
+                            )
+                        except ValueError:
+                            self.store.log_event(
+                                "COMMANDER_REFILL_LESSON_REJECTED",
+                                {"plan_version": plan.version},
+                                level="WARNING",
+                            )
+                if len(added) >= cfg.target_seeds_per_refill:
+                    break
+                if attempt > 1:
+                    zero_added_rounds = zero_added_rounds + 1 if not round_added else 0
+                    if zero_added_rounds >= 2:
+                        break
         if not added:
             self.store.log_event(
                 "COMMANDER_REFILL_SCOUT_EMPTY",
-                {"model": result.model, "total_returned": len(seeds), "reject_reasons": dict(reject_reasons)},
+                {
+                    "model": last_model,
+                    "attempts": attempts,
+                    "total_returned": total_returned,
+                    "reject_reasons": dict(reject_reasons),
+                    "defect_count": len(defect_list),
+                },
                 level="WARNING",
             )
             raise _RefillBackendError("gpt_produced_zero_valid_seeds")
-        lessons = result.data.get("lessons")
-        if isinstance(lessons, list):
-            for item in lessons[:8]:
-                try:
-                    lesson = _LessonInput.model_validate(item)
-                    # Scout observations start as hypotheses until independent runs confirm them.
-                    self.store.record_lesson_with_promotion(
-                        lesson.id, **lesson.model_dump(exclude={"id"}), evidence_runs=(), allow_unevidenced=True)
-                except ValueError:
-                    self.store.log_event("COMMANDER_REFILL_LESSON_REJECTED", {"plan_version": plan.version},
-                                         level="WARNING")
-        return {"status": "REPLENISHED", "backend": "llm_router_gpt", "model": result.model,
-                "added": len(added), "seed_ids": added, "rejected": rejected}
+        return {
+            "status": "REPLENISHED",
+            "backend": "llm_router_gpt",
+            "model": last_model,
+            "added": len(added),
+            "seed_ids": added,
+            "rejected": rejected,
+            "attempts": attempts,
+            "reject_reasons": dict(reject_reasons),
+        }

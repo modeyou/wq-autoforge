@@ -130,9 +130,9 @@ def test_antigravity_session_reuse(root, setup, monkeypatch, existing_state, exp
     brain.assert_not_called()
 
 
-def _proposal(dataset, *, track="theme", expr="rank(signal)"):
+def _proposal(dataset, *, track="theme", expr="rank(signal)", hypothesis="signal hypothesis"):
     return {"track": track, "region": "USA", "universe": "TOP1000", "dataset_id": dataset,
-            "hypothesis": "signal hypothesis", "prototype_expressions": [expr], "priority": 90}
+            "hypothesis": hypothesis, "prototype_expressions": [expr], "priority": 90}
 
 
 def _fake_scout(data):
@@ -161,7 +161,8 @@ def _fake_scout(data):
 
 def test_gpt_fallback_scouting_preflight_and_evidence(root, setup, monkeypatch):
     _mock_agent(monkeypatch)
-    store, _, tracks, _ = setup
+    store, plan, tracks, _ = setup
+    plan.commander_refill.target_seeds_per_refill = 2
     tracks.pyramid.banned_operators.append("reverse")
     seed(store, "pending")
     memory = dict(dead_datasets_cooldown=[{"region": "USA", "dataset_id": "dead"}],
@@ -184,20 +185,209 @@ def test_gpt_fallback_scouting_preflight_and_evidence(root, setup, monkeypatch):
     result = _run(instance, setup)
     assert (result["status"], result["added"], result["rejected"]) == ("REPLENISHED", 2, 6)
     role, _, prompt = router.call_json.call_args.args
-    assert role == "commander_scout" and len(prompt.encode("utf-8")) <= 14_000
+    assert role == "commander_scout" and len(prompt.encode("utf-8")) <= 50_000
     packet = json.loads(prompt)
     assert [t["id"] for t in packet["active_themes"]] == ["theme_high", "theme_mid"]
     assert packet["theme_blue_ocean_datasets"][0]["fields"][0]["id"] == "signal"
     assert packet["pyramid_target_datasets"][0]["dataset_id"] == "pyramid_fresh"
     assert packet["promising_to_iterate"][0]["diagnoses"] == ["a", "b"]
     assert packet["dead_datasets_cooldown"] == [["USA", "dead"]]
+    assert "rank" in packet["operators"] and "reverse" not in packet["operators"]
     first, second = [store.get_idea_seed(sid) for sid in result["seed_ids"]]
     assert first["prototype_expressions_json"] == ["rank(signal)"] and second["track"] == "pyramid"
     assert first["priority"] == 65 and first["created_by"] == "refiller:mock-scout"
     assert store.get_lesson("lesson")["stage"] == "hypothesis"
     assert store.get_lesson("lesson")["evidence_runs_json"] == []
     assert store.list_events(event_type="COMMANDER_REFILL_FALLBACK")[0]["payload_json"]["reason"] == "agentapi_exit_2"
-    assert store.list_events(event_type="COMMANDER_REFILL_TRIGGERED")[0]["payload_json"]["plan_version"]
+    event = store.list_events(event_type="COMMANDER_REFILL_TRIGGERED")[0]["payload_json"]
+    assert event["plan_version"] and event["attempts"] == 1
+    assert event["reject_reasons"]["scope_filtered"] >= 1
+
+
+def test_scout_repairs_defects_and_stops_when_target_is_reached(root, setup, monkeypatch):
+    store, plan, tracks, models = setup
+    plan.commander_refill.backends = ["llm_router_gpt"]
+    plan.commander_refill.target_seeds_per_refill = 3
+    monkeypatch.setattr(
+        refiller, "build_research_memory",
+        lambda *args, **kwargs: {"dead_datasets_cooldown": [], "promising_to_iterate": [], "lessons": []},
+    )
+    brain, router = _fake_scout({})
+    router.call_json.side_effect = [
+        Mock(data={"seeds": [
+            _proposal("seed1", hypothesis="h1", expr="rank(signal)"),
+            _proposal("broken", hypothesis="bad", expr="rank("),
+        ]}, model="round-one"),
+        Mock(data={"seeds": [
+            _proposal("seed1", hypothesis="h2", expr="reverse(rank(signal))"),
+            _proposal("seed2", hypothesis="h3", expr="rank(signal)"),
+        ]}, model="round-two"),
+    ]
+    instance = CommanderRefiller(
+        root, store, brain_factory=lambda **_: nullcontext(brain),
+        router_factory=lambda *_, **__: nullcontext(router),
+    )
+
+    result = instance.maybe_refill(plan, tracks, models, total_used=0, automatic_limit=3000, force=True)
+
+    assert result["status"] == "REPLENISHED"
+    assert result["added"] == 3 and result["attempts"] == 2
+    assert result["reject_reasons"]["ast_or_op_preflight"] == 1
+    assert router.call_json.call_count == 2
+    repair_packet = json.loads(router.call_json.call_args_list[1].args[2])
+    assert repair_packet["remaining_needed"] == 2
+    assert repair_packet["reject_reasons"]["ast_or_op_preflight"] == 1
+    assert any(item["reason"] == "ast_or_op_preflight" for item in repair_packet["defect_list"])
+    assert repair_packet["queued_expression_summaries"]["theme:USA:seed1"] == [["rank(signal)"]]
+
+
+def test_scout_repair_loop_uses_at_most_five_rounds(root, setup, monkeypatch):
+    store, plan, tracks, models = setup
+    plan.commander_refill.backends = ["llm_router_gpt"]
+    plan.commander_refill.target_seeds_per_refill = 5
+    monkeypatch.setattr(
+        refiller, "build_research_memory",
+        lambda *args, **kwargs: {"dead_datasets_cooldown": [], "promising_to_iterate": [], "lessons": []},
+    )
+    brain, router = _fake_scout({})
+    router.call_json.side_effect = [
+        Mock(data={"seeds": [_proposal(f"seed{i}", hypothesis=f"h{i}")]}, model="mock-scout")
+        for i in range(1, 6)
+    ]
+    instance = CommanderRefiller(
+        root, store, brain_factory=lambda **_: nullcontext(brain),
+        router_factory=lambda *_, **__: nullcontext(router),
+    )
+
+    result = instance.maybe_refill(plan, tracks, models, total_used=0, automatic_limit=3000, force=True)
+
+    assert result["status"] == "REPLENISHED"
+    assert result["added"] == 5 and result["attempts"] == 5
+    assert router.call_json.call_count == 5
+
+
+def test_scout_repair_loop_stops_after_two_zero_added_rounds(root, setup, monkeypatch):
+    store, plan, tracks, models = setup
+    plan.commander_refill.backends = ["llm_router_gpt"]
+    plan.commander_refill.target_seeds_per_refill = 3
+    monkeypatch.setattr(
+        refiller, "build_research_memory",
+        lambda *args, **kwargs: {"dead_datasets_cooldown": [], "promising_to_iterate": [], "lessons": []},
+    )
+    brain, router = _fake_scout({})
+    bad = _proposal("broken", hypothesis="bad", expr="rank(")
+    router.call_json.side_effect = [
+        Mock(data={"seeds": [_proposal("seed1", hypothesis="h1"), bad]}, model="mock-scout"),
+        Mock(data={"seeds": [bad]}, model="mock-scout"),
+        Mock(data={"seeds": [bad]}, model="mock-scout"),
+    ]
+    instance = CommanderRefiller(
+        root, store, brain_factory=lambda **_: nullcontext(brain),
+        router_factory=lambda *_, **__: nullcontext(router),
+    )
+
+    result = instance.maybe_refill(plan, tracks, models, total_used=0, automatic_limit=3000, force=True)
+
+    assert result["status"] == "REPLENISHED"
+    assert result["added"] == 1 and result["attempts"] == 3
+    assert router.call_json.call_count == 3
+
+
+def test_pyramid_datasets_filters_inactive_regions_before_remote_reads():
+    brain = Mock()
+    brain.get_datasets.return_value = {"results": [{"id": "fresh_ds", "alphaCount": 1}]}
+    brain.get_datafields.return_value = {"results": [
+        {"dataset": {"id": "fresh_ds"}, "id": "signal", "type": "MATRIX", "alphaCount": 1},
+    ]}
+    targets = {
+        "active_regions": ["USA"],
+        "half_lit": [
+            {"region": "CHN", "category": "other", "delay": 1},
+            {"region": "DEU", "category": "analyst", "delay": 1},
+            {"region": "AMR", "category": "model", "delay": 1},
+            {"region": "APAC", "category": "model", "delay": 1},
+            {"region": "USA", "category": "model", "delay": 1},
+        ],
+        "high_multiplier_unlit": [
+            {"region": "DEU", "category": "analyst", "delay": 1},
+        ],
+    }
+
+    output = refiller._pyramid_datasets(brain, targets, set())
+
+    assert output[0]["region"] == "USA"
+    assert [call.kwargs["region"] for call in brain.get_datasets.call_args_list] == ["USA"]
+    assert [call.kwargs["region"] for call in brain.get_datafields.call_args_list] == ["USA"]
+
+
+def test_scout_allows_three_scope_hypotheses_and_rejects_duplicates(root, setup, monkeypatch):
+    store, plan, tracks, models = setup
+    plan.commander_refill.backends = ["llm_router_gpt"]
+    plan.commander_refill.target_seeds_per_refill = 5
+    monkeypatch.setattr(
+        refiller, "build_research_memory",
+        lambda *args, **kwargs: {"dead_datasets_cooldown": [], "promising_to_iterate": [], "lessons": []},
+    )
+    brain, router = _fake_scout({})
+    router.call_json.side_effect = [
+        Mock(data={"seeds": [
+            _proposal("fresh", hypothesis="h1", expr="rank(signal)"),
+            _proposal("fresh", hypothesis="h2", expr="reverse(rank(signal))"),
+            _proposal("fresh", hypothesis="h3", expr="reverse(reverse(rank(signal)))"),
+            _proposal("fresh", hypothesis="h4", expr="reverse(reverse(reverse(rank(signal))))"),
+            _proposal("fresh", hypothesis="h5", expr="rank(signal)"),
+        ]}, model="mock-scout"),
+        Mock(data={"seeds": []}, model="mock-scout"),
+        Mock(data={"seeds": []}, model="mock-scout"),
+    ]
+    instance = CommanderRefiller(
+        root, store, brain_factory=lambda **_: nullcontext(brain),
+        router_factory=lambda *_, **__: nullcontext(router),
+    )
+
+    result = instance.maybe_refill(plan, tracks, models, total_used=0, automatic_limit=3000, force=True)
+
+    assert result["added"] == 3 and result["attempts"] == 3
+    assert result["reject_reasons"]["scope_cap_reached"] == 1
+    assert result["reject_reasons"]["duplicate_expression"] == 1
+    assert router.call_json.call_count == 3
+
+
+def test_refill_failures_use_exponential_backoff_and_success_resets_it(root, setup, monkeypatch):
+    store, plan, tracks, models = setup
+    plan.commander_refill.backends = ["llm_router_gpt"]
+    store.set_runtime_status("RUNNING", confirm_captcha_resolved=True)
+    fixed_now = 1_800_000_000.0
+    monkeypatch.setattr(refiller.time, "time", lambda: fixed_now)
+    brain, _ = _fake_scout({})
+    brain.get_themes.side_effect = OSError("network unavailable")
+    instance = CommanderRefiller(
+        root, store, brain_factory=lambda **_: nullcontext(brain),
+        router_factory=Mock(side_effect=AssertionError("router should not be reached")),
+    )
+
+    for streak, delay in enumerate((30, 90, 270, 600), start=1):
+        result = instance.maybe_refill(
+            plan, tracks, models, total_used=0, automatic_limit=3000, force=True,
+        )
+        assert result["status"] == "FAILED"
+        status = instance.status_snapshot(store, plan)
+        assert status["fail_streak"] == streak
+        assert status["backoff_remaining_seconds"] == delay
+
+    skipped = instance.skip_reason(plan, total_used=0, automatic_limit=3000)
+    assert skipped == {"reason": "failure_backoff", "backoff_remaining_seconds": 600}
+
+    instance._scout = Mock(return_value={
+        "status": "REPLENISHED", "backend": "llm_router_gpt", "model": "mock",
+        "added": 1, "seed_ids": ["seed"], "rejected": 0, "attempts": 1, "reject_reasons": {},
+    })
+    assert instance.maybe_refill(
+        plan, tracks, models, total_used=0, automatic_limit=3000, force=True,
+    )["status"] == "REPLENISHED"
+    status = instance.status_snapshot(store, plan)
+    assert status["fail_streak"] == 0
+    assert status["backoff_remaining_seconds"] == 0
 
 
 def test_override_legacy_role_and_zero_valid_response(root, setup):
@@ -212,6 +402,9 @@ def test_override_legacy_role_and_zero_valid_response(root, setup):
     assert result == {"status": "FAILED", "errors": [{"backend": "llm_router_gpt",
                                                       "reason": "gpt_produced_zero_valid_seeds"}]}
     assert router.call_json.call_args.args[0] == "expand_variants"
+    empty_event = store.list_events(event_type="COMMANDER_REFILL_SCOUT_EMPTY")[0]["payload_json"]
+    assert empty_event["attempts"] == 3
+    assert empty_event["reject_reasons"]["ast_or_op_preflight"] == 3
     assert instance.status_snapshot(store, plan)["last_refill"] == result
     assert instance.status_snapshot(store, plan)["daily_count"] == 0
     assert store.list_events(event_type="COMMANDER_REFILL_FAILED")
@@ -343,6 +536,7 @@ def test_scout_sanitizes_null_optional_fields_and_extra_keys(root, setup):
 def test_scout_excludes_zero_alpha_pyramid_regions(root, setup):
     store, plan, tracks, models = setup
     plan.commander_refill.backends = ["llm_router_gpt"]
+    plan.commander_refill.target_seeds_per_refill = 1
     brain, router = _fake_scout({"seeds": [
         _proposal("chn_ds", track="pyramid") | {"region": "CHN", "universe": "TOP2000U"},
         _proposal("deu_ds", track="pyramid") | {"region": "DEU", "universe": "TOP500"},
@@ -421,6 +615,7 @@ def test_refiller_field_profiles_sort_tiers_and_include_cov_and_description():
 def test_scout_field_meta_preflight_rejects_unwrapped_vector(root, setup, monkeypatch):
     store, plan, tracks, models = setup
     plan.commander_refill.backends = ["llm_router_gpt"]
+    plan.commander_refill.target_seeds_per_refill = 1
     brain, router = _fake_scout({"seeds": [
         _proposal("fresh", expr="rank(vector_field)"),
         _proposal("fresh", expr="rank(vec_avg(vector_field))"),
