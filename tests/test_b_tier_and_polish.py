@@ -223,3 +223,21 @@ def test_interrupted_batch_marks_remote_stale_after_30_minutes(root, monkeypatch
     assert worker._unresolved_batches(None) == 0
     assert store.list_batches(limit=10, status="REMOTE_STALE")[0]["batch_id"] == "b_stale"
     assert store.list_events(event_type="INTERRUPTED_BATCH_STALE")
+
+
+def test_polish_seed_excludes_own_parent_from_mutual_corr(tmp_path):
+    brain = PyramidBrain()
+    runner, seed, store, _, _, _ = setup_pyramid(tmp_path, brain=brain, router=Router(["rank(signal)"]))
+    store.upsert_run(run_id="r_par", seed_id=seed["seed_id"], track="pyramid", objective="p", status="DONE",
+                     budget_total=100, budget_used=1, region="USA", universe="TOP3000", delay=1)
+    store.upsert_candidate(
+        alpha_id="B_PARENT", run_id="r_par", seed_id=seed["seed_id"], track="pyramid", tier="B",
+        region="USA", universe="TOP3000", delay=1, dataset_id="ds1", expression="rank(signal)",
+        settings_json={"region": "USA", "universe": "TOP3000", "delay": 1},
+        metrics_json={"sharpe": 1.8}, robustness_verdict="PASS", robustness_json={},
+        self_corr=0.1, mutual_corr=0.0, prod_corr=0.3, status="READY", description="parent",
+    )
+    seed["stop_criteria_json"]["polish_of"] = "B_PARENT"
+    out = run_pyramid(runner, seed, max_batches=3)
+    assert out["status"] == "DONE" and out["candidates"]
+    assert not any(ev["payload_json"].get("gate") == "mutual_corr" for ev in store.list_events(event_type="CANDIDATE_REJECTED"))

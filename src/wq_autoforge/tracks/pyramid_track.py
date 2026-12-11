@@ -401,9 +401,10 @@ class PyramidTrackRunner(RegularTrackRunner):
 
     def _mutual_corr(self, aid, settings, daily):
         peers = {}
+        polish_parent = (self.seed.get("stop_criteria_json") or {}).get("polish_of")
         for candidate in self.store.list_candidates(track=self.track, status="READY", limit=None):
             bid = candidate["alpha_id"]
-            if bid == aid or any(candidate[key] != settings[key] for key in ("region", "delay")):
+            if bid in {aid, polish_parent} or any(candidate[key] != settings[key] for key in ("region", "delay")):
                 continue
             if bid not in self.basket_pnl:
                 try:
