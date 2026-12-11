@@ -33,7 +33,7 @@ _CHALLENGE = re.compile(r"\b(?:persona|biometrics?|captcha|inquir(?:y|ies))\b", 
 _CHALLENGE_KEYS = {"challenge", "error", "errors", "code", "type", "detail", "status", "message"}
 _AUTH_LOCKS: dict[Path, RLock] = {}
 _AUTH_LOCKS_GUARD = Lock()
-_METADATA_LOCKS: dict[tuple, Lock] = {}
+_METADATA_LOCK_STRIPES = tuple(Lock() for _ in range(64))
 _METADATA_CACHE = TTLCache()
 _CACHE_MISS = object()
 
@@ -45,8 +45,7 @@ def _process_auth_lock(cache_path: Path) -> RLock:
 
 
 def _metadata_lock(key: tuple) -> Lock:
-    with _AUTH_LOCKS_GUARD:
-        return _METADATA_LOCKS.setdefault(key, Lock())
+    return _METADATA_LOCK_STRIPES[hash(key) % len(_METADATA_LOCK_STRIPES)]
 
 
 class BrainError(RuntimeError):
@@ -199,6 +198,9 @@ class BrainClient:
             raise ValueError("max_get_retries must be in [0, 4]")
         if type(result_workers) is not int or not 1 <= result_workers <= 4:
             raise ValueError("result_workers must be in [1, 4]")
+        if type(metadata_ttl_seconds) not in (int, float) or not math.isfinite(metadata_ttl_seconds) \
+                or metadata_ttl_seconds <= 0:
+            raise ValueError("metadata_ttl_seconds must be positive and finite")
         self.base_url = base_url.rstrip("/")
         self.session = session if session is not None else requests.Session()
         if session is None and os.name == "nt" and hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
@@ -214,6 +216,7 @@ class BrainClient:
         self.timeout = timeout
         self.max_get_retries = max_get_retries
         self.result_workers = result_workers
+        self.metadata_ttl_seconds = float(metadata_ttl_seconds)
         if metadata_cache is True:
             self._metadata_cache = _METADATA_CACHE
         elif metadata_cache is False:
@@ -399,7 +402,7 @@ class BrainClient:
             if cached is not _CACHE_MISS:
                 return deepcopy(cached)
             value = loader()
-            self._metadata_cache.set(key, deepcopy(value))
+            self._metadata_cache.set(key, deepcopy(value), ttl_seconds=self.metadata_ttl_seconds)
             return deepcopy(value)
 
     def get_themes(self):

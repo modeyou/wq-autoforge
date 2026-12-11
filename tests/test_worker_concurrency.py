@@ -1,10 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
 from threading import Barrier, Event, Lock
 from time import sleep
 from unittest.mock import Mock
 
+from wq_autoforge.config import load_tracks_config
 from wq_autoforge.engine.concurrency import SimulationGate
 from wq_autoforge.engine.worker import AutoforgeWorker
+from wq_autoforge.ops.genius_rank import ny_now
 from test_worker_and_daily_brief import root, seed
 
 
@@ -57,8 +60,10 @@ def test_background_refill_runs_while_seed_pipeline_stays_active(root, monkeypat
     active_release = Event()
     refill_started = Event()
     refill_release = Event()
+    cycle_calls = []
 
     def active_cycle(*, skip_unresolved_check=False, allow_refill=True):
+        cycle_calls.append(1)
         assert skip_unresolved_check is True
         assert allow_refill is False
         worker.store.claim_next_pending_seed(("theme",))
@@ -78,7 +83,26 @@ def test_background_refill_runs_while_seed_pipeline_stays_active(root, monkeypat
         assert active_started.wait(2)
         assert refill_started.wait(2)
         assert running.done() is False
+        assert len(cycle_calls) == 1
         worker.store.set_runtime_status("STOPPED")
         active_release.set()
         refill_release.set()
         running.result(timeout=3)
+
+
+def test_run_forever_does_not_dispatch_when_daily_budget_is_exhausted(root, monkeypatch):
+    worker = AutoforgeWorker(root, brain_factory=Mock(), notifier_factory=lambda _: Mock())
+    seed(worker.store, "budgeted")
+    plan_path = root / "config/plan.json"
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    plan["daily_sim_limit"] = load_tracks_config(root / "config/tracks.json").reserve_sim_buffer + 1
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    worker.store.increment_daily_sim_count(ny_now().date().isoformat(), 1)
+    run_cycle = Mock()
+    monkeypatch.setattr(worker, "_run_cycle", run_cycle)
+    sleeps = []
+    worker.sleep = lambda seconds: (sleeps.append(seconds), worker.store.set_runtime_status("STOPPED"))
+    worker.run_forever(2)
+    run_cycle.assert_not_called()
+    assert sleeps == [2]
+    assert len(worker.store.list_events(event_type="DAILY_BUDGET_EXHAUSTED")) == 1

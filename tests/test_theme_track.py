@@ -1,4 +1,6 @@
 from datetime import date, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,8 +10,10 @@ from wq_autoforge.brain.client import BrainHTTPError
 from wq_autoforge.brain.pnl_cache import LocalOSPoolCache
 from wq_autoforge.config import load_tracks_config
 from wq_autoforge.db.store import AutoforgeStore
+from wq_autoforge.engine.concurrency import SimulationGate
 from wq_autoforge.gates.correlation import pnl_to_daily_returns
 from wq_autoforge.ops.genius_rank import ny_now
+from wq_autoforge.tracks._common import RunInterrupted, _fingerprint
 from wq_autoforge.tracks.theme_track import ThemeTrackRunner
 from test_brain import auth, client, response
 
@@ -255,6 +259,49 @@ def test_execute_batch_hard_caps_multisim_at_ten_children(tmp_path):
     assert len(results) == 10
     assert len(brain.submissions[0][0]) == 10
     assert store.get_daily_sim_count(ny_now().date().isoformat()) == 10
+
+
+def test_interruption_while_waiting_for_sim_gate_leaves_no_reservation(tmp_path):
+    runner, seed, store, brain, _, _ = setup(tmp_path, brain=Brain(quick=False))
+    store.upsert_run(run_id="queued-run", track="theme", objective="queue test",
+                     status="RUNNING", budget_total=20)
+    runner.run_id = "queued-run"
+    runner.seed = seed
+    runner.sleep = lambda _: None
+    runner.batches, runner.max_batches = 0, 1
+    runner.full_explicit = False
+    runner.activity = {"run_id": "queued-run", "seed_id": "s", "track": "theme", "phase": "PROFILE"}
+    runner.sim_gate = SimulationGate(1)
+    runner.sim_gate.set_external_slots(1)
+    waiting = Event()
+    original_wait_ready = runner._wait_ready
+    calls = 0
+
+    def wait_ready():
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            waiting.set()
+        return original_wait_ready()
+
+    runner._wait_ready = wait_ready
+    settings = {"region": "USA", "universe": "TOP3000", "delay": 1}
+    expression = "rank(signal)"
+    submit = Mock(wraps=brain.submit_multi_simulation)
+    brain.submit_multi_simulation = submit
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(runner._execute_batch, "queued-run", "FULL", [expression], settings, "FULL")
+        assert waiting.wait(2)
+        store.update_seed_status("s", "STUCK", expected="RUNNING")
+        with pytest.raises(RunInterrupted):
+            future.result(timeout=2)
+    assert store.get_daily_sim_count(ny_now().date().isoformat()) == 0
+    assert store.get_run("queued-run")["budget_used"] == 0
+    assert store.list_batches("queued-run") == []
+    assert store.list_simulations("queued-run") == []
+    assert not store.has_fingerprint(_fingerprint(expression, settings, "FULL"))
+    assert runner.sim_gate.active == 0
+    submit.assert_not_called()
 
 
 @pytest.mark.parametrize("gate", ["FAIL", "PENDING"])

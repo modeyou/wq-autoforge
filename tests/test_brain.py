@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 from threading import Barrier, Event, Lock
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -18,6 +19,7 @@ from wq_autoforge.brain import client as brain
 from wq_autoforge.cache import TTLCache
 from wq_autoforge.filelock import file_lock
 from wq_autoforge.gates.correlation import ProdCorrCooldownError
+from wq_autoforge.ops.genius_rank import ny_now
 
 
 _ORIGIN = "https://wq-test.invalid"
@@ -287,6 +289,25 @@ def test_metadata_cache_is_shared_and_returns_isolated_copies(tmp_path):
     first.append({"name": "mutated"})
     assert probe.get_operators() == [{"name": "rank"}]
     assert [path for method, path, _ in probe.session.calls if path == "/operators"] == ["/operators"]
+
+
+def test_metadata_ttl_seconds_overrides_cache_default_and_lock_stripes_are_bounded(tmp_path):
+    now = [0.0]
+    cache = TTLCache(ttl_seconds=3600, clock=lambda: now[0])
+    loader = Mock(return_value={"name": "rank"})
+    probe = BrainClient(
+        tmp_path, session=Mock(), metadata_cache=cache,
+        metadata_ttl_seconds=5,
+    )
+    assert probe._metadata("test", loader) == {"name": "rank"}
+    assert probe._metadata("test", loader) == {"name": "rank"}
+    assert loader.call_count == 1
+    now[0] = 5.1
+    assert probe._metadata("test", loader) == {"name": "rank"}
+    assert loader.call_count == 2
+    assert len(brain._METADATA_LOCK_STRIPES) == 64
+    locks = {id(brain._metadata_lock((f"key-{index}",))) for index in range(512)}
+    assert len(locks) <= 64
 
 
 def test_concurrent_401_refreshes_shared_generation_once(tmp_path):

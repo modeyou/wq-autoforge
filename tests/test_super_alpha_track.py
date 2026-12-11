@@ -1,5 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 import math
+from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -8,6 +11,9 @@ from wq_autoforge.brain.client import BrainHTTPError
 from wq_autoforge.brain.pnl_cache import LocalOSPoolCache
 from wq_autoforge.config import load_tracks_config
 from wq_autoforge.db.store import AutoforgeStore
+from wq_autoforge.engine.concurrency import SimulationGate
+from wq_autoforge.ops.genius_rank import ny_now
+from wq_autoforge.tracks._common import RunInterrupted
 from wq_autoforge.tracks.super_alpha_track import SuperAlphaTrackRunner
 
 
@@ -172,6 +178,55 @@ def test_super_alpha_rejects_region_all(tmp_path):
     seed = _seed(store, region="ALL")
     with pytest.raises(ValueError, match="region=ALL"):
         runner.run_seed(seed, sleep_fn=lambda _: None)
+
+
+def test_super_interruption_while_waiting_for_sim_gate_leaves_no_reservation(tmp_path):
+    store = AutoforgeStore(tmp_path / "test.sqlite")
+    seed = _seed(store)
+    store.upsert_run(run_id="super-queued", seed_id="sa-1", track="super_alpha", objective="queue",
+                     status="RUNNING", budget_total=20)
+    runner = SuperAlphaTrackRunner(
+        store, FakeSuperBrain(), Mock(), load_tracks_config(), Mock(),
+        LocalOSPoolCache(tmp_path / "pnl"),
+    )
+    runner.run_id = "super-queued"
+    runner.seed = seed
+    runner.sleep = lambda _: None
+    runner.batches, runner.max_batches = 0, 1
+    runner.activity = {"run_id": "super-queued", "seed_id": "sa-1",
+                       "track": "super_alpha", "phase": "PROFILE"}
+    runner.scan_elapsed, runner.scan_started = 0.0, 0.0
+    runner.criteria = seed["stop_criteria_json"]
+    runner.sim_gate = SimulationGate(1)
+    runner.sim_gate.set_external_slots(1)
+    item = SimpleNamespace(
+        fingerprint="super-fingerprint", expression="SUPER-EXPR",
+        settings={"region": "EUR", "universe": "TOP2500", "delay": 1},
+        selection="1", combo="1",
+    )
+    waiting = Event()
+    original_wait_ready = runner._wait_ready
+    calls = 0
+
+    def wait_ready():
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            waiting.set()
+        return original_wait_ready()
+
+    runner._wait_ready = wait_ready
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(runner._simulate, item)
+        assert waiting.wait(2)
+        store.update_seed_status("sa-1", "STUCK", expected="RUNNING")
+        with pytest.raises(RunInterrupted):
+            future.result(timeout=2)
+    assert store.get_daily_sim_count(ny_now().date().isoformat()) == 0
+    assert store.get_run("super-queued")["budget_used"] == 0
+    assert store.list_batches("super-queued") == []
+    assert store.list_simulations("super-queued") == []
+    assert runner.sim_gate.active == 0
 
 
 def test_super_alpha_pool_below_min_emits_replenishment_ticket(tmp_path):

@@ -86,6 +86,12 @@ class AutoforgeWorker:
         except FeishuError as exc:
             self.store.log_event("FEISHU_FAILED", {"kind": "low_ammo", "error": str(exc)}, level="WARNING")
 
+    def _mark_budget_exhausted(self, day, count, limit):
+        marker = [day, limit]
+        if self.store.get_runtime_kv("budget_exhausted_marker") != marker:
+            self.store.set_runtime_kv("budget_exhausted_marker", marker)
+            self.store.log_event("DAILY_BUDGET_EXHAUSTED", {"ny_date": day, "count": count, "limit": limit})
+
     def _unresolved_batches(self, notifier):
         interrupted = self.store.list_batches(limit=None, status="INTERRUPTED")
         unknown = self.store.list_batches(limit=None, status="SUBMIT_UNKNOWN")
@@ -284,10 +290,7 @@ class AutoforgeWorker:
         snapshot = compute_budget_snapshot(tracks, plan, count, track_used)
         limit = snapshot["automatic_total_limit"]
         if count >= limit:
-            marker = [day, limit]
-            if self.store.get_runtime_kv("budget_exhausted_marker") != marker:
-                self.store.set_runtime_kv("budget_exhausted_marker", marker)
-                self.store.log_event("DAILY_BUDGET_EXHAUSTED", {"ny_date": day, "count": count, "limit": limit})
+            self._mark_budget_exhausted(day, count, limit)
             return {"status": "BUDGET_EXHAUSTED", "ny_date": day, "count": count, "limit": limit}
         if seed_id is None and allow_refill:
             try:
@@ -405,11 +408,17 @@ class AutoforgeWorker:
                     ThreadPoolExecutor(max_workers=1, thread_name_prefix="commander-refill") as refill_pool:
                 while self.store.get_runtime_status() != "STOPPED":
                     worker_failed = False
+                    idle_backoff = False
                     done = {f for f in active if f.done()}
                     for fut in done:
                         active.remove(fut)
                         try:
-                            fut.result()
+                            result = fut.result()
+                            if isinstance(result, dict) and result.get("status") in {
+                                "IDLE", "BUDGET_EXHAUSTED", "WAITING_REMOTE",
+                                "PAUSED", "PAUSED_CAPTCHA", "STOPPED",
+                            }:
+                                idle_backoff = True
                         except Exception as exc:
                             self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")
                             worker_failed = True
@@ -439,6 +448,9 @@ class AutoforgeWorker:
                     if worker_failed and not active:
                         self.sleep(min(poll_interval, 1.0))
                         continue
+                    if idle_backoff and not active:
+                        self.sleep(poll_interval)
+                        continue
                     tracks_cfg = load_tracks_config(self.config / "tracks.json")
                     plan = load_plan(self.config / "plan.json")
                     models = load_models_config(self.config / "models.json")
@@ -461,6 +473,9 @@ class AutoforgeWorker:
                     snapshot = compute_budget_snapshot(
                         tracks_cfg, plan, total_used, self.store.get_all_track_daily_sim_counts(day),
                     )
+                    budget_exhausted = snapshot["total_remaining"] == 0
+                    if budget_exhausted:
+                        self._mark_budget_exhausted(day, total_used, snapshot["automatic_total_limit"])
                     if refill_future is None and now_m >= refill_retry_at:
                         try:
                             skip = self.refiller.skip_reason(
@@ -492,16 +507,20 @@ class AutoforgeWorker:
                         })
                     elif unresolved == 0:
                         self.store.remove_worker_activity(_SCHEDULER_RUN_ID)
-                    while len(active) < max_workers and self.store.get_runtime_status() == "RUNNING":
-                        if not self.store.list_idea_seeds("PENDING", limit=1):
-                            break
+                    open_slots = max(0, max_workers - len(active))
+                    pending_count = (
+                        len(self.store.list_idea_seeds("PENDING", limit=open_slots))
+                        if open_slots else 0
+                    )
+                    dispatch_count = 0 if budget_exhausted else min(open_slots, pending_count)
+                    for _ in range(dispatch_count):
                         active.add(pool.submit(
                             self._run_cycle, skip_unresolved_check=True, allow_refill=False,
                         ))
                     if active:
                         wait(active, timeout=1.0, return_when=FIRST_COMPLETED)
                     else:
-                        self.sleep(min(poll_interval, 1.0))
+                        self.sleep(poll_interval if budget_exhausted else min(poll_interval, 1.0))
                 for fut in active:
                     try:
                         fut.result()

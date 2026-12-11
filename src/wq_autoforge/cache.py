@@ -30,9 +30,12 @@ class TTLCache:
             self._values.move_to_end(key)
             return value
 
-    def set(self, key, value) -> None:
+    def set(self, key, value, *, ttl_seconds: float | None = None) -> None:
+        ttl = self.ttl_seconds if ttl_seconds is None else float(ttl_seconds)
+        if ttl <= 0:
+            raise ValueError("ttl_seconds must be positive")
         with self._lock:
-            self._values[key] = (self._clock() + self.ttl_seconds, value)
+            self._values[key] = (self._clock() + ttl, value)
             self._values.move_to_end(key)
             while len(self._values) > self.max_entries:
                 self._values.popitem(last=False)

@@ -203,6 +203,14 @@ class RegularTrackRunner:
     def _simulation_slot(self):
         return self.sim_gate.slot(ready_check=self._wait_ready) if self.sim_gate is not None else nullcontext()
 
+    def _release_undelivered_batch(self, ny_date, batch_id, reason, *, http_status=None):
+        released = self.store.rollback_undelivered_batch(ny_date, batch_id)
+        payload = {"batch_id": batch_id, "reason": reason, "released": released}
+        if http_status is not None:
+            payload["http_status"] = http_status
+        self._event("UNDELIVERED_BATCH_RELEASED", payload, "WARNING")
+        return released
+
     def _call(self, role, instruction, payload):
         message = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         if len(message.encode("utf-8")) + len(instruction.encode("utf-8")) >= 6000:
@@ -244,20 +252,23 @@ class RegularTrackRunner:
         batch = dict(
             batch_id=batch_id, run_id=run_id, phase=phase, sim_mode=sim_mode, status="RESERVED",
             settings_json=jobs[0]["settings_json"])
-        count = self.store.reserve_simulations(ny_date, len(jobs), self.total_budget_limit(), jobs=jobs,
-                                               track=self.track, track_limit=self.track_budget_limit(), batch=batch)
-        if not count:
-            self._wait_ready()
-            raise BudgetExhausted()
-        self.batches += 1
-        jobs = jobs[:count]
-        # Record quota evidence even when a request has an ambiguous outcome.
-        self._event("SIMS_RESERVED", {"count": count, "ny_date": ny_date, "phase": phase})
-        self._activity(batch_id=batch_id, phase=phase, location=None)
+        reserved = False
         sent = False
         location = None
         try:
             with self._simulation_slot():
+                self._wait_ready()
+                count = self.store.reserve_simulations(
+                    ny_date, len(jobs), self.total_budget_limit(), jobs=jobs,
+                    track=self.track, track_limit=self.track_budget_limit(), batch=batch,
+                )
+                if not count:
+                    raise BudgetExhausted()
+                reserved = True
+                self.batches += 1
+                jobs = jobs[:count]
+                self._event("SIMS_RESERVED", {"count": count, "ny_date": ny_date, "phase": phase})
+                self._activity(batch_id=batch_id, phase=phase, location=None)
                 mode = sim_mode if sim_mode == "QUICK" or self.full_explicit else None
                 self._wait_ready()
                 sent = True
@@ -320,21 +331,32 @@ class RegularTrackRunner:
                 if alpha_id and status not in _FAILURE:
                     results.append((job["expression"], job_settings, {**alpha, "id": alpha_id}, checks))
             self.store.update_batch(batch_id, "COMPLETE")
-        except (CaptchaRequiredError, RunInterrupted):
-            self.store.update_batch(batch_id, "INTERRUPTED" if location else "SUBMIT_UNKNOWN" if sent else "NOT_SENT")
+        except (CaptchaRequiredError, RunInterrupted) as exc:
+            if reserved and not sent and location is None:
+                self._release_undelivered_batch(ny_date, batch_id, type(exc).__name__)
+            elif reserved:
+                self.store.update_batch(
+                    batch_id, "INTERRUPTED" if location else "SUBMIT_UNKNOWN",
+                )
             raise
         except BrainHTTPError as exc:
-            if location is None and 400 <= exc.status_code < 500:
-                released = self.store.rollback_undelivered_batch(ny_date, batch_id)
-                self._event("UNDELIVERED_BATCH_RELEASED", {
-                    "batch_id": batch_id, "http_status": exc.status_code, "released": released,
-                }, "WARNING")
-            else:
+            if reserved and location is None and 400 <= exc.status_code < 500:
+                self._release_undelivered_batch(
+                    ny_date, batch_id, type(exc).__name__, http_status=exc.status_code,
+                )
+            elif reserved:
                 self.store.update_batch(batch_id, "INTERRUPTED" if location else
                                         "SUBMIT_UNKNOWN" if sent else "NOT_SENT")
             raise
-        except Exception:
-            self.store.update_batch(batch_id, "INTERRUPTED" if location else "SUBMIT_UNKNOWN" if sent else "NOT_SENT")
+        except BudgetExhausted:
+            raise
+        except Exception as exc:
+            if reserved and not sent and location is None:
+                self._release_undelivered_batch(ny_date, batch_id, type(exc).__name__)
+            elif reserved:
+                self.store.update_batch(
+                    batch_id, "INTERRUPTED" if location else "SUBMIT_UNKNOWN",
+                )
             raise
         finally:
             self._activity(batch_id=None, location=None)

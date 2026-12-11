@@ -163,16 +163,19 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
                      settings_json=item.settings)
         job = dict(run_id=self.run_id, batch_id=batch_id, fingerprint=fp, expression=item.expression,
                    settings_json=item.settings, sim_type="SUPER", status="RESERVED")
-        if not self.store.reserve_simulations(day, 1, self.total_budget_limit(), batch=batch, jobs=[job],
-                                              track=self.track, track_limit=self.track_budget_limit()):
-            self._wait_ready()
-            raise BudgetExhausted()
-        self.batches += 1
-        self._event("SIMS_RESERVED", {"count": 1, "ny_date": day, "phase": "SUPER"})
-        self._activity(batch_id=batch_id, phase="SUPER", location=None)
-        location, uncertain = None, False
+        location, uncertain, reserved = None, False, False
         try:
             with self._simulation_slot():
+                self._wait_ready()
+                if not self.store.reserve_simulations(
+                    day, 1, self.total_budget_limit(), batch=batch, jobs=[job],
+                    track=self.track, track_limit=self.track_budget_limit(),
+                ):
+                    raise BudgetExhausted()
+                reserved = True
+                self.batches += 1
+                self._event("SIMS_RESERVED", {"count": 1, "ny_date": day, "phase": "SUPER"})
+                self._activity(batch_id=batch_id, phase="SUPER", location=None)
                 for attempt in range(4):
                     self._wait_ready()
                     uncertain = True
@@ -209,14 +212,17 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
                     self._wait(wait)
                     remaining -= max(wait, time.monotonic() - started)
                 raise BrainError("BRAIN SUPER simulation polling timed out")
+        except BudgetExhausted:
+            raise
         except Exception as exc:
             status = ("INTERRUPTED" if location else "SUBMIT_UNKNOWN" if uncertain else
                       "NOT_SENT" if isinstance(exc, (RunInterrupted, CaptchaRequiredError)) else "ERROR")
-            self.store.update_batch(batch_id, status)
-            # Known unsent requests can be retried after the seed is requeued.
-            if not location and not uncertain:
-                self.store.finish_simulation(fp, {"status": "CANCELLED" if status == "NOT_SENT" or
-                                                 getattr(exc, "status_code", None) == 429 else status})
+            if reserved and not location and not uncertain:
+                self._release_undelivered_batch(
+                    day, batch_id, type(exc).__name__, http_status=getattr(exc, "status_code", None),
+                )
+            elif reserved:
+                self.store.update_batch(batch_id, status)
             raise
         finally:
             self._activity(batch_id=None, location=None)
