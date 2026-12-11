@@ -174,7 +174,7 @@ class CommanderRefillConfig(Config):
     min_pending_total: Annotated[int, Field(ge=0, le=50)] = 3
     cooldown_minutes: Annotated[int, Field(ge=5, le=1440)] = 60
     max_daily_refills: Annotated[int, Field(ge=1)] = 8
-    target_seeds_per_refill: Annotated[int, Field(ge=2, le=30)] = 12
+    target_seeds_per_refill: Annotated[int, Field(ge=2)] = 12
     backends: Annotated[list[RefillBackend], Field(min_length=1)] = Field(
         default_factory=lambda: list(REFILL_BACKENDS)
     )

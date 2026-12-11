@@ -55,8 +55,11 @@ def test_guardrails_lock_and_ny_daily_reset(root, setup, monkeypatch):
     instance = CommanderRefiller(root, store, subprocess_runner=runner)
     assert plan.commander_refill == CommanderRefillConfig()
     assert CommanderRefillConfig(max_daily_refills=100).max_daily_refills == 100
+    assert CommanderRefillConfig(target_seeds_per_refill=100).target_seeds_per_refill == 100
     with pytest.raises(ValidationError):
         CommanderRefillConfig(max_daily_refills=0)
+    with pytest.raises(ValidationError):
+        CommanderRefillConfig(target_seeds_per_refill=1)
     with pytest.raises(ValidationError, match="must not repeat"):
         CommanderRefillConfig(backends=["antigravity_gemini"] * 2)
     with pytest.raises(ValueError, match="Invalid commander"):
