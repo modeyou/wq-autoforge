@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from wq_autoforge.brain.client import CaptchaRequiredError
+from wq_autoforge.brain.client import BrainHTTPError, CaptchaRequiredError
 from wq_autoforge.cli import main
 from wq_autoforge.config import CommanderRefillConfig, load_models_config, load_plan, load_tracks_config
 from wq_autoforge.db.store import AutoforgeStore
@@ -353,3 +353,35 @@ def test_antigravity_conversation_rotates_after_two_days(root, setup, monkeypatc
     res = _run(instance, setup)
     assert res["status"] == "TRIGGERED" and res["reused"] is False and res["conversation_id"] == new_id
     assert [c.args[0][1] for c in runner.call_args_list] == ["get-conversation-metadata", "new-conversation"]
+
+
+def test_theme_datasets_respects_brain_50_limit_and_paginates():
+    calls = []
+    brain = Mock()
+
+    def fake_get_datafields(**kwargs):
+        calls.append(kwargs)
+        assert kwargs["limit"] <= 50
+        if kwargs["offset"] == 0:
+            return {"results": [
+                {"dataset": {"id": f"ds_{i % 5}"}, "id": f"f_{i}", "type": "MATRIX", "alphaCount": i}
+                for i in range(50)
+            ]}
+        return {"results": [
+            {"dataset": {"id": "ds_page2"}, "id": "f_p2", "type": "MATRIX", "alphaCount": 0}
+        ]}
+
+    brain.get_datafields.side_effect = fake_get_datafields
+    out = refiller._theme_datasets(brain, [{"id": "t1", "name": "USA/D1 TOP1000 Theme"}], set())
+    assert [c["offset"] for c in calls] == [0, 50]
+    assert any(row["dataset_id"] == "ds_page2" for row in out)
+
+
+def test_refill_logs_brain_http_status_code(root, setup):
+    store, plan, *_ = setup
+    plan.commander_refill.backends = ["llm_router_gpt"]
+    brain = Mock()
+    brain.get_themes.side_effect = BrainHTTPError("GET", 400, None)
+    instance = CommanderRefiller(root, store, brain_factory=lambda **_: nullcontext(brain))
+    res = _run(instance, setup, force=True)
+    assert res == {"status": "FAILED", "errors": [{"backend": "llm_router_gpt", "reason": "BrainHTTPError:400"}]}

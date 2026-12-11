@@ -14,7 +14,7 @@ from typing import Annotated
 
 from pydantic import Field, StringConstraints, ValidationError
 
-from ..brain.client import BrainClient, CaptchaReadGuard, CaptchaRequiredError
+from ..brain.client import BrainClient, BrainHTTPError, CaptchaReadGuard, CaptchaRequiredError
 from ..config import Config, REFILL_BACKENDS
 from ..filelock import file_lock
 from ..gates.ast_corrector import correct_expression
@@ -130,12 +130,18 @@ def _theme_datasets(brain, themes, dead):
     datasets = []
     for (region, universe), theme_ids in scopes.items():
         groups = defaultdict(list)
-        for row in _rows(brain.get_datafields(region=region, universe=universe, delay=1, theme=True, limit=80),
-                         "results"):
-            dataset = row.get("dataset")
-            dataset_id = dataset.get("id") if isinstance(dataset, dict) else dataset
-            if isinstance(dataset_id, str) and dataset_id and (region, dataset_id) not in dead:
-                groups[dataset_id].append(row)
+        for offset in (0, 50):
+            page = _rows(
+                brain.get_datafields(region=region, universe=universe, delay=1, theme=True, limit=50, offset=offset),
+                "results",
+            )
+            for row in page:
+                dataset = row.get("dataset")
+                dataset_id = dataset.get("id") if isinstance(dataset, dict) else dataset
+                if isinstance(dataset_id, str) and dataset_id and (region, dataset_id) not in dead:
+                    groups[dataset_id].append(row)
+            if len(page) < 50:
+                break
         for dataset_id, rows in groups.items():
             if fields := _fields(rows):
                 datasets.append({"region": region, "universe": universe, "delay": 1, "dataset_id": dataset_id,
@@ -261,8 +267,13 @@ class CommanderRefiller:
                 raise
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 # Provider and subprocess diagnostics may contain credentials or request data.
-                error = {"backend": backend, "reason": str(exc) if isinstance(exc, _RefillBackendError)
-                         else type(exc).__name__}
+                if isinstance(exc, _RefillBackendError):
+                    reason = str(exc)
+                elif isinstance(exc, BrainHTTPError):
+                    reason = f"BrainHTTPError:{exc.status_code}"
+                else:
+                    reason = type(exc).__name__
+                error = {"backend": backend, "reason": reason}
                 errors.append(error)
                 self.store.log_event("COMMANDER_REFILL_FALLBACK", {**error, "plan_version": plan.version},
                                      level="WARNING")
