@@ -91,6 +91,26 @@ class ControlService:
             for c in (scout_role.candidates if scout_role else ())
         ]
         refill_status = {**CommanderRefiller.status_snapshot(self.store, plan), "available_scout_models": scout_models}
+        waiting_rows = (self.store.list_batches(limit=50, status="INTERRUPTED")
+                        + self.store.list_batches(limit=50, status="SUBMIT_UNKNOWN"))
+        shelved_rows = (self.store.list_batches(limit=50, status="SHELVED")
+                        + self.store.list_batches(limit=50, status="REMOTE_STALE"))
+        now_ts = datetime.now(timezone.utc).timestamp()
+
+        def _batch_brief(row):
+            run = self.store.get_run(row["run_id"])
+            seed = self.store.get_idea_seed(run["seed_id"]) if run and run.get("seed_id") else None
+            age = max(0, round(now_ts - datetime.fromisoformat(row["updated_at"]).timestamp()))
+            return {
+                "batch_id": row["batch_id"], "status": row["status"], "phase": row["phase"],
+                "sim_mode": row.get("sim_mode"), "expression_count": row.get("expression_count"),
+                "updated_at": row["updated_at"], "age_seconds": age,
+                "track": (seed or run or {}).get("track"), "region": (seed or run or {}).get("region"),
+                "dataset_id": (seed or {}).get("dataset_id"), "seed_id": (seed or {}).get("seed_id"),
+            }
+
+        waiting_batches = [_batch_brief(r) for r in waiting_rows]
+        shelved_batches = [_batch_brief(r) for r in shelved_rows]
         return {"status": self.store.get_runtime_status(), "worker_heartbeat": self.store.get_runtime_kv("worker_heartbeat"),
                 "worker_activity": activity, "ny_date": day,
                 "daily_sim_count": budget["total_used"], "daily_sim_limit": budget["effective_daily_limit"],
@@ -102,6 +122,8 @@ class ControlService:
                 "latest_diversity_review": self.store.latest_diversity_review(),
                 "replenishment_tickets": replenishment_tickets(self.store),
                 "commander_refill_status": refill_status,
+                "waiting_batches": waiting_batches,
+                "shelved_batches": shelved_batches,
                 "track_weights": plan.track_weights, "prod_corr_cooldown_remaining": cooldown.remaining(),
                 "seed_counts": counts["seeds"], "candidate_counts": counts["candidates"],
                 "latest_plan": plan.model_dump(mode="json")}
@@ -131,6 +153,67 @@ class ControlService:
         self.store.set_runtime_status(change.status, confirm_captcha_resolved=change.confirm_captcha_resolved)
         self.store.log_event("WORKER_CONTROL", {"status": change.status})
         return {"status": change.status}
+
+    def shelve_waiting_batches(self) -> dict:
+        waiting = (self.store.list_batches(limit=None, status="INTERRUPTED")
+                   + self.store.list_batches(limit=None, status="SUBMIT_UNKNOWN"))
+        shelved_ids = []
+        for batch in waiting:
+            self.store.update_batch(batch["batch_id"], "SHELVED")
+            shelved_ids.append(batch["batch_id"])
+        act = self.store.get_runtime_kv("worker_activity")
+        if isinstance(act, dict) and act.get("phase") == "WAITING_REMOTE":
+            self.store.set_runtime_kv("worker_activity", None)
+        self.store.set_runtime_kv("waiting_remote_alert_batches", None)
+        if shelved_ids:
+            self.store.log_event("WAITING_BATCHES_SHELVED", {"count": len(shelved_ids), "batch_ids": shelved_ids})
+        return {"shelved": len(shelved_ids), "batch_ids": shelved_ids}
+
+    def retry_shelved_batches(self) -> dict:
+        from ..engine.worker import AutoforgeWorker
+        shelved = (self.store.list_batches(limit=None, status="SHELVED")
+                   + self.store.list_batches(limit=None, status="REMOTE_STALE"))
+        recovered_batches, requeued_seeds, still_running = [], [], []
+        worker = AutoforgeWorker(self.root, store=self.store, brain_factory=self.brain_factory,
+                                 notifier_factory=self.notifier_factory)
+        with self.read_brain() as brain:
+            for batch in shelved:
+                bid = batch["batch_id"]
+                status = None
+                if batch.get("location"):
+                    try:
+                        progress = brain.check_simulation(batch["location"])
+                        status = progress.get("status")
+                    except Exception:
+                        status = "CHECK_FAILED"
+                if status == "COMPLETE":
+                    if batch["phase"] != "SUPER" and batch.get("sim_mode", "FULL") == "FULL":
+                        worker._recover_completed_full_batch(brain, batch)
+                    self.store.update_batch(bid, "REMOTE_COMPLETE")
+                    recovered_batches.append(bid)
+                    continue
+                if status in {"IN_PROGRESS", "PENDING"}:
+                    still_running.append(bid)
+                    continue
+                run = self.store.get_run(batch["run_id"])
+                seed_id = run.get("seed_id") if run else None
+                if seed_id and seed_id not in requeued_seeds:
+                    seed = self.store.get_idea_seed(seed_id)
+                    if seed and seed["status"] == "STUCK":
+                        with self.store._connection() as db:
+                            db.execute(
+                                "UPDATE simulations SET status='CANCELLED' WHERE batch_id=? AND status='RESERVED' AND alpha_id IS NULL",
+                                (bid,),
+                            )
+                        self.store.update_seed_status(seed_id, "PENDING", expected="STUCK")
+                        requeued_seeds.append(seed_id)
+                self.store.update_batch(bid, "RETRIED")
+        self.store.log_event("SHELVED_BATCHES_REVIEWED", {
+            "recovered": len(recovered_batches), "requeued_seeds": len(requeued_seeds),
+            "still_running": len(still_running),
+        })
+        return {"recovered": len(recovered_batches), "requeued_seeds": len(requeued_seeds),
+                "still_running": len(still_running)}
 
     def update_plan(self, change: PlanPatch, *, source):
         path = self.config / "plan.json"

@@ -241,3 +241,51 @@ def test_polish_seed_excludes_own_parent_from_mutual_corr(tmp_path):
     out = run_pyramid(runner, seed, max_batches=3)
     assert out["status"] == "DONE" and out["candidates"]
     assert not any(ev["payload_json"].get("gate") == "mutual_corr" for ev in store.list_events(event_type="CANDIDATE_REJECTED"))
+
+
+def test_waiting_remote_10m_feishu_alert_and_shelve_retry_endpoints(root):
+    from datetime import datetime, timedelta, timezone
+    from wq_autoforge.db.store import AutoforgeStore
+    from wq_autoforge.engine.worker import AutoforgeWorker
+
+    store = AutoforgeStore(root / "data" / "autoforge.sqlite")
+    store.upsert_idea_seed(
+        seed_id="s_wait", track="pyramid", priority=80, status="STUCK", region="CHN", universe="TOP2000U", delay=1,
+        dataset_id="analyst45", hypothesis="h", prototype_expressions_json=["rank(x)"],
+        stop_criteria_json={}, created_by="test",
+    )
+    store.upsert_run(run_id="r_wait", seed_id="s_wait", track="pyramid", objective="h", status="INTERRUPTED",
+                     budget_total=100, budget_used=1, region="CHN", universe="TOP2000U", delay=1)
+    store.upsert_batch(batch_id="b_wait", run_id="r_wait", phase="QUICK", sim_mode="QUICK",
+                       location="/simulations/wait15", status="INTERRUPTED", expression_count=4,
+                       settings_json={"region": "CHN", "universe": "TOP2000U", "delay": 1})
+    old_12m = (datetime.now(timezone.utc) - timedelta(minutes=12)).isoformat()
+    with store._connection() as db:
+        db.execute("UPDATE batches SET updated_at=? WHERE batch_id='b_wait'", (old_12m,))
+
+    brain = Mock()
+    brain.check_simulation.return_value = {"status": "IN_PROGRESS", "progress": 0.15, "retry_after": 5.0}
+    notifier = Mock()
+    worker = AutoforgeWorker(root, store=store, brain_factory=lambda **_: nullcontext(brain),
+                             notifier_factory=lambda _: notifier)
+    # First check after 12m sends 1 Feishu alert; second check dedups.
+    assert worker._unresolved_batches(notifier) == 1
+    assert worker._unresolved_batches(notifier) == 1
+    assert notifier.send_card.call_count == 1
+    assert store.list_events(event_type="WAITING_REMOTE_ALERT")
+
+    # Shelve via Web API unblocks immediately and saves batch in shelved_batches.
+    svc = ControlService(root, brain_factory=lambda **_: nullcontext(brain), notifier_factory=lambda _: None)
+    with TestClient(create_app(root, service=svc)) as client:
+        ov = client.get("/api/overview").json()
+        assert len(ov["waiting_batches"]) == 1 and ov["waiting_batches"][0]["age_seconds"] >= 600
+        res = client.post("/api/control/shelve-waiting", json={})
+        assert res.status_code == 200 and res.json()["shelved"] == 1
+        ov2 = client.get("/api/overview").json()
+        assert ov2["waiting_batches"] == [] and len(ov2["shelved_batches"]) == 1
+
+        # Later retry when remote is gone/failed re-queues parent STUCK seed to PENDING.
+        brain.check_simulation.return_value = {"status": "ERROR"}
+        res2 = client.post("/api/control/retry-shelved", json={})
+        assert res2.status_code == 200 and res2.json()["requeued_seeds"] == 1
+        assert store.get_idea_seed("s_wait")["status"] == "PENDING"

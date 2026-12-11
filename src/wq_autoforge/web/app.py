@@ -94,6 +94,14 @@ def create_app(root_dir=Path("."), *, service=None):
     def refill(req: RefillRequest):
         return svc.trigger_refill(backend=req.backend, force=req.force)
 
+    @app.post("/api/control/shelve-waiting")
+    def shelve_waiting():
+        return svc.shelve_waiting_batches()
+
+    @app.post("/api/control/retry-shelved")
+    def retry_shelved():
+        return svc.retry_shelved_batches()
+
     @app.get("/api/seeds")
     def seeds(status: str | None = None, track: str | None = None, limit: int = Query(100, ge=1, le=500)):
         return db.list_idea_seeds(status, track, limit)

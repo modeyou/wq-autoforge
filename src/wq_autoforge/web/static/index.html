@@ -25,7 +25,7 @@
 <button data-status="PAUSED">Ⅱ 暂停</button><button class="primary" data-status="RUNNING">▶ 恢复</button><button class="danger" data-status="STOPPED">■ 停止</button>
 </div></div><div class="metrics">
 <div class="metric"><small>纽约日配额</small><div class="value mono" id="quota">—</div><progress id="quota-bar" aria-label="每日配额使用" max="5000" value="0"></progress><div class="meta" id="quota-note"></div></div>
-<div class="metric"><small>活跃种子 / 批次</small><div class="value" id="activity">—</div><div class="meta mono" id="activity-id"></div><div class="meta" id="heartbeat"></div></div>
+<div class="metric"><small>活跃种子 / 批次</small><div class="value" id="activity">—</div><div class="meta mono" id="activity-id"></div><div class="meta" id="waiting-note"></div><div class="actions" id="waiting-actions" style="margin-top:8px"></div><div class="meta" id="heartbeat"></div></div>
 <div class="metric"><small>ProdCorr 冷却</small><div class="value mono" id="cooldown">—</div><div class="meta" id="counts"></div></div>
 </div></div>
 <div class="section"><div class="section-title"><h3>自动补弹（路线 B）</h3>
@@ -161,8 +161,16 @@ function overview(o) {
   const tickets=o.replenishment_tickets||[];
   $('replenishment').textContent=tickets.length?'SuperAlpha 补池工单：'+tickets.map(t=>t.region+'/D'+t.delay+'('+t.pool_size+'/'+t.preferred_pool_size+','+t.reason+')').join(' · '):'';
   const a=o.worker_activity;
+  const waitingList=Array.isArray(o.waiting_batches)?o.waiting_batches:[];
+  const shelvedList=Array.isArray(o.shelved_batches)?o.shelved_batches:[];
+  const fmtDur=s=>{const n=Math.max(0,Math.floor(s||0));const m=Math.floor(n/60),sec=n%60;return m>0?(m+' 分 '+sec+' 秒'):(sec+' 秒');};
   $('activity').textContent=a ? (phaseNames[a.phase] || a.phase || '运行中') : '空闲';
-  if(a){
+  if(a && a.phase==='WAITING_REMOTE'){
+    const maxAge=waitingList.length?Math.max(...waitingList.map(b=>b.age_seconds||0)):(a.waiting_seconds||0);
+    const scopes=waitingList.slice(0,4).map(b=>[b.region,b.dataset_id||b.track,b.phase].filter(Boolean).join('/')).join(' · ');
+    $('activity-id').textContent='已卡住 '+fmtDur(maxAge)+' / 30 分钟自动放行 · 共 '+(waitingList.length||a.unresolved_batches||0)+' 批'+(scopes?(' — '+scopes):'');
+    $('activity-id').title=waitingList.map(b=>b.batch_id+' ('+b.age_seconds+'s)').join('\n');
+  } else if(a){
     const target=[trackNames[a.track]||a.track,a.region,a.universe,a.dataset_id||'POOL'].filter(Boolean).join(' · ')+(a.pyramid_key?' ['+a.pyramid_key+']':'');
     const simId=a.location?a.location.split('/').filter(Boolean).pop():'';
     const tech=['种子 '+String(a.seed_id||'').slice(0,8),a.batch_id?'批次 '+String(a.batch_id).slice(0,8):'',simId?'BRAIN #'+simId:''].filter(Boolean).join(' · ');
@@ -170,6 +178,21 @@ function overview(o) {
     $('activity-id').title=[a.seed_id,a.batch_id,a.location].filter(Boolean).join(' / ');
   } else {
     $('activity-id').textContent=''; $('activity-id').title='';
+  }
+  const wNote=$('waiting-note'), wAct=$('waiting-actions');
+  wNote.textContent=shelvedList.length?('已存搁置批次：'+shelvedList.length+' 批（'+shelvedList.slice(0,3).map(b=>[b.region,b.dataset_id||b.track].filter(Boolean).join('/')).join('、')+(shelvedList.length>3?' 等':'')+'）'):'';
+  wAct.replaceChildren();
+  if(waitingList.length){
+    wAct.append(action('⏭ 搁置卡住批次并继续其他',async()=>{
+      const r=await api('control/shelve-waiting',{});await load();
+      message('已搁置 '+r.shelved+' 个卡住批次，Worker 将立即继续跑其他种子');
+    },'primary','把当前卡住的远端批次存起来以后再试，立刻放行其他排队种子'));
+  }
+  if(shelvedList.length){
+    wAct.append(action('↻ 复查/重跑搁置批次 ('+shelvedList.length+')',async()=>{
+      const r=await api('control/retry-shelved',{});await load();
+      message('搁置复查完成：捞回已完成 '+r.recovered+' 批 · 重新入队 '+r.requeued_seeds+' 个种子 · 仍在远端跑 '+r.still_running+' 批');
+    },'','检查搁置批次在 BRAIN 是否已跑完（若已完则捞回结果，否则将原种子放回排队重试）'));
   }
   $('heartbeat').textContent='心跳 '+when(o.worker_heartbeat);
   $('cooldown').textContent=Math.ceil(o.prod_corr_cooldown_remaining)+' s';

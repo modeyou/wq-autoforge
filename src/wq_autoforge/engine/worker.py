@@ -126,7 +126,34 @@ class AutoforgeWorker:
                             interrupted.remove(batch)
         except CaptchaRequiredError:
             pause_for_captcha(self.store, notifier)
-        return len(interrupted) + len(unknown)
+        remaining = interrupted + unknown
+        if remaining:
+            oldest = min(remaining, key=lambda b: datetime.fromisoformat(b["updated_at"]).timestamp())
+            oldest_ts = datetime.fromisoformat(oldest["updated_at"]).timestamp()
+            waiting_s = max(0.0, time.time() - oldest_ts)
+            if waiting_s >= 600:
+                alert_key = sorted(b["batch_id"] for b in remaining)
+                if self.store.get_runtime_kv("waiting_remote_alert_batches") != alert_key:
+                    self.store.set_runtime_kv("waiting_remote_alert_batches", alert_key)
+                    self.store.log_event(
+                        "WAITING_REMOTE_ALERT",
+                        {"unresolved_batches": len(remaining), "waiting_seconds": round(waiting_s, 1),
+                         "batch_ids": alert_key},
+                        level="WARNING",
+                    )
+                    if notifier is not None:
+                        try:
+                            mins = int(waiting_s // 60)
+                            notifier.send_card(
+                                "远端批次卡顿提醒 (>10分钟)",
+                                f"当前有 {len(remaining)} 个远端批次已等待 {mins} 分钟（30 分钟将自动搁置放行）。"
+                                f"可在 Web 指挥舱点击「搁置卡住批次并继续其他」，卡住批次会保留供以后再试。",
+                                "orange",
+                            )
+                        except FeishuError as exc:
+                            self.store.log_event("FEISHU_FAILED", {"kind": "waiting_remote", "error": str(exc)},
+                                                 level="WARNING")
+        return len(remaining)
 
     def _recover_completed_full_batch(self, brain, batch):
         location = batch.get("location")
@@ -206,7 +233,17 @@ class AutoforgeWorker:
             return {"status": self.store.get_runtime_status()}
         # This worker runs one active batch at a time; preserve a slot for work already sent.
         if unresolved:
-            self.store.set_runtime_kv("worker_activity", {"phase": "WAITING_REMOTE", "unresolved_batches": unresolved})
+            waiting = (self.store.list_batches(limit=None, status="INTERRUPTED")
+                       + self.store.list_batches(limit=None, status="SUBMIT_UNKNOWN"))
+            oldest_iso = min((b["updated_at"] for b in waiting), default=datetime.now(timezone.utc).isoformat())
+            waiting_s = max(0.0, time.time() - datetime.fromisoformat(oldest_iso).timestamp())
+            self.store.set_runtime_kv("worker_activity", {
+                "phase": "WAITING_REMOTE",
+                "unresolved_batches": unresolved,
+                "waiting_since": oldest_iso,
+                "waiting_seconds": round(waiting_s),
+                "stale_timeout_seconds": 1800,
+            })
             return {"status": "WAITING_REMOTE", "unresolved_batches": unresolved}
         day = ny_now().date().isoformat()
         count = self.store.get_daily_sim_count(day)
