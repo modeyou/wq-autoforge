@@ -219,19 +219,22 @@ class RegularTrackRunner:
             return []
         self._wait_ready()
         batch_id = uuid4().hex
+        per_settings = settings if isinstance(settings, list) else [settings] * len(exprs)
+        if len(per_settings) != len(exprs):
+            raise ValueError("Per-job settings length must match expressions length")
         unique = {}
-        for expr in exprs:
-            fp = _fingerprint(expr, settings, sim_mode)
+        for expr, job_settings in zip(exprs, per_settings):
+            fp = _fingerprint(expr, job_settings, sim_mode)
             if not self.store.has_fingerprint(fp):
                 unique.setdefault(fp, dict(run_id=run_id, batch_id=batch_id, fingerprint=fp,
-                                           expression=expr, settings_json=settings, status="RESERVED"))
+                                           expression=expr, settings_json=job_settings, status="RESERVED"))
         if not unique:
             return []
         jobs = list(unique.values())
         ny_date = ny_now().date().isoformat()
         batch = dict(
             batch_id=batch_id, run_id=run_id, phase=phase, sim_mode=sim_mode, status="RESERVED",
-            settings_json=settings)
+            settings_json=jobs[0]["settings_json"])
         count = self.store.reserve_simulations(ny_date, len(jobs), self.total_budget_limit(), jobs=jobs,
                                                track=self.track, track_limit=self.track_budget_limit(), batch=batch)
         if not count:
@@ -248,7 +251,10 @@ class RegularTrackRunner:
             mode = sim_mode if sim_mode == "QUICK" or self.full_explicit else None
             self._wait_ready()
             sent = True
-            location = self.brain.submit_multi_simulation([j["expression"] for j in jobs], settings, simulation_mode=mode)
+            job_settings_list = [j["settings_json"] for j in jobs]
+            uniform = all(s == job_settings_list[0] for s in job_settings_list)
+            submit_settings = job_settings_list[0] if uniform else job_settings_list
+            location = self.brain.submit_multi_simulation([j["expression"] for j in jobs], submit_settings, simulation_mode=mode)
             self.store.update_batch(batch_id, "RUNNING", location=location)
             self._activity(location=location)
             remaining = 1800.0
@@ -279,7 +285,8 @@ class RegularTrackRunner:
                 status = (child.get("simulation") or {}).get("status")
                 alpha_id = alpha.get("id") or (child.get("simulation") or {}).get("alpha")
                 actual_expr = (alpha.get("regular") or {}).get("code")
-                if actual_expr and _fingerprint(actual_expr, settings, sim_mode) != job["fingerprint"]:
+                job_settings = job["settings_json"]
+                if actual_expr and _fingerprint(actual_expr, job_settings, sim_mode) != job["fingerprint"]:
                     raise BrainError("BRAIN returned a child expression that does not match its batch position")
                 checks = parse_alpha_checks(alpha)
                 metrics = _metrics(alpha)
@@ -299,7 +306,7 @@ class RegularTrackRunner:
                                       **({"error_message": str((child.get("simulation") or {}).get("message"))[:300]}
                                          if (child.get("simulation") or {}).get("message") else {})}), evidence)
                 if alpha_id and status not in _FAILURE:
-                    results.append((job["expression"], settings, {**alpha, "id": alpha_id}, checks))
+                    results.append((job["expression"], job_settings, {**alpha, "id": alpha_id}, checks))
             self.store.update_batch(batch_id, "COMPLETE")
         except (CaptchaRequiredError, RunInterrupted):
             self.store.update_batch(batch_id, "INTERRUPTED" if location else "SUBMIT_UNKNOWN" if sent else "NOT_SENT")

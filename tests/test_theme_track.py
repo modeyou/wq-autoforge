@@ -173,11 +173,13 @@ def test_quick_grey_zone_runs_diagnostic_pivot(tmp_path):
 def test_fit_optimizer_is_deterministic_and_bounded(tmp_path):
     runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick=False, turnover=0.22, fitness=1.8))
     out = runner.run_seed(seed, sleep_fn=lambda _: None)
-    assert out["status"] == "DONE" and len(brain.submissions) == 6
+    assert out["status"] == "DONE" and len(brain.submissions) == 2
     assert store.get_candidate(out["candidates"][0])["tier"] == "B"
     assert all(mode is None for _, _, mode in brain.submissions)
-    assert [settings["decay"] for _, settings, _ in brain.submissions[:5]] == [0, 2, 4, 8, 12]
-    assert brain.submissions[-1][1]["neutralization"] == "INDUSTRY"
+    fit_variants = brain.submissions[1][1]
+    assert isinstance(fit_variants, list) and len(fit_variants) == 5
+    assert [brain.submissions[0][1]["decay"], *[s["decay"] for s in fit_variants[:4]]] == [0, 2, 4, 8, 12]
+    assert fit_variants[-1]["neutralization"] == "INDUSTRY"
     assert router.roles == ["expand_variants", "describe_and_summarize"]
     assert len(store.list_simulations(out["run_id"])) == 6
 

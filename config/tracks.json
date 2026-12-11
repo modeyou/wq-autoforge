@@ -1,7 +1,7 @@
 {
   "daily_sim_limit": 5000,
   "reserve_sim_buffer": 10,
-  "max_concurrent_multisim": 3,
+  "max_concurrent_multisim": 4,
   "track_weights": {
     "theme": 0.55,
     "pyramid": 0.35,

@@ -449,11 +449,18 @@ class BrainClient:
             raise ValueError("Simulation expressions must be nonempty strings")
         return value
 
-    def submit_multi_simulation(self, expressions: list[str], settings: dict, *, simulation_mode: str | None = None) -> str:
+    def submit_multi_simulation(self, expressions: list[str], settings: dict | list[dict], *,
+                                simulation_mode: str | None = None) -> str:
         if not expressions:
             raise ValueError("A multi-simulation needs at least one REGULAR expression")
-        payload = [{"type": "REGULAR", "settings": dict(settings), "regular": self._code(expr)}
-                   for expr in expressions]
+        if isinstance(settings, list):
+            if len(settings) != len(expressions):
+                raise ValueError("Per-child settings list must match expressions length")
+            payload = [{"type": "REGULAR", "settings": dict(cfg), "regular": self._code(expr)}
+                       for expr, cfg in zip(expressions, settings)]
+        else:
+            payload = [{"type": "REGULAR", "settings": dict(settings), "regular": self._code(expr)}
+                       for expr in expressions]
         if simulation_mode is not None:
             if simulation_mode not in {"QUICK", "FULL"}:
                 raise ValueError("simulation_mode must be QUICK or FULL")

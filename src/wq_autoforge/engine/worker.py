@@ -221,7 +221,7 @@ class AutoforgeWorker:
             "best_alpha_id": best[0], "polish_seed_id": polish_seed_id,
         })
 
-    def _cycle(self, seed_id=None, track_filter=None):
+    def _cycle(self, seed_id=None, track_filter=None, *, skip_unresolved_check: bool = False):
         self.store.set_runtime_kv("worker_heartbeat", datetime.now(timezone.utc).isoformat())
         state = self.store.get_runtime_status()
         if state != "RUNNING":
@@ -231,23 +231,23 @@ class AutoforgeWorker:
         models = load_models_config(self.config / "models.json")
         notifier = self.notifier_factory(self.root)
         self.store.init_plan(plan.version, plan.model_dump(mode="json"))
-        unresolved = self._unresolved_batches(notifier)
-        if self.store.get_runtime_status() != "RUNNING":
-            return {"status": self.store.get_runtime_status()}
-        # This worker runs one active batch at a time; preserve a slot for work already sent.
-        if unresolved:
-            waiting = (self.store.list_batches(limit=None, status="INTERRUPTED")
-                       + self.store.list_batches(limit=None, status="SUBMIT_UNKNOWN"))
-            oldest_iso = min((b["updated_at"] for b in waiting), default=datetime.now(timezone.utc).isoformat())
-            waiting_s = max(0.0, time.time() - datetime.fromisoformat(oldest_iso).timestamp())
-            self.store.set_runtime_kv("worker_activity", {
-                "phase": "WAITING_REMOTE",
-                "unresolved_batches": unresolved,
-                "waiting_since": oldest_iso,
-                "waiting_seconds": round(waiting_s),
-                "stale_timeout_seconds": 1800,
-            })
-            return {"status": "WAITING_REMOTE", "unresolved_batches": unresolved}
+        if not skip_unresolved_check:
+            unresolved = self._unresolved_batches(notifier)
+            if self.store.get_runtime_status() != "RUNNING":
+                return {"status": self.store.get_runtime_status()}
+            if unresolved:
+                waiting = (self.store.list_batches(limit=None, status="INTERRUPTED")
+                           + self.store.list_batches(limit=None, status="SUBMIT_UNKNOWN"))
+                oldest_iso = min((b["updated_at"] for b in waiting), default=datetime.now(timezone.utc).isoformat())
+                waiting_s = max(0.0, time.time() - datetime.fromisoformat(oldest_iso).timestamp())
+                self.store.set_runtime_kv("worker_activity", {
+                    "phase": "WAITING_REMOTE",
+                    "unresolved_batches": unresolved,
+                    "waiting_since": oldest_iso,
+                    "waiting_seconds": round(waiting_s),
+                    "stale_timeout_seconds": 1800,
+                })
+                return {"status": "WAITING_REMOTE", "unresolved_batches": unresolved}
         day = ny_now().date().isoformat()
         count = self.store.get_daily_sim_count(day)
         track_used = self.store.get_all_track_daily_sim_counts(day)
@@ -321,9 +321,9 @@ class AutoforgeWorker:
             self.store.update_seed_status(seed["seed_id"], "STUCK", expected="RUNNING")
             raise
 
-    def _run_cycle(self, seed_id=None, track_filter=None):
+    def _run_cycle(self, seed_id=None, track_filter=None, *, skip_unresolved_check: bool = False):
         try:
-            return self._cycle(seed_id, track_filter=track_filter)
+            return self._cycle(seed_id, track_filter=track_filter, skip_unresolved_check=skip_unresolved_check)
         except CaptchaRequiredError:
             if self.store.get_runtime_status() != "PAUSED_CAPTCHA":
                 pause_for_captcha(self.store, self.notifier_factory(self.root))
@@ -340,6 +340,8 @@ class AutoforgeWorker:
             tracks_cfg = load_tracks_config(self.config / "tracks.json")
             max_workers = max(1, min(6, tracks_cfg.max_concurrent_multisim))
             active = set()
+            last_unresolved_check = 0.0
+            unresolved = 0
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 while self.store.get_runtime_status() != "STOPPED":
                     backoff = False
@@ -362,21 +364,48 @@ class AutoforgeWorker:
                         self.store.set_runtime_kv("worker_heartbeat", datetime.now(timezone.utc).isoformat())
                         self.sleep(poll_interval)
                         continue
-                    if backoff:
+                    now_m = time.monotonic()
+                    if now_m - last_unresolved_check >= poll_interval or last_unresolved_check == 0.0:
+                        last_unresolved_check = now_m
+                        self.store.set_runtime_kv("worker_heartbeat", datetime.now(timezone.utc).isoformat())
+                        try:
+                            unresolved = self._unresolved_batches(self.notifier_factory(self.root))
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")
+                    if self.store.get_runtime_status() != "RUNNING":
+                        self.sleep(poll_interval)
+                        continue
+                    # Reserve 1 slot per unresolved remote batch; remaining slots keep running concurrently!
+                    available_slots = max(0, max_workers - unresolved)
+                    if available_slots == 0 and not active:
+                        waiting = (self.store.list_batches(limit=None, status="INTERRUPTED")
+                                   + self.store.list_batches(limit=None, status="SUBMIT_UNKNOWN"))
+                        oldest_iso = min((b["updated_at"] for b in waiting), default=datetime.now(timezone.utc).isoformat())
+                        waiting_s = max(0.0, time.time() - datetime.fromisoformat(oldest_iso).timestamp())
+                        self.store.set_runtime_kv("worker_activity", {
+                            "phase": "WAITING_REMOTE",
+                            "unresolved_batches": unresolved,
+                            "waiting_since": oldest_iso,
+                            "waiting_seconds": round(waiting_s),
+                            "stale_timeout_seconds": 1800,
+                        })
+                        self.sleep(poll_interval)
+                        continue
+                    if backoff and not active:
                         self.sleep(poll_interval)
                         continue
                     spawned = False
-                    while len(active) < max_workers and self.store.get_runtime_status() == "RUNNING":
+                    while len(active) < available_slots and self.store.get_runtime_status() == "RUNNING":
                         if not self.store.list_idea_seeds("PENDING", limit=1):
                             if not active:
                                 try:
-                                    res = self._run_cycle()
+                                    res = self._run_cycle(skip_unresolved_check=True)
                                     if res["status"] == "STOPPED":
                                         return
                                 except (OSError, ValueError, RuntimeError) as exc:
                                     self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")
                             break
-                        active.add(pool.submit(self._run_cycle))
+                        active.add(pool.submit(self._run_cycle, skip_unresolved_check=True))
                         spawned = True
                         # Small stagger prevents simultaneous seed claim collisions on SQLite.
                         self.sleep(min(0.25, poll_interval))

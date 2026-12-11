@@ -24,9 +24,11 @@ class PyramidBrain(Brain):
 
     def fetch_multi_simulation_result(self, location):
         children = super().fetch_multi_simulation_result(location)
-        for child in children:
+        sub_settings = self.submissions[int(location.rsplit("/", 1)[-1]) - 1][1]
+        for idx, child in enumerate(children):
             alpha = child["alpha"]
-            alpha["settings"] = self.submissions[int(location.rsplit("/", 1)[-1]) - 1][1].copy()
+            cfg = sub_settings[idx] if isinstance(sub_settings, list) else sub_settings
+            alpha["settings"] = cfg.copy()
             alpha["regular"]["operatorCount"] = alpha["regular"]["code"].count("(")
             alpha["pyramids"] = ["one", "two"]
             alpha["is"]["margin"] = 0.0006

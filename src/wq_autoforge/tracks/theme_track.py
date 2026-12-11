@@ -464,17 +464,20 @@ class ThemeTrackRunner(RegularTrackRunner):
         seen = list(exprs)
         results.extend(self._flip_negative_results(results, seen))
         originals = list(results)
-        # Give the strongest signal the first deterministic setting trials.
-        sweep_jobs = 0
+        # Pack deterministic setting sweeps into one MultiSim instead of sequential singletons.
+        fit_exprs, fit_settings = [], []
         for expr, settings, alpha, checks in sorted(originals, key=lambda r: -(_metrics(r[2])["sharpe"] or 0)):
             if not (checks.matches_themes or checks.hard_fail_ra_count == 0 or (_metrics(alpha)["sharpe"] or 0) >= 1.3):
                 continue
             for variant in _sweep(alpha, settings, self.neuts, self.cfg.theme.turnover_sweet_spot):
-                if self.batches >= self.max_batches - (0 if any(map(self._qualified, results)) else 2) or sweep_jobs >= 5:
+                if len(fit_exprs) >= 5:
                     break
-                work = self._execute_batch(self.run_id, "FIT", [expr], variant, "FULL")
-                sweep_jobs += 1
-                results.extend(work)
+                fit_exprs.append(expr)
+                fit_settings.append(variant)
+            if len(fit_exprs) >= 5:
+                break
+        if fit_exprs and self.batches < self.max_batches - (0 if any(map(self._qualified, results)) else 2):
+            results.extend(self._execute_batch(self.run_id, "FIT", fit_exprs, fit_settings, "FULL"))
         best_s, best_2y = _stage2_best(results)
         max_rounds = 6 if (best_s >= 1.3 or best_2y >= 1.2) else 4
         stale_rounds = 0
@@ -504,14 +507,12 @@ class ThemeTrackRunner(RegularTrackRunner):
             flipped_res = self._flip_negative_results(batch_res, seen)
             if flipped_res:
                 results.extend(flipped_res)
-                # Run up to 2 deterministic FIT sweeps on a strong flipped signal if budget allows.
+                # Pack up to 2 deterministic FIT sweeps on a strong flipped signal into one MultiSim.
                 for f_expr, f_settings, f_alpha, f_checks in sorted(flipped_res, key=lambda r: -(_metrics(r[2])["sharpe"] or 0))[:1]:
                     if (_metrics(f_alpha)["sharpe"] or 0) >= 1.3 and not self._qualified((f_expr, f_settings, f_alpha, f_checks)):
-                        for variant in _sweep(f_alpha, f_settings, self.neuts, self.cfg.theme.turnover_sweet_spot)[:2]:
-                            if self.batches >= self.max_batches or sweep_jobs >= 7:
-                                break
-                            results.extend(self._execute_batch(self.run_id, "FIT", [f_expr], variant, "FULL"))
-                            sweep_jobs += 1
+                        f_variants = _sweep(f_alpha, f_settings, self.neuts, self.cfg.theme.turnover_sweet_spot)[:2]
+                        if f_variants and self.batches < self.max_batches:
+                            results.extend(self._execute_batch(self.run_id, "FIT", [f_expr] * len(f_variants), f_variants, "FULL"))
             new_s, new_2y = _stage2_best(results)
             if new_s >= best_s + 0.03 or new_2y >= best_2y + 0.03:
                 best_s, best_2y, stale_rounds = max(best_s, new_s), max(best_2y, new_2y), 0
