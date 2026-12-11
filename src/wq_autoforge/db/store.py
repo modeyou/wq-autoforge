@@ -4,7 +4,7 @@ import json
 import sqlite3
 from collections.abc import Iterable, Mapping
 from contextlib import closing, contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, get_args
 
@@ -393,6 +393,39 @@ class AutoforgeStore:
                 "candidates": [dict(row) for row in db.execute(
                     "SELECT track, tier, count(*) AS count FROM candidates GROUP BY track, tier ORDER BY track, tier")],
             }
+
+    def simulation_throughput_stats(self, window_hours: int = 2) -> dict:
+        """Return current remote concurrency and recent accepted batch throughput."""
+        if type(window_hours) is not int or window_hours < 1:
+            raise ValueError("window_hours must be a positive integer")
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=window_hours)).isoformat()
+        active_statuses = ("RESERVED", "RUNNING", "INTERRUPTED", "SUBMIT_UNKNOWN")
+        placeholders = ", ".join("?" for _ in active_statuses)
+        with self._connection() as db:
+            db.execute("BEGIN")
+            active_rows = db.execute(
+                f"SELECT status, count(*) AS count FROM batches WHERE status IN ({placeholders}) "
+                "GROUP BY status",
+                active_statuses,
+            ).fetchall()
+            active_counts = {row["status"]: row["count"] for row in active_rows}
+            recent = db.execute(
+                "SELECT count(*) AS batch_count, avg(expression_count) AS avg_batch_size, "
+                "coalesce(sum(expression_count), 0) AS total_simulations "
+                "FROM batches WHERE created_at >= ? AND status <> 'NOT_SENT'",
+                (cutoff,),
+            ).fetchone()
+        batch_count = recent["batch_count"]
+        total_simulations = recent["total_simulations"]
+        return {
+            "window_hours": window_hours,
+            "running_multisim_count": active_counts.get("RUNNING", 0),
+            "active_batch_statuses": active_counts,
+            "batch_count": batch_count,
+            "avg_batch_size": round(recent["avg_batch_size"], 2) if recent["avg_batch_size"] is not None else None,
+            "total_simulations": total_simulations,
+            "sims_per_hour": round(total_simulations / window_hours, 1),
+        }
 
     @staticmethod
     def _decoded_row(row) -> dict | None:

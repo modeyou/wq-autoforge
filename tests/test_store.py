@@ -1,5 +1,6 @@
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -51,6 +52,40 @@ def test_worker_activities_are_isolated_concurrently_by_run_id(tmp_path):
     store.remove_worker_activity(run_ids[-1])
     assert store.get_runtime_kv("worker_activity") is None
     assert store.list_worker_activities() == []
+
+
+def test_simulation_throughput_stats_excludes_not_sent_and_old_batches(tmp_path):
+    store = AutoforgeStore(tmp_path / "truth.sqlite")
+    store.upsert_run(run_id="run", track="theme", objective="throughput",
+                     status="RUNNING", budget_total=100)
+    batches = [
+        ("running", "RUNNING", 10),
+        ("complete", "COMPLETE", 6),
+        ("error", "ERROR", 8),
+        ("interrupted", "INTERRUPTED", 2),
+        ("not-sent", "NOT_SENT", 10),
+        ("old", "COMPLETE", 4),
+    ]
+    for batch_id, status, count in batches:
+        store.upsert_batch(batch_id=batch_id, run_id="run", phase="FULL", sim_mode="FULL",
+                           status=status, expression_count=count, settings_json={})
+    with store._connection() as db:
+        db.execute(
+            "UPDATE batches SET created_at=? WHERE batch_id='old'",
+            ((datetime.now(timezone.utc) - timedelta(hours=3)).isoformat(),),
+        )
+    stats = store.simulation_throughput_stats(2)
+    assert stats == {
+        "window_hours": 2,
+        "running_multisim_count": 1,
+        "active_batch_statuses": {"RUNNING": 1, "INTERRUPTED": 1},
+        "batch_count": 4,
+        "avg_batch_size": 6.5,
+        "total_simulations": 26,
+        "sims_per_hour": 13.0,
+    }
+    with pytest.raises(ValueError):
+        store.simulation_throughput_stats(0)
 
 
 def test_rollback_undelivered_batch_releases_quota_and_fingerprint(tmp_path):
