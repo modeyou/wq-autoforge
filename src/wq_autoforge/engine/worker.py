@@ -82,8 +82,9 @@ class AutoforgeWorker:
     def _unresolved_batches(self, notifier):
         interrupted = self.store.list_batches(limit=None, status="INTERRUPTED")
         unknown = self.store.list_batches(limit=None, status="SUBMIT_UNKNOWN")
+        stale_seconds = 1800
         for batch in unknown[:]:
-            if time.time() - datetime.fromisoformat(batch["updated_at"]).timestamp() >= 3600:
+            if time.time() - datetime.fromisoformat(batch["updated_at"]).timestamp() >= stale_seconds:
                 self.store.update_batch(batch["batch_id"], "UNVERIFIED")
                 self.store.log_event("BATCH_SUBMISSION_UNVERIFIED", {"batch_id": batch["batch_id"]}, level="WARNING")
                 unknown.remove(batch)
@@ -113,6 +114,16 @@ class AutoforgeWorker:
                         self.store.log_event("INTERRUPTED_BATCH_RESOLVED",
                                              {"batch_id": batch["batch_id"], "remote_status": status})
                         interrupted.remove(batch)
+                    else:
+                        age = time.time() - datetime.fromisoformat(batch["updated_at"]).timestamp()
+                        if age >= stale_seconds:
+                            self.store.update_batch(batch["batch_id"], "REMOTE_STALE")
+                            self.store.log_event(
+                                "INTERRUPTED_BATCH_STALE",
+                                {"batch_id": batch["batch_id"], "remote_status": status, "age_seconds": round(age, 1)},
+                                level="WARNING",
+                            )
+                            interrupted.remove(batch)
         except CaptchaRequiredError:
             pause_for_captcha(self.store, notifier)
         return len(interrupted) + len(unknown)
@@ -195,6 +206,7 @@ class AutoforgeWorker:
             return {"status": self.store.get_runtime_status()}
         # This worker runs one active batch at a time; preserve a slot for work already sent.
         if unresolved:
+            self.store.set_runtime_kv("worker_activity", {"phase": "WAITING_REMOTE", "unresolved_batches": unresolved})
             return {"status": "WAITING_REMOTE", "unresolved_batches": unresolved}
         day = ny_now().date().isoformat()
         count = self.store.get_daily_sim_count(day)
@@ -286,7 +298,7 @@ class AutoforgeWorker:
             raise ValueError("Worker poll interval must be positive and finite")
         with self._lease():
             tracks_cfg = load_tracks_config(self.config / "tracks.json")
-            max_workers = max(1, min(2, tracks_cfg.max_concurrent_multisim))
+            max_workers = max(1, min(6, tracks_cfg.max_concurrent_multisim))
             active = set()
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 while self.store.get_runtime_status() != "STOPPED":

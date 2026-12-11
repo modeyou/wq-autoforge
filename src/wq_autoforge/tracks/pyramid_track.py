@@ -124,7 +124,7 @@ class PyramidTrackRunner(RegularTrackRunner):
                 self._event("EXPRESSION_REJECTED", {"reason": reason, "errors": corrected.errors[:3]}, "WARNING")
                 continue
             valid.append(expr)
-            if len(valid) == 8:
+            if len(valid) == 10:
                 break
         if len(valid) >= 4:
             diversity = check_batch_diversity(valid)
@@ -149,13 +149,13 @@ class PyramidTrackRunner(RegularTrackRunner):
                    "fields": list(self.field_profiles), "operators": operators, "target_new_operators": targets,
                    **({"lessons": lessons} if lessons else {}), **payload}
         schema = "{diagnosis:string,expressions:[string]}" if return_diagnosis else "{expressions:[string]}"
-        instruction = f"Return JSON {schema} with up to eight REGULAR FASTEXPR variants. " + instruction
+        instruction = f"Return JSON {schema} with up to ten REGULAR FASTEXPR variants. " + instruction
         instruction += " " + self._rules()
         for key in ("prototypes", "lessons", "repair_playbook", "scorecard", "top_performers", "failures", "fields", "operators", "target_new_operators"):
             while message.get(key) and len(json.dumps(message, ensure_ascii=False).encode("utf-8")) > 4400:
                 message[key].pop()
         data = self._call(role, instruction, message)
-        variants = self._variants(data)[:8]
+        variants = self._variants(data)[:12]
         if return_diagnosis:
             diag = data.get("diagnosis") if isinstance(data, dict) else None
             return variants, (str(diag)[:300] if isinstance(diag, str) and diag.strip() else None)

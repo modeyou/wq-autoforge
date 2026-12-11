@@ -195,3 +195,31 @@ def test_quick_negative_sharpe_promotes_without_double_negation(tmp_path):
     sims = store.list_simulations(out["run_id"])
     assert not any(s["expression"].startswith("--") or s["expression"].startswith("-(-") for s in sims)
     assert any(s["expression"] == "rank(signal)" for s in sims)
+
+
+def test_interrupted_batch_marks_remote_stale_after_30_minutes(root, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from wq_autoforge.db.store import AutoforgeStore
+    from wq_autoforge.engine.worker import AutoforgeWorker
+
+    store = AutoforgeStore(root / "data" / "autoforge.sqlite")
+    store.upsert_idea_seed(
+        seed_id="s_stale", track="pyramid", priority=80, region="ASI", universe="MINVOL1M", delay=1,
+        dataset_id="imbalance5", hypothesis="h", prototype_expressions_json=["rank(x)"],
+        stop_criteria_json={}, created_by="test",
+    )
+    store.upsert_run(run_id="r_stale", seed_id="s_stale", track="pyramid", objective="h", status="INTERRUPTED",
+                     budget_total=100, budget_used=1, region="ASI", universe="MINVOL1M", delay=1)
+    store.upsert_batch(batch_id="b_stale", run_id="r_stale", phase="FULL", sim_mode="FULL",
+                       location="/simulations/stale90", status="INTERRUPTED", expression_count=2,
+                       settings_json={"region": "ASI", "universe": "MINVOL1M", "delay": 1})
+    old = (datetime.now(timezone.utc) - timedelta(minutes=35)).isoformat()
+    with store._connection() as db:
+        db.execute("UPDATE batches SET updated_at=? WHERE batch_id='b_stale'", (old,))
+    brain = Mock()
+    brain.check_simulation.return_value = {"status": "IN_PROGRESS", "progress": 0.9, "retry_after": 5.0}
+    worker = AutoforgeWorker(root, store=store, brain_factory=lambda **_: nullcontext(brain),
+                             notifier_factory=lambda _: None)
+    assert worker._unresolved_batches(None) == 0
+    assert store.list_batches(limit=10, status="REMOTE_STALE")[0]["batch_id"] == "b_stale"
+    assert store.list_events(event_type="INTERRUPTED_BATCH_STALE")

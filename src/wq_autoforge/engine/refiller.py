@@ -36,11 +36,50 @@ _SCOUT_SYSTEM = (
     "Scout research seeds using the supplied BRAIN evidence. Return a JSON object with 'seeds' and optional "
     "'lessons' arrays. Prefer verified, lightly used fields in active tracks and respect track weights. "
     "Do not reuse pending or cooling datasets. Only use listed data and valid operators; apply vector aggregation "
-    "to VECTOR fields and avoid banned operators in Pyramid. Each seed must include track, region, universe, delay, "
-    "dataset_id, hypothesis, and prototype_expressions; include theme_id or pyramid_key when supported by evidence. "
-    "Provide stop_criteria and concise evidence notes. Lessons use id, region, category and content, optionally delay "
-    "and field_type. Never submit alphas or include credentials or personal data."
+    "to VECTOR fields and avoid banned operators in Pyramid. Allowed seed keys ONLY: track, region, universe, delay, "
+    "dataset_id, hypothesis, prototype_expressions, priority, theme_id, pyramid_key, stop_criteria, notes. "
+    "Use empty string '' instead of null for unused optional string fields (theme_id, pyramid_key, dataset_id, notes). "
+    "Lessons use id, region, category and content, optionally delay and field_type. Never submit alphas or include credentials."
 )
+
+_SEED_FIELDS = frozenset(SeedInput.model_fields)
+_SEED_STR_DEFAULTS = ("dataset_id", "theme_id", "pyramid_key", "notes")
+
+
+def _sanitize_seed_item(item):
+    if not isinstance(item, dict):
+        return item
+    cleaned = {}
+    extra_notes = []
+    for key, value in item.items():
+        if key in _SEED_FIELDS:
+            cleaned[key] = value
+        elif key in {"evidence", "rationale", "reason"} and isinstance(value, str) and value.strip():
+            extra_notes.append(value.strip())
+    for key in _SEED_STR_DEFAULTS:
+        if key in cleaned and cleaned[key] is None:
+            cleaned[key] = ""
+    if extra_notes and not cleaned.get("notes"):
+        cleaned["notes"] = "; ".join(extra_notes)[:4000]
+    if isinstance(cleaned.get("track"), str):
+        cleaned["track"] = cleaned["track"].strip().lower()
+    for key in ("region", "universe"):
+        if isinstance(cleaned.get(key), str):
+            cleaned[key] = cleaned[key].strip().upper()
+    if cleaned.get("stop_criteria") is None:
+        cleaned["stop_criteria"] = {}
+    exprs = cleaned.get("prototype_expressions")
+    if exprs is None:
+        cleaned["prototype_expressions"] = []
+    elif isinstance(exprs, str):
+        cleaned["prototype_expressions"] = [exprs]
+    if cleaned.get("priority") is None:
+        cleaned.pop("priority", None)
+    elif isinstance(cleaned.get("priority"), (int, float)):
+        cleaned["priority"] = max(0, min(100, int(cleaned["priority"])))
+    if cleaned.get("delay") is None:
+        cleaned.pop("delay", None)
+    return cleaned
 
 
 class _RefillBackendError(RuntimeError):
@@ -332,18 +371,21 @@ class CommanderRefiller:
         self._check_captcha()
         if not isinstance(result.data, dict) or not isinstance(seeds := result.data.get("seeds"), list):
             raise _RefillBackendError("gpt_invalid_response")
-        added, rejected = [], 0
+        added, rejected, reject_reasons = [], 0, defaultdict(int)
         for item in seeds:
             if len(added) == cfg.target_seeds_per_refill:
                 break
             try:
-                seed = SeedInput.model_validate(item)
-            except ValidationError:
+                seed = SeedInput.model_validate(_sanitize_seed_item(item))
+            except ValidationError as exc:
                 rejected += 1
+                err_key = ".".join(str(p) for p in exc.errors()[0]["loc"]) if exc.errors() else "schema"
+                reject_reasons[f"schema:{err_key}"] += 1
                 continue
             scope = (seed.track, seed.region, seed.dataset_id)
             if seed.track not in plan.active_focus or scope[1:] in dead or scope in pending:
                 rejected += 1
+                reject_reasons["scope_filtered"] += 1
                 continue
             if seed.track in {"theme", "pyramid"}:
                 banned = tracks.pyramid.banned_operators if seed.track == "pyramid" else ()
@@ -354,11 +396,17 @@ class CommanderRefiller:
                 ))
                 if not seed.prototype_expressions:
                     rejected += 1
+                    reject_reasons["ast_or_op_preflight"] += 1
                     continue
             seed.priority = min(seed.priority, 65)
             added.append(seed.enqueue(self.store, source=f"refiller:{result.model}"))
             pending.add(scope)
         if not added:
+            self.store.log_event(
+                "COMMANDER_REFILL_SCOUT_EMPTY",
+                {"model": result.model, "total_returned": len(seeds), "reject_reasons": dict(reject_reasons)},
+                level="WARNING",
+            )
             raise _RefillBackendError("gpt_produced_zero_valid_seeds")
         lessons = result.data.get("lessons")
         if isinstance(lessons, list):

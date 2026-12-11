@@ -142,7 +142,7 @@ class ThemeTrackRunner(RegularTrackRunner):
             if any(expression_similarity(expr, old) > 0.85 for old in [*pool, *valid]):
                 continue
             valid.append(expr)
-            if len(valid) == 8:
+            if len(valid) == 10:
                 break
         if len(valid) >= 4:
             diversity = check_batch_diversity(valid)
@@ -357,7 +357,7 @@ class ThemeTrackRunner(RegularTrackRunner):
         while len(json.dumps(prompt, ensure_ascii=False).encode("utf-8")) > 4400 and prompt["fields"]:
             prompt["fields"].pop()
         expand_instr = (
-            "Return JSON {expressions:[string]} with up to eight REGULAR FASTEXPR variants. "
+            "Return JSON {expressions:[string]} with up to ten REGULAR FASTEXPR variants. "
             "Use ONLY exact field names from 'fields' and exact operators from 'operators'. "
             "Never invent field names or put settings in expressions. "
             + ("POLISH MODE: You have full structural freedom to improve the near-pass prototypes using 'repair_playbook' "

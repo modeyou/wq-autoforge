@@ -251,7 +251,7 @@ class RegularTrackRunner:
             location = self.brain.submit_multi_simulation([j["expression"] for j in jobs], settings, simulation_mode=mode)
             self.store.update_batch(batch_id, "RUNNING", location=location)
             self._activity(location=location)
-            remaining = 3600.0
+            remaining = 1800.0
             while remaining > 0:
                 started = time.monotonic()
                 progress = self._brain("check_simulation", location)

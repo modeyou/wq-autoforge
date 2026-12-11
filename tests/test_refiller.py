@@ -282,3 +282,26 @@ def test_overview_exposes_available_scout_models_and_persists_choice(root):
         assert res.json()["commander_refill"]["scout_model"] == "qwen4-max"
         ov2 = client.get("/api/overview").json()
         assert ov2["commander_refill_status"]["scout_model"] == "qwen4-max"
+
+
+def test_scout_sanitizes_null_optional_fields_and_extra_keys(root, setup):
+    store, plan, tracks, models = setup
+    plan.commander_refill.backends = ["llm_router_gpt"]
+    dirty_seed = {
+        "track": "THEME", "region": "usa", "universe": "top1000", "delay": 1,
+        "dataset_id": "fresh", "hypothesis": "clean signal",
+        "prototype_expressions": ["rank(signal)"],
+        "theme_id": None, "pyramid_key": None, "notes": None, "stop_criteria": None,
+        "rationale": "low alphaCount blue ocean", "category": "news", "priority": 120,
+    }
+    brain, router = _fake_scout({"seeds": [dirty_seed]})
+    instance = CommanderRefiller(
+        root, store, brain_factory=lambda **_: nullcontext(brain),
+        router_factory=lambda *_, **__: nullcontext(router),
+    )
+    res = instance.maybe_refill(plan, tracks, models, total_used=0, automatic_limit=100, force=True)
+    assert res["status"] == "REPLENISHED" and res["added"] == 1
+    saved = store.get_idea_seed(res["seed_ids"][0])
+    assert saved["track"] == "theme" and saved["region"] == "USA"
+    assert saved["theme_id"] == "" and saved["pyramid_key"] == ""
+    assert "low alphaCount" in saved["notes"]
