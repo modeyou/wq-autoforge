@@ -490,6 +490,20 @@ class BrainClient:
                 data["status"] = "IN_PROGRESS"
         return data
 
+    def cancel_simulation(self, location: str) -> bool:
+        """Best-effort DELETE on a stuck BRAIN simulation to release remote concurrency slots."""
+        try:
+            response = self._request("DELETE", self._simulation_location(location), retry=False)
+            return response.status_code in {200, 202, 204, 404}
+        except CaptchaRequiredError:
+            raise
+        except BrainHTTPError as exc:
+            if exc.status_code == 404:
+                return True
+            return False
+        except BrainError:
+            return False
+
     def fetch_multi_simulation_result(self, location: str) -> list[dict]:
         parent = self.check_simulation(location)
         if not parent.get("retry_after") and isinstance(parent.get("alpha"), str):

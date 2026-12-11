@@ -127,7 +127,7 @@ class PyramidTrackRunner(RegularTrackRunner):
                 self._event("EXPRESSION_REJECTED", {"reason": reason, "errors": corrected.errors[:3]}, "WARNING")
                 continue
             valid.append(expr)
-            if len(valid) == 10:
+            if len(valid) == 8:
                 break
         if len(valid) >= 4:
             diversity = check_batch_diversity(valid)

@@ -145,7 +145,7 @@ class ThemeTrackRunner(RegularTrackRunner):
             elif sum(1 for old in valid if expression_similarity(expr, old) > 0.98) >= 3:
                 continue
             valid.append(expr)
-            if len(valid) == 10:
+            if len(valid) == 8:
                 break
         if len(valid) >= 4:
             diversity = check_batch_diversity(valid)

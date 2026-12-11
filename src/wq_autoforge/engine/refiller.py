@@ -111,7 +111,7 @@ def _low_usage(row):
 def _fields(rows):
     return [{k: row.get(k) for k in ("id", "type", "alphaCount")}
             for row in sorted(rows, key=_low_usage)
-            if isinstance(row.get("id"), str) and row["id"]][:10]
+            if isinstance(row.get("id"), str) and row["id"]][:6]
 
 
 def _theme_datasets(brain, themes, dead):
@@ -127,7 +127,7 @@ def _theme_datasets(brain, themes, dead):
     datasets = []
     for (region, universe), theme_ids in scopes.items():
         groups = defaultdict(list)
-        for row in _rows(brain.get_datafields(region=region, universe=universe, delay=1, theme=True, limit=40),
+        for row in _rows(brain.get_datafields(region=region, universe=universe, delay=1, theme=True, limit=80),
                          "results"):
             dataset = row.get("dataset")
             dataset_id = dataset.get("id") if isinstance(dataset, dict) else dataset
@@ -137,7 +137,7 @@ def _theme_datasets(brain, themes, dead):
             if fields := _fields(rows):
                 datasets.append({"region": region, "universe": universe, "delay": 1, "dataset_id": dataset_id,
                                  "theme_ids": theme_ids, "fields": fields})
-    return sorted(datasets, key=lambda row: _low_usage(row["fields"][0]))[:4]
+    return sorted(datasets, key=lambda row: _low_usage(row["fields"][0]))[:10]
 
 
 def _pyramid_datasets(brain, targets, dead):
@@ -145,14 +145,14 @@ def _pyramid_datasets(brain, targets, dead):
         return [cell for cell in targets[key] if cell["delay"] == 1][:limit]
 
     output = []
-    for cell in d1("half_lit", 2) + d1("high_multiplier_unlit", 1):
+    for cell in d1("half_lit", 4) + d1("high_multiplier_unlit", 4):
         region = cell["region"]
         universe = _REGION_UNIVERSES.get(region, "TOP3000")
         options = _rows(brain.get_datasets(region=region, universe=universe, delay=1,
-                             category=cell["category"], limit=15), "results")
+                             category=cell["category"], limit=20), "results")
         options = [row for row in options if isinstance(row.get("id"), str) and row["id"]
                    and (region, row["id"]) not in dead]
-        for row in sorted(options, key=_low_usage)[:2]:
+        for row in sorted(options, key=_low_usage)[:3]:
             dataset_id = row["id"]
             fields = _fields(_rows(brain.get_datafields(region=region, universe=universe, delay=1,
                                         dataset_id=dataset_id, limit=10), "results"))

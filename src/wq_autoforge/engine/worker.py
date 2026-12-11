@@ -117,10 +117,13 @@ class AutoforgeWorker:
                     else:
                         age = time.time() - datetime.fromisoformat(batch["updated_at"]).timestamp()
                         if age >= stale_seconds:
+                            cancelled = bool(batch.get("location") and hasattr(brain, "cancel_simulation")
+                                             and brain.cancel_simulation(batch["location"]))
                             self.store.update_batch(batch["batch_id"], "REMOTE_STALE")
                             self.store.log_event(
                                 "INTERRUPTED_BATCH_STALE",
-                                {"batch_id": batch["batch_id"], "remote_status": status, "age_seconds": round(age, 1)},
+                                {"batch_id": batch["batch_id"], "remote_status": status,
+                                 "age_seconds": round(age, 1), "cancelled_remote": cancelled},
                                 level="WARNING",
                             )
                             interrupted.remove(batch)
