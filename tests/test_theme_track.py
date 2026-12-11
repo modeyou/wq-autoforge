@@ -185,6 +185,7 @@ def test_submit_http_failure_preserves_quota_only_when_outcome_is_unknown(
     brain.submit_multi_simulation = Mock(side_effect=BrainHTTPError("POST", status, None))
     out = runner.run_seed(seed, sleep_fn=lambda _: None)
     assert out["status"] == "STUCK"
+    assert brain.submit_multi_simulation.call_count == 1
     assert store.get_daily_sim_count(ny_now().date().isoformat()) == charged
     assert store.get_track_daily_sim_count(ny_now().date().isoformat(), "theme") == charged
     assert store.get_run(out["run_id"])["budget_used"] == charged
@@ -195,6 +196,73 @@ def test_submit_http_failure_preserves_quota_only_when_outcome_is_unknown(
         assert simulation["status"] == "CANCELLED"
         event = store.list_events(event_type="UNDELIVERED_BATCH_RELEASED")[0]
         assert event["payload_json"]["http_status"] == status
+
+
+def test_multisim_429_retries_then_completes(tmp_path):
+    runner, seed, store, brain, _, _ = setup(tmp_path, brain=Brain(quick=False))
+    original_submit = brain.submit_multi_simulation
+    calls = 0
+
+    def submit_then_succeed(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise BrainHTTPError("POST", 429, 0.0)
+        return original_submit(*args, **kwargs)
+
+    submit = Mock(side_effect=submit_then_succeed)
+    brain.submit_multi_simulation = submit
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+    assert out["status"] == "DONE"
+    assert submit.call_count == 2
+    event = store.list_events(event_type="MULTISIM_BACKOFF")[0]
+    assert event["level"] == "WARNING"
+    assert event["payload_json"]["attempt"] == 1
+    assert event["payload_json"]["retry_after"] == 0.0
+    assert store.list_batches(out["run_id"])[0]["status"] == "COMPLETE"
+    assert store.get_daily_sim_count(ny_now().date().isoformat()) == 1
+
+
+def test_multisim_429_exhaustion_rolls_back_quota_and_fingerprint(tmp_path):
+    runner, seed, store, brain, _, _ = setup(tmp_path, brain=Brain(quick=False))
+    submit = Mock(side_effect=[BrainHTTPError("POST", 429, 0.0) for _ in range(4)])
+    brain.submit_multi_simulation = submit
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+    assert out["status"] == "STUCK"
+    assert submit.call_count == 4
+    assert len(store.list_events(event_type="MULTISIM_BACKOFF")) == 3
+    batch = store.list_batches(out["run_id"])[0]
+    assert batch["status"] == "NOT_SENT"
+    simulation = store.list_simulations(out["run_id"])[0]
+    assert simulation["status"] == "CANCELLED"
+    assert store.get_daily_sim_count(ny_now().date().isoformat()) == 0
+    assert store.get_run(out["run_id"])["budget_used"] == 0
+    assert not store.has_fingerprint(simulation["fingerprint"])
+    event = store.list_events(event_type="UNDELIVERED_BATCH_RELEASED")[0]
+    assert event["payload_json"]["http_status"] == 429
+
+
+@pytest.mark.parametrize("runtime_state", ["STOPPED", "PAUSED_CAPTCHA"])
+def test_multisim_429_backoff_interruption_rolls_back_as_unsent(tmp_path, runtime_state):
+    runner, seed, store, brain, _, _ = setup(tmp_path, brain=Brain(quick=False))
+    brain.submit_multi_simulation = Mock(side_effect=BrainHTTPError("POST", 429, 0.0))
+
+    def interrupt_wait(_seconds):
+        store.set_runtime_status(runtime_state)
+        runner._wait_ready()
+
+    runner._wait = interrupt_wait
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+    assert out["status"] == "STUCK"
+    assert brain.submit_multi_simulation.call_count == 1
+    assert store.list_events(event_type="MULTISIM_BACKOFF")
+    batch = store.list_batches(out["run_id"])[0]
+    assert batch["status"] == "NOT_SENT"
+    simulation = store.list_simulations(out["run_id"])[0]
+    assert simulation["status"] == "CANCELLED"
+    assert store.get_daily_sim_count(ny_now().date().isoformat()) == 0
+    assert store.get_run(out["run_id"])["budget_used"] == 0
+    assert not store.has_fingerprint(simulation["fingerprint"])
 
 
 def test_quick_grey_zone_runs_diagnostic_pivot(tmp_path):

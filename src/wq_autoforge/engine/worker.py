@@ -373,7 +373,7 @@ class AutoforgeWorker:
 
     @staticmethod
     def pipeline_worker_limit(max_slots: int) -> int:
-        return min(12, max(1, max_slots) * 2)
+        return min(16, max(1, max_slots) * 2)
 
     def _background_refill(self, plan, tracks, models, *, total_used, automatic_limit):
         try:

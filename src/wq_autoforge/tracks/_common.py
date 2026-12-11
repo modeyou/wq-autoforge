@@ -270,14 +270,32 @@ class RegularTrackRunner:
                 self._event("SIMS_RESERVED", {"count": count, "ny_date": ny_date, "phase": phase})
                 self._activity(batch_id=batch_id, phase=phase, location=None)
                 mode = sim_mode if sim_mode == "QUICK" or self.full_explicit else None
-                self._wait_ready()
-                sent = True
                 job_settings_list = [j["settings_json"] for j in jobs]
                 uniform = all(s == job_settings_list[0] for s in job_settings_list)
                 submit_settings = job_settings_list[0] if uniform else job_settings_list
-                location = self.brain.submit_multi_simulation(
-                    [j["expression"] for j in jobs], submit_settings, simulation_mode=mode,
-                )
+                for attempt in range(4):
+                    self._wait_ready()
+                    sent = True
+                    try:
+                        location = self.brain.submit_multi_simulation(
+                            [j["expression"] for j in jobs], submit_settings, simulation_mode=mode,
+                        )
+                        break
+                    except BrainHTTPError as exc:
+                        if exc.status_code != 429:
+                            raise
+                        sent = False
+                        if attempt == 3:
+                            raise
+                        if exc.retry_after is not None:
+                            retry_after = min(60.0, max(0.0, float(exc.retry_after)))
+                        else:
+                            retry_after = 30.0
+                        self._event("MULTISIM_BACKOFF", {
+                            "batch_id": batch_id, "phase": phase,
+                            "retry_after": retry_after, "attempt": attempt + 1,
+                        }, "WARNING")
+                        self._wait(retry_after)
                 self.store.update_batch(batch_id, "RUNNING", location=location)
                 self._activity(location=location)
                 remaining = 1800.0

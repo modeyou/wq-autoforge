@@ -46,7 +46,8 @@ def test_pipeline_threads_overlap_llm_but_shared_gate_caps_remote_slots():
 
 def test_unresolved_remote_batches_reduce_simulation_gate_capacity():
     assert AutoforgeWorker.pipeline_worker_limit(4) == 8
-    assert AutoforgeWorker.pipeline_worker_limit(8) == 12
+    assert AutoforgeWorker.pipeline_worker_limit(8) == 16
+    assert AutoforgeWorker.pipeline_worker_limit(10) == 16
     gate = SimulationGate(4)
     gate.set_external_slots(3)
     assert gate.capacity == 1 and gate.available == 1
