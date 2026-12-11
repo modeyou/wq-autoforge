@@ -10,7 +10,7 @@ from zipfile import BadZipFile
 
 from ..brain.client import BrainError, BrainHTTPError, CaptchaRequiredError
 from ..gates.checks import parse_alpha_checks
-from ..gates.correlation import ProdCorrCooldownError
+from ..gates.correlation import ProdCorrCooldownError, compute_local_self_correlation, pnl_to_daily_returns
 from ..gates.fingerprint import simulation_fingerprint
 from ..gates.webdata_prior import diagnose_dataset
 from ..llm.router import LLMError
@@ -52,7 +52,7 @@ def _metrics(alpha):
 def _scorecard(results, *, limit=6):
     ranked = sorted(results, key=lambda r: -(abs(_metrics(r[2])["sharpe"] or 0)))
     rows = []
-    for expr, _, alpha, checks in ranked[:limit]:
+    for expr, settings, alpha, checks in ranked[:limit]:
         m = _metrics(alpha)
         rows.append({
             "expr": expr[:150],
@@ -61,6 +61,8 @@ def _scorecard(results, *, limit=6):
             "turnover": m["turnover"],
             "2y_sharpe": checks.two_year_sharpe,
             "ops": checks.operator_count,
+            "decay": settings.get("decay"),
+            "neutralization": settings.get("neutralization"),
         })
     return rows
 
@@ -89,6 +91,91 @@ def _stage2_best(results):
     sharpes = [abs(m["sharpe"]) for _, _, alpha, _ in results if (m := _metrics(alpha))["sharpe"] is not None]
     two_ys = [checks.two_year_sharpe for _, _, _, checks in results if checks.two_year_sharpe is not None]
     return (max(sharpes, default=0.0), max(two_ys, default=0.0))
+
+
+def _result_rank(result):
+    _, _, alpha, checks = result
+    metrics = _metrics(alpha)
+    sharpe = metrics["sharpe"]
+    return (
+        checks.hard_fail_ra_count,
+        0 if (sharpe or 0) > 0 else 1,
+        -abs(sharpe or 0),
+        -(metrics["fitness"] or 0),
+    )
+
+
+def _rank_results(results):
+    unique = {}
+    for result in results:
+        _, settings, alpha, _ = result
+        key = (alpha.get("id"), settings.get("decay"), settings.get("neutralization"))
+        unique.setdefault(key, result)
+    return sorted(unique.values(), key=_result_rank)
+
+
+def _settings_rank(result):
+    _, _, alpha, checks = result
+    metrics = _metrics(alpha)
+    combined = (metrics["fitness"] or 0) + (metrics["sharpe"] or 0)
+    return (
+        checks.hard_fail_ra_count,
+        -combined,
+        -abs(metrics["sharpe"] or 0),
+    )
+
+
+def _stage2_progress(results):
+    ranked = _rank_results(results)
+    sharpes = [abs(m["sharpe"]) for _, _, alpha, _ in results if (m := _metrics(alpha))["sharpe"] is not None]
+    two_ys = [checks.two_year_sharpe for _, _, _, checks in results if checks.two_year_sharpe is not None]
+    fitness = [
+        metrics["fitness"] for _, _, alpha, _ in results
+        if (metrics := _metrics(alpha))["fitness"] is not None and (metrics["sharpe"] or 0) >= 1.2
+    ]
+    risk_gaps = []
+    for _, _, _, checks in results:
+        risk = checks.risk_neutralized or {}
+        gaps = []
+        for key, target in (("sharpe", 1.0), ("fitness", 0.7), ("margin", 0.0005)):
+            value = number(risk.get(key))
+            if value is not None:
+                gaps.append(target - value)
+        if gaps:
+            risk_gaps.append(max(0.0, max(gaps)))
+    return {
+        "best_abs_sharpe": max(sharpes, default=0.0),
+        "best_2y_sharpe": max(two_ys, default=0.0),
+        "min_hard_fail_ra": ranked[0][3].hard_fail_ra_count if ranked else None,
+        "best_fitness": max(fitness, default=0.0),
+        "best_risk_neut_gap": min(risk_gaps) if risk_gaps else None,
+    }
+
+
+def _progress_made(previous, current):
+    if current["best_abs_sharpe"] >= previous["best_abs_sharpe"] + 0.03:
+        return True
+    if current["best_2y_sharpe"] >= previous["best_2y_sharpe"] + 0.03:
+        return True
+    if (previous["min_hard_fail_ra"] is not None and current["min_hard_fail_ra"] is not None
+            and current["min_hard_fail_ra"] <= previous["min_hard_fail_ra"] - 1):
+        return True
+    if current["best_fitness"] >= previous["best_fitness"] + 0.05:
+        return True
+    return (previous["best_risk_neut_gap"] is not None and current["best_risk_neut_gap"] is not None
+            and current["best_risk_neut_gap"] <= previous["best_risk_neut_gap"] - 0.05)
+
+
+def _trim_prompt_payload(payload, keys, *, limit=10000):
+    while len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > limit:
+        for key in keys:
+            value = payload.get(key)
+            if isinstance(value, list) and value:
+                value.pop()
+                break
+        else:
+            return payload
+    return payload
 
 
 def _enqueue_polish_seed(store, parent_seed: dict, *, alpha_id: str, expr: str, alpha: dict,
@@ -203,6 +290,51 @@ class RegularTrackRunner:
     def _simulation_slot(self):
         return self.sim_gate.slot(ready_check=self._wait_ready) if self.sim_gate is not None else nullcontext()
 
+    def _sync_active_settings(self, results, active_settings):
+        if not results:
+            return active_settings
+        _, settings, alpha, checks = min(results, key=_settings_rank)
+        updated = {
+            "decay": settings.get("decay", active_settings.get("decay")),
+            "neutralization": settings.get("neutralization", active_settings.get("neutralization")),
+        }
+        if updated != {
+            "decay": active_settings.get("decay"),
+            "neutralization": active_settings.get("neutralization"),
+        }:
+            active_settings.update(updated)
+            self._event("ACTIVE_SETTINGS_UPDATED", {
+                "alpha_id": alpha.get("id"), **updated,
+                "hard_fail_ra_count": checks.hard_fail_ra_count,
+            })
+        return active_settings
+
+    def _local_selfcorr_warning(self, results):
+        ranked = _rank_results(results)
+        if not ranked:
+            return None
+        _, settings, alpha, _ = ranked[0]
+        aid = alpha.get("id")
+        sharpe = _metrics(alpha)["sharpe"]
+        if not isinstance(aid, str) or not aid or sharpe is None or abs(sharpe) < 1.3:
+            return None
+        daily = getattr(self, "_local_pnl", {}).get(aid)
+        try:
+            if daily is None:
+                daily = pnl_to_daily_returns(self._brain("get_alpha_pnl", aid))
+                self._local_pnl[aid] = daily
+            if self.os_pool is None:
+                self.os_pool = self.pnl_cache.sync_region(GuardedOSClient(self), settings["region"])
+            own, _ = compute_local_self_correlation(
+                daily, {key: value for key, value in self.os_pool.items() if key != aid},
+            )
+        except CaptchaRequiredError:
+            raise
+        except (BrainError, ValueError, TypeError, KeyError) as exc:
+            self._event("LOCAL_SELFCORR_UNAVAILABLE", {"alpha_id": aid, "error": type(exc).__name__}, "WARNING")
+            return None
+        return own if own is not None and own > 0.60 else None
+
     def _release_undelivered_batch(self, ny_date, batch_id, reason, *, http_status=None):
         released = self.store.rollback_undelivered_batch(ny_date, batch_id)
         payload = {"batch_id": batch_id, "reason": reason, "released": released}
@@ -213,8 +345,8 @@ class RegularTrackRunner:
 
     def _call(self, role, instruction, payload):
         message = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-        if len(message.encode("utf-8")) + len(instruction.encode("utf-8")) >= 6000:
-            raise ValueError(f"{self.track} prompt exceeds the 6 KB limit")
+        if len(message.encode("utf-8")) + len(instruction.encode("utf-8")) >= 14000:
+            raise ValueError(f"{self.track} prompt exceeds the 14 KB limit")
         self._wait_ready()
         result = self.router.call_json(role, instruction, message)
         self._event("LLM_USAGE", {"role": role, "model": result.model, "provider": result.provider,
@@ -231,6 +363,8 @@ class RegularTrackRunner:
     def _execute_batch(self, run_id, phase, exprs, settings, sim_mode):
         if self.batches >= self.max_batches or not exprs:
             return []
+        if not hasattr(self, "recent_errors"):
+            self.recent_errors = []
         self._wait_ready()
         exprs = list(exprs[:MAX_MULTISIM_JOBS])
         if isinstance(settings, list):
@@ -255,6 +389,13 @@ class RegularTrackRunner:
         reserved = False
         sent = False
         location = None
+        batch_errors = []
+
+        def remember_error(message):
+            clean = " ".join(str(message or "").split())[:120]
+            if clean and clean not in batch_errors and len(batch_errors) < 2:
+                batch_errors.append(clean)
+
         try:
             with self._simulation_slot():
                 self._wait_ready()
@@ -307,6 +448,8 @@ class RegularTrackRunner:
                     if not retry and (progress.get("children") or progress.get("alpha")):
                         break
                     if status in _FAILURE:
+                        remember_error(status)
+                        self.recent_errors = [*batch_errors, *self.recent_errors][:2]
                         for job in jobs:
                             self.store.finish_simulation(job["fingerprint"], {"status": status})
                         self.store.update_batch(batch_id, status)
@@ -324,7 +467,10 @@ class RegularTrackRunner:
             for job, child in zip(jobs, children):
                 alpha = child.get("alpha") or {}
                 status = (child.get("simulation") or {}).get("status")
+                message = (child.get("simulation") or {}).get("message")
                 alpha_id = alpha.get("id") or (child.get("simulation") or {}).get("alpha")
+                if status in _FAILURE or (not alpha_id and message):
+                    remember_error(message or status)
                 actual_expr = (alpha.get("regular") or {}).get("code")
                 job_settings = job["settings_json"]
                 if actual_expr and _fingerprint(actual_expr, job_settings, sim_mode) != job["fingerprint"]:
@@ -344,11 +490,11 @@ class RegularTrackRunner:
                     matches_themes=int(any(r["name"] == "MATCHES_THEMES" and r.get("result") == "PASS" for r in check_rows)),
                     risk_neut_json=checks.risk_neutralized,
                     raw_summary_json={"checks_available": checks.checks_available,
-                                      **({"error_message": str((child.get("simulation") or {}).get("message"))[:300]}
-                                         if (child.get("simulation") or {}).get("message") else {})}), evidence)
+                                      **({"error_message": str(message)[:300]} if message else {})}), evidence)
                 if alpha_id and status not in _FAILURE:
                     results.append((job["expression"], job_settings, {**alpha, "id": alpha_id}, checks))
             self.store.update_batch(batch_id, "COMPLETE")
+            self.recent_errors = [*batch_errors, *self.recent_errors][:2]
         except (CaptchaRequiredError, RunInterrupted) as exc:
             if reserved and not sent and location is None:
                 self._release_undelivered_batch(ny_date, batch_id, type(exc).__name__)
@@ -414,6 +560,7 @@ class RegularTrackRunner:
             raise ValueError("max_batches must be positive")
         self.seed, self.run_id, self.sleep = seed, uuid4().hex, sleep_fn
         self.ready, self.batches, self.max_batches, self.os_pool = [], 0, max_batches, None
+        self.recent_errors, self._local_pnl = [], {}
         self._init_seed()
         self.activity = {"seed_id": seed["seed_id"], "run_id": self.run_id, "phase": "PROFILE", "track": self.track}
         self.store.upsert_run(run_id=self.run_id, seed_id=seed["seed_id"], track=self.track,

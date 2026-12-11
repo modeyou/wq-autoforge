@@ -48,8 +48,47 @@ def test_research_memory_classifies_promising_dead_and_lessons(tmp_path):
     )
 
     mem = build_research_memory(store, limit_runs=20)
-    assert [row["dataset_id"] for row in mem["dead_datasets_cooldown"]] == ["weak_ds"]
+    assert mem["dead_datasets_cooldown"] == []
+    assert [row["dataset_id"] for row in mem["needs_second_angle"]] == ["weak_ds"]
     assert [row["dataset_id"] for row in mem["promising_to_iterate"]] == ["risk68"]
     assert mem["promising_to_iterate"][0]["best_abs_sharpe"] == 1.45
     assert len(mem["lessons"]) == 1
     assert "ts_decay_linear" in mem["lessons"][0]["content"]
+
+
+def test_dead_dataset_requires_two_runs_and_real_repeated_evidence(tmp_path):
+    store = AutoforgeStore(tmp_path / "cooldown.sqlite")
+    for run_id in ("weak_1", "weak_2"):
+        seed_id = f"seed_{run_id}"
+        store.upsert_idea_seed(
+            seed_id=seed_id, track="theme", region="USA", universe="TOP3000", delay=1,
+            dataset_id="weak_repeat", hypothesis="weak", prototype_expressions_json=[],
+            stop_criteria_json={},
+        )
+        store.upsert_run(run_id=run_id, seed_id=seed_id, track="theme", objective="weak",
+                         status="EXHAUSTED", budget_total=8, budget_used=8)
+    for index in range(8):
+        store.record_simulation(
+            fingerprint=f"weak_fp_{index}", run_id="weak_1" if index < 4 else "weak_2",
+            expression=f"rank(a{index})", settings_json={}, status="COMPLETE",
+            alpha_id=f"weak_{index}", sharpe=0.2, fitness=0.1, raw_summary_json={},
+        )
+    for run_id in ("error_1", "error_2"):
+        seed_id = f"seed_{run_id}"
+        store.upsert_idea_seed(
+            seed_id=seed_id, track="theme", region="USA", universe="TOP3000", delay=1,
+            dataset_id="error_repeat", hypothesis="errors", prototype_expressions_json=[],
+            stop_criteria_json={},
+        )
+        store.upsert_run(run_id=run_id, seed_id=seed_id, track="theme", objective="errors",
+                         status="STUCK", budget_total=10, budget_used=10)
+    for index in range(10):
+        store.record_simulation(
+            fingerprint=f"error_fp_{index}", run_id="error_1" if index < 5 else "error_2",
+            expression=f"rank(e{index})", settings_json={}, status="ERROR",
+            alpha_id=f"error_{index}", raw_summary_json={},
+        )
+    memory = build_research_memory(store, limit_runs=20)
+    assert {row["dataset_id"] for row in memory["dead_datasets_cooldown"]} == {
+        "weak_repeat", "error_repeat",
+    }

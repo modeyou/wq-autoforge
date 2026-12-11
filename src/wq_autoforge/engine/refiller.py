@@ -19,6 +19,7 @@ from ..brain.client import BrainClient, BrainHTTPError, CaptchaReadGuard, Captch
 from ..config import Config, REFILL_BACKENDS
 from ..filelock import file_lock
 from ..gates.ast_corrector import correct_expression
+from ..gates.field_quality import public_field_profile, ranked_field_profiles
 from ..gates.operators import OperatorCatalog
 from ..llm.router import LLMError, LLMRouter
 from ..ops.daily_brief import _rows, list_active_themes, pyramid_targets
@@ -43,7 +44,7 @@ _SCOUT_SYSTEM = (
     "to VECTOR fields and avoid banned operators in Pyramid. Allowed seed keys ONLY: track, region, universe, delay, "
     "dataset_id, hypothesis, prototype_expressions, priority, theme_id, pyramid_key, stop_criteria, notes. "
     "Use empty string '' instead of null for unused optional string fields (theme_id, pyramid_key, dataset_id, notes), "
-    "and stop_criteria MUST be a JSON object such as {\"min_quick_sharpe\":1.0} (never a string). "
+    "and stop_criteria MUST be a JSON object such as {\"min_quick_sharpe\":0.85} (never a string). "
     "Lessons use id, region, category and content, optionally delay and field_type. Never submit alphas or include credentials."
 )
 
@@ -112,13 +113,11 @@ def _low_usage(row):
     return (count is None, count or 0, str(row.get("id") or ""))
 
 
-def _fields(rows):
-    return [{k: row.get(k) for k in ("id", "type", "alphaCount")}
-            for row in sorted(rows, key=_low_usage)
-            if isinstance(row.get("id"), str) and row["id"]][:6]
+def _fields(rows, *, limit=6):
+    return [public_field_profile(profile) for profile in ranked_field_profiles(rows, limit=limit)]
 
 
-def _theme_datasets(brain, themes, dead):
+def _theme_datasets(brain, themes, dead, field_meta_by_scope=None):
     scopes = defaultdict(list)
     for theme in themes:
         match = _THEME_SCOPE.search(str(theme.get("name") or ""))
@@ -145,12 +144,16 @@ def _theme_datasets(brain, themes, dead):
                 break
         for dataset_id, rows in groups.items():
             if fields := _fields(rows):
+                if field_meta_by_scope is not None:
+                    field_meta_by_scope[(region, universe, 1, dataset_id)] = {
+                        row["id"]: row for row in rows if isinstance(row.get("id"), str)
+                    }
                 datasets.append({"region": region, "universe": universe, "delay": 1, "dataset_id": dataset_id,
                                  "theme_ids": theme_ids, "fields": fields})
     return sorted(datasets, key=lambda row: _low_usage(row["fields"][0]))[:10]
 
 
-def _pyramid_datasets(brain, targets, dead):
+def _pyramid_datasets(brain, targets, dead, field_meta_by_scope=None):
     def d1(key, limit):
         return [cell for cell in targets[key] if cell["delay"] == 1][:limit]
 
@@ -164,9 +167,14 @@ def _pyramid_datasets(brain, targets, dead):
                    and (region, row["id"]) not in dead]
         for row in sorted(options, key=_low_usage)[:3]:
             dataset_id = row["id"]
-            fields = _fields(_rows(brain.get_datafields(region=region, universe=universe, delay=1,
-                                        dataset_id=dataset_id, limit=10), "results"))
+            rows = _rows(brain.get_datafields(region=region, universe=universe, delay=1,
+                                 dataset_id=dataset_id, limit=50), "results")
+            fields = _fields(rows, limit=8)
             if fields:
+                if field_meta_by_scope is not None:
+                    field_meta_by_scope[(region, universe, 1, dataset_id)] = {
+                        field["id"]: field for field in rows if isinstance(field.get("id"), str)
+                    }
                 output.append({**cell, "dataset_id": dataset_id, "universe": universe, "fields": fields})
     return output
 
@@ -373,13 +381,14 @@ class CommanderRefiller:
         dead = {(row["region"], row["dataset_id"]) for row in memory["dead_datasets_cooldown"]}
         pending = {(s["track"], s["region"], s["dataset_id"])
                    for s in self.store.list_idea_seeds("PENDING", limit=200)}
+        field_meta_by_scope = {}
         self._check_captcha()
         with self.brain_factory(data_dir=self.data) as client:
             brain = CaptchaReadGuard(self.store, client)
             themes = sorted(list_active_themes(brain), key=lambda t: -(number(t.get("multiplier")) or 0))[:2]
-            theme_data = _theme_datasets(brain, themes, dead)
+            theme_data = _theme_datasets(brain, themes, dead, field_meta_by_scope)
             targets = pyramid_targets(brain, current_ny_season(), tracks.pyramid.pyramid_complete_count)
-            pyramid_data = _pyramid_datasets(brain, targets, dead)
+            pyramid_data = _pyramid_datasets(brain, targets, dead, field_meta_by_scope)
             catalog = OperatorCatalog.from_platform_json(brain.get_operators())
         cfg = plan.commander_refill
         packet = {
@@ -438,9 +447,12 @@ class CommanderRefiller:
                 continue
             if seed.track in {"theme", "pyramid"}:
                 banned = tracks.pyramid.banned_operators if seed.track == "pyramid" else ()
+                field_meta = field_meta_by_scope.get((seed.region, seed.universe, seed.delay, seed.dataset_id))
                 seed.prototype_expressions = list(dict.fromkeys(
                     check.fixed_expr for expr in seed.prototype_expressions
-                    if (check := correct_expression(expr, catalog, track=seed.track, banned_operators=banned)).ok
+                    if (check := correct_expression(
+                        expr, catalog, track=seed.track, banned_operators=banned, field_meta=field_meta,
+                    )).ok
                     and check.fixed_expr
                 ))
                 if not seed.prototype_expressions:

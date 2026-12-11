@@ -88,7 +88,12 @@ def test_quick_full_persistence_and_description(tmp_path):
         assert "theme" not in fetch.call_args.kwargs
     assert out["status"] == "DONE" and out["candidates"] == ["a2_0"]
     assert [mode for _, _, mode in brain.submissions] == ["QUICK", "FULL"]
-    assert all(settings["maxTrade"] == "ON" and settings["truncation"] == 0.08 for _, settings, _ in brain.submissions)
+    assert all(
+        all(settings["maxTrade"] == "ON" and settings["truncation"] == 0.08 for settings in (
+            submitted if isinstance(submitted, list) else [submitted]
+        ))
+        for _, submitted, _ in brain.submissions
+    )
     prompt = json.loads(call.call_args_list[0].args[2])
     assert prompt["target_new_operators"] == ["ts_rank"] and "add" not in prompt["operators"]
     candidate = store.get_candidate("a2_0")
@@ -99,7 +104,7 @@ def test_quick_full_persistence_and_description(tmp_path):
     assert notify.send_card.call_args.args[-1] == "green"
     assert store.list_track_simulations("pyramid")[0]["risk_neut_json"]["fitness"] == 0.9
     assert store.get_runtime_kv("pyramid_batch_counter") == 1
-    assert store.get_track_daily_sim_count(ny_now().date().isoformat(), "pyramid") == 2
+    assert store.get_track_daily_sim_count(ny_now().date().isoformat(), "pyramid") == 8
 
 
 @pytest.mark.parametrize("status,count,expected", [
@@ -142,7 +147,7 @@ def test_cheap_gate_rejects_before_platform_audits(tmp_path, mutate, gate):
     runner, seed, store, brain, _, _ = setup(tmp_path)
     brain.change = mutate
     assert run(runner, seed)["status"] == "STUCK"
-    assert brain.audit == [] and not brain.tagging
+    assert all(kind == "pnl" for kind, _ in brain.audit) and not brain.tagging
     assert store.list_events(event_type="CANDIDATE_REJECTED")[0]["payload_json"]["gate"] == gate
 
 
@@ -267,7 +272,7 @@ def test_repair_rotates_twice_only_if_prechecks_fail(tmp_path):
     assert run(runner, seed, max_batches=3)["batches"] == 3
     assert router.roles == ["expand_variants", "repair_candidate", "repair_candidate"]
     assert {batch["phase"] for batch in store.list_batches()} == {"FULL", "REPAIR_1", "REPAIR_2"}
-    assert not brain.audit
+    assert all(kind == "pnl" for kind, _ in brain.audit)
 
 
 def test_pyramid_catches_llm_error_during_quick_repair(tmp_path):
@@ -282,6 +287,7 @@ def test_pyramid_catches_llm_error_during_quick_repair(tmp_path):
     brain.quick_sharpe = 0.9
     runner, seed, store, _, router, _ = setup(
         tmp_path, brain=brain, router=RepairFailingRouter([wrapped(1)]),
+        criteria={"min_quick_sharpe": 1.0},
     )
     out = run(runner, seed, max_batches=3)
     assert out["status"] == "EXHAUSTED"

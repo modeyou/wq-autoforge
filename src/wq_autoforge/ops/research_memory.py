@@ -84,7 +84,7 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
                 if len(bucket["diagnoses"]) < 3:
                     bucket["diagnoses"].append(str(payload["diagnosis"])[:220])
 
-    promising, dead, winners = [], [], []
+    promising, dead, winners, second_angle = [], [], [], []
     for key, row in groups.items():
         item = {
             "track": row["track"],
@@ -106,8 +106,12 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
             winners.append(item)
         elif row["best_abs_sharpe"] is not None and row["best_abs_sharpe"] >= 0.55:
             promising.append(item)
-        elif row["ok_sims"] > 0 or row["error_sims"] >= 4:
+        elif (row["runs"] >= 2 and row["ok_sims"] >= 8
+              and (row["best_abs_sharpe"] is None or row["best_abs_sharpe"] < 0.50)) or (
+                  row["runs"] >= 2 and row["ok_sims"] == 0 and row["error_sims"] >= 10):
             dead.append(item)
+        elif row["runs"] <= 1:
+            second_angle.append(item)
 
     promising.sort(key=lambda r: -(r["best_abs_sharpe"] or 0))
     dead.sort(key=lambda r: (r["best_abs_sharpe"] is None, r["best_abs_sharpe"] or 0))
@@ -115,6 +119,10 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
         "total_runs_analyzed": len(runs),
         "ready_winners": winners,
         "promising_to_iterate": promising[:15],
+        "needs_second_angle": [
+            {k: r[k] for k in ("track", "region", "dataset_id", "runs", "best_abs_sharpe", "ok_sims", "error_sims")}
+            for r in second_angle[:20]
+        ],
         "dead_datasets_cooldown": [
             {k: r[k] for k in ("track", "region", "dataset_id", "runs", "best_abs_sharpe", "ok_sims", "error_sims")}
             for r in dead[:20]

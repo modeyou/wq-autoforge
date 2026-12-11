@@ -32,7 +32,7 @@ def test_http_fallback_uses_configured_order_and_reports_actual_model(failures):
     def handler(request):
         body = json.loads(request.content)
         assert request.url.path == "/v1/responses"
-        assert body["reasoning"] == {"effort": "low"}
+        assert body["reasoning"] == {"effort": "high"}
         requests.append(body["model"])
         return httpx.Response(502) if len(requests) <= failures * 3 else _answer()
 

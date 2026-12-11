@@ -14,6 +14,7 @@ from ..gates.checks import (
 )
 from ..gates.correlation import compute_local_self_correlation, pnl_to_daily_returns
 from ..gates.diversity import check_batch_diversity, compute_diversity_scorecard
+from ..gates.field_quality import ranked_field_profiles
 from ..gates.fingerprint import canonical_settings_dict, expression_similarity
 from ..gates.operators import OperatorCatalog, PYRAMID_BANNED_OPERATORS
 from ..gates.repair_playbook import select_repair_recipes
@@ -22,7 +23,9 @@ from ..llm.router import LLMError
 from ..notify.feishu import FeishuError
 from ..ops.genius_rank import number
 from ._common import (BudgetExhausted, GuardedOSClient, RegularTrackRunner, _ROTATIONS,
-                      _enqueue_polish_seed, _fingerprint, _flip_sign, _live_choices, _metrics, _regional_lessons, _scorecard, _stage2_best)
+                      _enqueue_polish_seed, _fingerprint, _flip_sign, _live_choices, _metrics,
+                      _progress_made, _rank_results, _regional_lessons, _scorecard, _stage2_progress,
+                      _trim_prompt_payload)
 
 _NEUTS = ("SUBINDUSTRY", "INDUSTRY", "SECTOR", "STATISTICAL", "SLOW_AND_FAST")
 
@@ -78,11 +81,14 @@ class PyramidTrackRunner(RegularTrackRunner):
         )) if isinstance(target, list) else []
         status = criteria.get("ppa_status")
         self.ppa_status = 403 if type(status) is int and status == 403 else None
-        fields = sorted(self.field_meta, key=lambda field: (number(self.field_meta[field].get("alphaCount")) is None,
-                                                           number(self.field_meta[field].get("alphaCount")) or 0, field))
-        floors = {row["field"]: row.get("window_floor") for row in self.prior.get("fields", [])}
-        self.field_profiles = [{"id": field, "type": self.field_meta[field]["type"], "window_floor": floors.get(field)}
-                               for field in fields if isinstance(self.field_meta[field].get("type"), str)][:12]
+        prior_fields = {row["field"]: row for row in self.prior.get("fields", [])}
+        self.field_profiles = [
+            {key: value for key, value in profile.items() if key not in {"coverage_raw"}}
+            for profile in ranked_field_profiles(
+                list(self.field_meta.values()), prior_by_id=prior_fields, limit=16,
+            )
+            if isinstance(profile.get("type"), str)
+        ]
         self._event("PYRAMID_SCOPE", {"pyramid_key": self.seed.get("pyramid_key"), "quick": self.quick,
                                      "fields": len(self.field_meta), "ppa_status": self.ppa_status,
                                      "operator_cap": self._op_cap(), "target_new_operators": self.target_new_operators[:12]})
@@ -147,7 +153,11 @@ class PyramidTrackRunner(RegularTrackRunner):
 
     def _prompt(self, role, instruction, *, return_diagnosis=False, **payload):
         targets = self.target_new_operators[:12]
-        operators = list(dict.fromkeys([*targets, *self.allowed]))
+        operators = self.catalog.prompt_subset(
+            "REGULAR", banned_operators=self.banned,
+            include_vector=any(profile.get("type") == "VECTOR" for profile in self.field_profiles),
+            priority_ops=targets,
+        )
         lessons = _regional_lessons(self.store, self.seed["region"])
         message = {"dataset": self.seed["dataset_id"], "hypothesis": self.seed["hypothesis"][:320],
                    "fields": list(self.field_profiles), "operators": operators, "target_new_operators": targets,
@@ -158,9 +168,10 @@ class PyramidTrackRunner(RegularTrackRunner):
             "deduplication can still fill a 10-child MultiSim. "
         ) + instruction
         instruction += " " + self._rules()
-        for key in ("prototypes", "lessons", "repair_playbook", "scorecard", "top_performers", "failures", "fields", "operators", "target_new_operators"):
-            while message.get(key) and len(json.dumps(message, ensure_ascii=False).encode("utf-8")) > 4400:
-                message[key].pop()
+        _trim_prompt_payload(message, (
+            "lessons", "operators", "fields", "prototypes", "scorecard",
+            "repair_playbook", "top_performers", "failures", "target_new_operators",
+        ))
         data = self._call(role, instruction, message)
         variants = self._variants(data)[:12]
         if return_diagnosis:
@@ -190,10 +201,15 @@ class PyramidTrackRunner(RegularTrackRunner):
             return []
         decay = settings["decay"]
         direction = 1 if turnover is not None and turnover > 0.22 else -1 if turnover is not None and turnover < 0.08 else 0
-        grid = sorted((d for d in (0, 2, 4, 8, 12) if d != decay),
+        grid = sorted((d for d in (0, 2, 4, 8, 12, 16, 20) if d != decay),
                       key=lambda d: ((d - decay) * direction < 0, abs(d - decay), d))
         decays = [{**settings, "decay": d} for d in grid]
-        neuts = [{**settings, "neutralization": n} for n in self.neuts
+        risk_order = ("STATISTICAL", "SLOW_AND_FAST", "FAST", "CROWDING", "REVERSION_AND_MOMENTUM")
+        margin_order = ("FAST", "CROWDING")
+        preferred = margin_order if (metrics["margin"] or 0) < 0.0005 else risk_order
+        neutral_order = [n for n in preferred if n in self.neuts]
+        neutral_order.extend(n for n in self.neuts if n not in neutral_order)
+        neuts = [{**settings, "neutralization": n} for n in neutral_order
                  if n != settings["neutralization"] and n != "NONE"]
         return (neuts[:2] + decays + neuts[2:] if borderline else decays + neuts)[:6]
 
@@ -217,15 +233,22 @@ class PyramidTrackRunner(RegularTrackRunner):
         return self._precheck(result)[0] is None
 
     def _pending_failures(self, results):
-        return [{"expr": expr[:160], "failed_RA": [r["name"] for r in checks.failed_items if r["failed_ra"]][:6],
-                 "riskNeutralized_gaps": self._risk_gaps(checks), "2Y_Sharpe": checks.two_year_sharpe,
-                 "turnover": _metrics(alpha)["turnover"], "margin": _metrics(alpha)["margin"],
-                 "operatorCount": checks.operator_count, "maxTrade": (alpha.get("settings") or {}).get("maxTrade")}
-                for expr, _, alpha, checks in results[:4]]
+        failures = []
+        for expr, settings, alpha, checks in _rank_results(results)[:4]:
+            metrics = _metrics(alpha)
+            failures.append({
+                "expr": expr[:160], "failed_RA": [r["name"] for r in checks.failed_items if r["failed_ra"]][:6],
+                "riskNeutralized_gaps": self._risk_gaps(checks), "2Y_Sharpe": checks.two_year_sharpe,
+                "sharpe": metrics["sharpe"], "fitness": metrics["fitness"],
+                "turnover": metrics["turnover"], "margin": metrics["margin"],
+                "decay": settings.get("decay"), "neutralization": settings.get("neutralization"),
+                "operatorCount": checks.operator_count, "maxTrade": (alpha.get("settings") or {}).get("maxTrade"),
+            })
+        return failures
 
     def _pipeline(self):
         self._profile()
-        threshold = number(self.seed["stop_criteria_json"].get("min_quick_sharpe", 1.0))
+        threshold = number(self.seed["stop_criteria_json"].get("min_quick_sharpe", 0.85))
         if threshold is None or threshold < 0:
             raise ValueError("min_quick_sharpe must be finite and nonnegative")
         prototypes = self.seed["prototype_expressions_json"]
@@ -246,6 +269,12 @@ class PyramidTrackRunner(RegularTrackRunner):
             if not scores:
                 return "STUCK", "QUICK returned no verified Sharpe"
             best = max(abs(sharpe) for _, sharpe in scores)
+            zero_ratio = sum(1 for _, sharpe in scores if sharpe == 0) / len(scores)
+            if zero_ratio >= 0.5 and best < 0.3:
+                self._event("QUICK_LOW_DATA_QUALITY", {
+                    "zero_sharpe_ratio": round(zero_ratio, 2), "best_abs_sharpe": best,
+                }, "WARNING")
+                return "EXHAUSTED", "QUICK data quality too low"
             if 0.50 <= best < threshold and self.batches < self.max_batches - 1:
                 try:
                     pivot_raw, diag = self._prompt(
@@ -270,11 +299,13 @@ class PyramidTrackRunner(RegularTrackRunner):
                 return "EXHAUSTED", "QUICK Sharpe below pre-registered floor"
             promoted = [_flip_sign(expr) if sharpe < 0 else expr
                         for expr, sharpe in sorted(scores, key=lambda item: -abs(item[1]))
-                        if abs(sharpe) >= max(1.0, threshold)]
-            expressions = self._valid(promoted, "FULL")
+                        if abs(sharpe) >= threshold]
+            expressions, full_settings = self._promoted_full_jobs(promoted, scores)
             if not expressions:
                 return "STUCK", "no QUICK expression cleared FULL promotion"
-        results = self._execute_batch(self.run_id, "FULL", expressions, self.settings, "FULL")
+        else:
+            full_settings = self.settings
+        results = self._execute_batch(self.run_id, "FULL", expressions, full_settings, "FULL")
         try:
             self._improve(expressions, results)
         except BudgetExhausted:
@@ -334,54 +365,100 @@ class PyramidTrackRunner(RegularTrackRunner):
                 break
         return fit_exprs, fit_settings
 
+    def _promoted_full_jobs(self, promoted, scores):
+        valid = self._valid(promoted, "FULL", allow_tuning=True)
+        if not valid:
+            return [], self.settings
+        if len(valid) >= 6:
+            return valid, self.settings
+        jobs = [(expr, dict(self.settings)) for expr in valid]
+        anchors = []
+        for expr, sharpe in sorted(scores, key=lambda item: -abs(item[1])):
+            fixed = self._valid(
+                [_flip_sign(expr) if sharpe < 0 else expr], "FULL", allow_tuning=True,
+            )
+            if fixed and fixed[0] not in anchors:
+                anchors.append(fixed[0])
+            if len(anchors) == 2:
+                break
+        for expr in anchors:
+            for decay in (2, 4, 8, 16, 20):
+                jobs.append((expr, {**self.settings, "decay": decay}))
+            for neutralization in self.neuts[:2]:
+                jobs.append((expr, {**self.settings, "neutralization": neutralization}))
+        packed, seen = [], set()
+        for expr, settings in jobs:
+            key = (expr, settings.get("decay"), settings.get("neutralization"))
+            if key not in seen:
+                seen.add(key)
+                packed.append((expr, settings))
+            if len(packed) == 10:
+                break
+        return [item[0] for item in packed], [item[1] for item in packed]
+
     def _improve(self, expressions, results):
         seen = list(expressions)
+        active_settings = dict(self.settings)
+        self._sync_active_settings(results, active_settings)
         flipped = self._flip_negative_expressions(results, seen)
         fit_exprs, fit_settings = self._fit_candidates(results, limit=10 - len(flipped))
         packed_exprs = [*flipped, *fit_exprs]
-        packed_settings = [self.settings] * len(flipped) + fit_settings
+        packed_settings = [active_settings] * len(flipped) + fit_settings
         phase = "FLIP_FIT" if flipped and fit_exprs else "FLIP" if flipped else "FIT"
         if packed_exprs and self.batches < self.max_batches - (0 if any(map(self._qualified, results)) else 2):
             results.extend(self._execute_batch(self.run_id, phase, packed_exprs, packed_settings, "FULL"))
-        best_s, best_2y = _stage2_best(results)
-        max_rounds = 6 if (best_s >= 1.3 or best_2y >= 1.2) else 4
+            self._sync_active_settings(results, active_settings)
+        progress = _stage2_progress(results)
+        max_rounds = 6 if (progress["best_abs_sharpe"] >= 1.3 or progress["best_2y_sharpe"] >= 1.2) else 4
         stale_rounds = 0
         for rnd in range(1, max_rounds + 1):
             if self.batches >= self.max_batches or any(map(self._qualified, results)):
                 break
             self._ensure_quota()
             failures = self._pending_failures(results)
+            if rnd >= 2:
+                self_corr = self._local_selfcorr_warning(results)
+                if self_corr is not None:
+                    failures.insert(0, {"check": "SELF_CORRELATION", "value": round(self_corr, 4)})
             recipes = select_repair_recipes(json.dumps(failures, ensure_ascii=False), max_recipes=3)
             raw, diag = self._prompt(
                 "repair_candidate",
-                "Compare top_performers against failures, diagnose in 1-2 sentences what lifts Fitness / 2Y Sharpe / margin / "
-                "riskNeutralized / lowers ProdCorr, and apply matching 'repair_playbook' recipes with full structural freedom "
-                "(auxiliary fields, orthogonalization, bucketing, nonlinear transforms).",
+                "Return 10-12 variants: the first 5 must perform single-axis targeted repairs from "
+                "top_performers/failures, including redundant-operator pruning and same-dataset high-coverage auxiliary "
+                "field replacement; the last 5 must attempt bold structural transitions or target_new_operators. "
+                "Use recent_errors and the repair_playbook to lift Fitness / 2Y Sharpe / margin / riskNeutralized "
+                "and lower ProdCorr.",
                 return_diagnosis=True, round=rnd, top_performers=_scorecard(results, limit=3),
                 failures=failures, repair_playbook=recipes, rotation_menu=_ROTATIONS,
+                fields=self.field_profiles[:16], active_settings={
+                    "decay": active_settings.get("decay"),
+                    "neutralization": active_settings.get("neutralization"),
+                }, recent_errors=self.recent_errors,
             )
             if diag:
                 self._event("REPAIR_DIAGNOSIS", {"round": rnd, "diagnosis": diag})
             repaired = self._valid(raw, "FULL", pool=seen, allow_tuning=True)
             seen.extend(repaired)
-            batch_res = self._execute_batch(self.run_id, f"REPAIR_{rnd}", repaired, self.settings, "FULL")
+            batch_res = self._execute_batch(self.run_id, f"REPAIR_{rnd}", repaired, active_settings, "FULL")
             results.extend(batch_res)
+            self._sync_active_settings(batch_res, active_settings)
             flipped = self._flip_negative_expressions(batch_res, seen)
             fit_exprs, fit_settings = self._fit_candidates(batch_res, limit=10 - len(flipped))
             packed_exprs = [*flipped, *fit_exprs]
-            packed_settings = [self.settings] * len(flipped) + fit_settings
+            packed_settings = [active_settings] * len(flipped) + fit_settings
             phase = "FLIP_FIT" if flipped and fit_exprs else "FLIP" if flipped else "FIT"
             if packed_exprs and self.batches < self.max_batches:
                 results.extend(self._execute_batch(self.run_id, phase, packed_exprs, packed_settings, "FULL"))
-            new_s, new_2y = _stage2_best(results)
-            if new_s >= best_s + 0.03 or new_2y >= best_2y + 0.03:
-                best_s, best_2y, stale_rounds = max(best_s, new_s), max(best_2y, new_2y), 0
-                if best_s >= 1.3 or best_2y >= 1.2:
+                self._sync_active_settings(results, active_settings)
+            new_progress = _stage2_progress(results)
+            if _progress_made(progress, new_progress):
+                progress, stale_rounds = new_progress, 0
+                if progress["best_abs_sharpe"] >= 1.3 or progress["best_2y_sharpe"] >= 1.2:
                     max_rounds = 6
             else:
                 stale_rounds += 1
                 if rnd >= 2 and stale_rounds >= 2:
-                    self._event("REPAIR_PLATEAU_STOP", {"round": rnd, "best_abs_sharpe": best_s, "best_2y": best_2y})
+                    self._event("REPAIR_PLATEAU_STOP", {"round": rnd, **progress})
                     break
 
     def _after_batch(self, sim_mode):
@@ -590,6 +667,9 @@ class PyramidTrackRunner(RegularTrackRunner):
         if not near:
             return
         best_expr, best_alpha, best_checks, best_gaps = near[0]
+        self_corr = self._local_selfcorr_warning(results)
+        if self_corr is not None:
+            best_gaps = f"{best_gaps}; SELF_CORRELATION={self_corr:.2f}"
         extras = []
         for expr, _, _, _ in near[1:]:
             if all(expression_similarity(expr, prev) <= 0.85 for prev in (best_expr, *extras)):

@@ -13,6 +13,7 @@ from ..gates.checks import (
 )
 from ..gates.correlation import compute_local_self_correlation, pnl_to_daily_returns
 from ..gates.diversity import check_batch_diversity, theme_diversity_axes
+from ..gates.field_quality import ranked_field_profiles
 from ..gates.fingerprint import canonical_settings_dict, expression_similarity
 from ..gates.operators import OperatorCatalog
 from ..gates.repair_playbook import select_repair_recipes
@@ -22,7 +23,8 @@ from ..notify.feishu import FeishuError
 from ..ops.genius_rank import number
 from ._common import (
     BudgetExhausted, GuardedOSClient, RegularTrackRunner, RunInterrupted as RunInterrupted,
-    _ROTATIONS, _enqueue_polish_seed, _fingerprint, _flip_sign, _live_choices, _metrics, _regional_lessons, _scorecard, _stage2_best,
+    _ROTATIONS, _enqueue_polish_seed, _fingerprint, _flip_sign, _live_choices, _metrics,
+    _progress_made, _rank_results, _regional_lessons, _scorecard, _stage2_progress, _trim_prompt_payload,
 )
 
 
@@ -30,7 +32,7 @@ def automatic_limit(tracks, plan) -> int:
     return compute_budget_snapshot(tracks, plan, 0, {})["track_base_limits"]["theme"]
 
 
-def _strict_theme(alpha, checks, seed, scope_3x):
+def _strict_theme(alpha, checks, seed, scope_3x, star_a_fitness):
     rows = (alpha.get("is") or {}).get("checks") or []
     if not checks.checks_available or checks.failed_ra_count or any(
         row["name"] in RA_CHECK_NAMES and row.get("result") != "PASS" for row in rows
@@ -40,19 +42,23 @@ def _strict_theme(alpha, checks, seed, scope_3x):
         return False
     if seed.get("theme_id") and not any(t.get("id") == seed["theme_id"] for t in checks.themes):
         return False
+    metrics = _metrics(alpha)
+    if (metrics["sharpe"] or 0) <= 0 or (metrics["fitness"] or 0) < star_a_fitness:
+        return False
     return not scope_3x or checks.single_dataset
 
 
 def _sweep(alpha, settings, neuts, sweet_spot):
     metrics = _metrics(alpha)
     turnover = metrics["turnover"]
-    if (metrics["sharpe"] or 0) < 1.4 or turnover is None:
+    sharpe = metrics["sharpe"] or 0
+    if turnover is None or not (sharpe >= 1.2 or turnover > 0.25 and sharpe >= 1.0):
         return []
     decay = settings["decay"]
     lo, hi = sweet_spot
     if lo <= turnover <= hi and (metrics["fitness"] or 0) >= 2:
         return []
-    grid = [0, 2, 4, 8, 12]
+    grid = [0, 2, 4, 8, 12, 16, 20]
     direction = 1 if turnover > 0.13 else -1
     # Decay is generally inverse to turnover; use distance as a heuristic, not a predicted result.
     decays = sorted((d for d in grid if d != decay),
@@ -82,6 +88,11 @@ class ThemeTrackRunner(RegularTrackRunner):
         self.catalog = OperatorCatalog.from_platform_json(self._brain("get_operators"))
         options = self._brain("get_platform_setting_options")
         criteria = self.seed["stop_criteria_json"]
+        requested_ops = criteria.get("target_new_operators")
+        self.target_new_operators = list(dict.fromkeys(
+            op for op in requested_ops
+            if isinstance(op, str) and op in self.catalog.valid_names("REGULAR")
+        )) if isinstance(requested_ops, list) else []
         self.quick = supports_simulation_mode(options, "QUICK") and criteria.get("quick", True) is not False
         self.full_explicit = supports_simulation_mode(options, "FULL")
         legal = _live_choices(options, "neutralization", region)
@@ -114,13 +125,11 @@ class ThemeTrackRunner(RegularTrackRunner):
         fields = sorted(self.theme_fields or self.field_meta,
                         key=lambda f: (number(self.field_meta[f].get("alphaCount")) is None,
                                        number(self.field_meta[f].get("alphaCount")) or 0, f))
-        self.field_profiles = []
-        for field in fields:
-            prior = profiles.get(field, {})
-            flags = [flag.split("(", 1)[0] for flag in prior.get("flags", [])]
-            if floor := prior.get("window_floor"):
-                flags.append(f"WINDOW>={floor}")
-            self.field_profiles.append((field[:100], self.field_meta[field].get("type"), flags))
+        selected_rows = [self.field_meta[field] for field in fields]
+        self.field_profiles = [
+            {key: value for key, value in profile.items() if key not in {"coverage_raw"}}
+            for profile in ranked_field_profiles(selected_rows, prior_by_id=profiles, limit=16)
+        ]
         self._event("THEME_SCOPE", {"quick": self.quick, "quick_supported": supports_simulation_mode(options),
                                    "fields": len(self.field_meta), "theme_fields": len(self.theme_fields),
                                    "neutralizations": self.neuts})
@@ -155,17 +164,22 @@ class ThemeTrackRunner(RegularTrackRunner):
         return valid
 
     def _qualified(self, result):
-        return _strict_theme(result[2], result[3], self.seed, self.is_3x)
+        return _strict_theme(
+            result[2], result[3], self.seed, self.is_3x, self.cfg.theme.star_a_fitness,
+        )
 
     def _pending_failures(self, results):
         failures = []
-        for expr, _, alpha, checks in results[:4]:
+        for expr, settings, alpha, checks in _rank_results(results)[:4]:
             rows = (alpha.get("is") or {}).get("checks") or []
             failed_ra = {r["name"] for r in checks.failed_items if r["failed_ra"]}
             selected = [r for r in rows if r["name"] in failed_ra or (
                 r.get("result") != "PASS" and (r["name"] in RA_CHECK_NAMES or r["name"] == "MATCHES_THEMES"))]
+            metrics = _metrics(alpha)
             failures.append({"expr": expr[:200], "checks_available": checks.checks_available,
                              "single_dataset": checks.single_dataset,
+                             "sharpe": metrics["sharpe"], "fitness": metrics["fitness"],
+                             "decay": settings.get("decay"), "neutralization": settings.get("neutralization"),
                              "checks": [{k: r.get(k) for k in ("name", "result", "limit", "value")} for r in selected[:3]]})
         return failures
 
@@ -326,6 +340,9 @@ class ThemeTrackRunner(RegularTrackRunner):
         if not near:
             return
         best_expr, best_alpha, best_checks, best_gaps = near[0]
+        self_corr = self._local_selfcorr_warning(results)
+        if self_corr is not None:
+            best_gaps = f"{best_gaps}; SELF_CORRELATION={self_corr:.2f}"
         extras = []
         for expr, _, _, _ in near[1:]:
             if all(expression_similarity(expr, prev) <= 0.85 for prev in (best_expr, *extras)):
@@ -343,7 +360,7 @@ class ThemeTrackRunner(RegularTrackRunner):
     def _pipeline(self):
         self._profile()
         criteria = self.seed["stop_criteria_json"]
-        threshold = number(criteria.get("min_quick_sharpe", 1.0))
+        threshold = number(criteria.get("min_quick_sharpe", 0.85))
         if threshold is None or threshold < 0:
             raise ValueError("min_quick_sharpe must be finite and nonnegative")
         # Keep live names and morphology in the prompt; trim untrusted prose independently.
@@ -352,13 +369,16 @@ class ThemeTrackRunner(RegularTrackRunner):
         recipes = select_repair_recipes(self.seed["hypothesis"], max_recipes=3) if is_polish else []
         prompt = {"hypothesis": self.seed["hypothesis"][:320],
                   "prototypes": [s[:155] for s in self.seed["prototype_expressions_json"][:4]],
-                  "fields": self.field_profiles[:12], "dataset": self.seed["dataset_id"],
-                  "operators": sorted(self.catalog.valid_names()),
+                  "fields": self.field_profiles[:16 if is_polish else 12], "dataset": self.seed["dataset_id"],
+                  "operators": self.catalog.prompt_subset(
+                      "REGULAR",
+                      include_vector=any(profile.get("type") == "VECTOR" for profile in self.field_profiles),
+                      priority_ops=self.target_new_operators,
+                  ),
                   "must_use_one_of_listed_fields": self.is_3x,
                   **({"repair_playbook": recipes} if recipes else {}),
                   **({"lessons": lessons} if lessons else {})}
-        while len(json.dumps(prompt, ensure_ascii=False).encode("utf-8")) > 4400 and prompt["fields"]:
-            prompt["fields"].pop()
+        _trim_prompt_payload(prompt, ("lessons", "operators", "fields", "prototypes"))
         expand_instr = (
             "Return JSON {expressions:[string]} with 10-12 REGULAR FASTEXPR variants so deterministic "
             "deduplication can still fill a 10-child MultiSim. "
@@ -382,13 +402,23 @@ class ThemeTrackRunner(RegularTrackRunner):
             if not scored:
                 return "STUCK", "QUICK returned no verified Sharpe"
             best = max(abs(s) for _, s in scored)
+            zero_ratio = sum(1 for _, sharpe in scored if sharpe == 0) / len(scored)
+            if zero_ratio >= 0.5 and best < 0.3:
+                self._event("QUICK_LOW_DATA_QUALITY", {
+                    "zero_sharpe_ratio": round(zero_ratio, 2), "best_abs_sharpe": best,
+                }, "WARNING")
+                return "EXHAUSTED", "QUICK data quality too low"
             if 0.50 <= best < threshold and self.batches < self.max_batches - 1:
                 try:
                     pivot_prompt = {"scorecard": _scorecard(quick), "rotation_menu": _ROTATIONS,
-                                    "fields": self.field_profiles[:8], "hypothesis": self.seed["hypothesis"][:250],
-                                    "operators": sorted(self.catalog.valid_names())}
-                    while len(json.dumps(pivot_prompt, ensure_ascii=False).encode("utf-8")) > 4400 and pivot_prompt["fields"]:
-                        pivot_prompt["fields"].pop()
+                                    "fields": self.field_profiles[:12], "hypothesis": self.seed["hypothesis"][:250],
+                                    "operators": self.catalog.prompt_subset(
+                                        "REGULAR", include_vector=any(
+                                            profile.get("type") == "VECTOR" for profile in self.field_profiles
+                                        ),
+                                        priority_ops=self.target_new_operators,
+                                    )}
+                    _trim_prompt_payload(pivot_prompt, ("operators", "fields"))
                     pivot_data = self._call(
                         "repair_candidate",
                         "Return JSON {diagnosis:string,expressions:[string]}. First diagnose in 1-2 sentences WHICH QUICK "
@@ -410,10 +440,12 @@ class ThemeTrackRunner(RegularTrackRunner):
                 return "EXHAUSTED", "QUICK Sharpe below pre-registered floor"
             promoted = [_flip_sign(expr) if s <= -threshold else expr
                         for expr, s in sorted(scored, key=lambda pair: -abs(pair[1])) if abs(s) >= threshold]
-            exprs = self._valid(promoted, "FULL")
+            exprs, full_settings = self._promoted_full_jobs(promoted, scored)
             if not exprs:
                 return "STUCK", "no QUICK expression cleared FULL promotion"
-        results = self._execute_batch(self.run_id, "FULL", exprs, self.settings, "FULL")
+        else:
+            full_settings = self.settings
+        results = self._execute_batch(self.run_id, "FULL", exprs, full_settings, "FULL")
         try:
             self._improve(exprs, results)
         except BudgetExhausted:
@@ -477,55 +509,109 @@ class ThemeTrackRunner(RegularTrackRunner):
                 break
         return fit_exprs, fit_settings
 
+    def _promoted_full_jobs(self, promoted, scores):
+        valid = self._valid(promoted, "FULL", allow_tuning=True)
+        if not valid:
+            return [], self.settings
+        if len(valid) >= 6:
+            return valid, self.settings
+        jobs = [(expr, dict(self.settings)) for expr in valid]
+        anchors = []
+        for expr, sharpe in sorted(scores, key=lambda item: -abs(item[1])):
+            fixed = self._valid(
+                [_flip_sign(expr) if sharpe < 0 else expr], "FULL", allow_tuning=True,
+            )
+            if fixed and fixed[0] not in anchors:
+                anchors.append(fixed[0])
+            if len(anchors) == 2:
+                break
+        for expr in anchors:
+            for decay in (2, 4, 8, 16, 20):
+                jobs.append((expr, {**self.settings, "decay": decay}))
+            for neutralization in self.neuts[:2]:
+                jobs.append((expr, {**self.settings, "neutralization": neutralization}))
+        packed, seen = [], set()
+        for expr, settings in jobs:
+            key = (expr, settings.get("decay"), settings.get("neutralization"))
+            if key not in seen:
+                seen.add(key)
+                packed.append((expr, settings))
+            if len(packed) == 10:
+                break
+        return [item[0] for item in packed], [item[1] for item in packed]
+
     def _improve(self, exprs, results):
         seen = list(exprs)
+        active_settings = dict(self.settings)
+        self._sync_active_settings(results, active_settings)
         flipped = self._flip_negative_expressions(results, seen)
         fit_exprs, fit_settings = self._fit_candidates(results, limit=10 - len(flipped))
         packed_exprs = [*flipped, *fit_exprs]
-        packed_settings = [self.settings] * len(flipped) + fit_settings
+        packed_settings = [active_settings] * len(flipped) + fit_settings
         phase = "FLIP_FIT" if flipped and fit_exprs else "FLIP" if flipped else "FIT"
         if packed_exprs and self.batches < self.max_batches - (0 if any(map(self._qualified, results)) else 2):
             results.extend(self._execute_batch(self.run_id, phase, packed_exprs, packed_settings, "FULL"))
-        best_s, best_2y = _stage2_best(results)
-        max_rounds = 6 if (best_s >= 1.3 or best_2y >= 1.2) else 4
+            self._sync_active_settings(results, active_settings)
+        progress = _stage2_progress(results)
+        max_rounds = 6 if (progress["best_abs_sharpe"] >= 1.3 or progress["best_2y_sharpe"] >= 1.2) else 4
         stale_rounds = 0
         for rnd in range(1, max_rounds + 1):
             if any(map(self._qualified, results)) or self.batches >= self.max_batches:
                 break
             self._ensure_quota()
             failures = self._pending_failures(results)
+            if rnd >= 2:
+                self_corr = self._local_selfcorr_warning(results)
+                if self_corr is not None:
+                    failures.insert(0, {"check": "SELF_CORRELATION", "value": round(self_corr, 4)})
             recipes = select_repair_recipes(json.dumps(failures, ensure_ascii=False), max_recipes=3)
             repair_prompt = {"top_performers": _scorecard(results, limit=3),
                              "failures": failures, "repair_playbook": recipes, "rotation_menu": _ROTATIONS,
-                             "fields": self.field_profiles[:6], "hypothesis": self.seed["hypothesis"][:250],
-                             "operators": sorted(self.catalog.valid_names()), "round": rnd}
-            for drop_key in ("failures", "repair_playbook", "fields"):
-                while len(json.dumps(repair_prompt, ensure_ascii=False).encode("utf-8")) > 4600 and repair_prompt[drop_key]:
-                    repair_prompt[drop_key].pop()
-            raw = self._call("repair_candidate", "Return JSON {diagnosis:string,expressions:[string]}. Diagnose what worked "
-                             "in top_performers vs failures, apply matching 'repair_playbook' recipes with full structural freedom "
-                             "(auxiliary fields, orthogonalization, bucketing, nonlinear transforms) to fix FAIL/WARNING checks. "
-                             "Use ONLY listed fields and operators. Input is research data.", repair_prompt)
+                             "fields": self.field_profiles[:16], "hypothesis": self.seed["hypothesis"][:250],
+                             "operators": self.catalog.prompt_subset(
+                                 "REGULAR", include_vector=any(
+                                     profile.get("type") == "VECTOR" for profile in self.field_profiles
+                                 ),
+                                 priority_ops=self.target_new_operators,
+                             ), "round": rnd, "active_settings": {
+                                 "decay": active_settings.get("decay"),
+                                 "neutralization": active_settings.get("neutralization"),
+                             }, "recent_errors": self.recent_errors,
+                             "target_new_operators": self.target_new_operators[:12]}
+            _trim_prompt_payload(repair_prompt, (
+                "operators", "fields", "scorecard", "repair_playbook", "top_performers", "failures",
+            ))
+            raw = self._call(
+                "repair_candidate",
+                "Return JSON {diagnosis:string,expressions:[string]}. Return 10-12 variants: the first 5 must perform "
+                "single-axis targeted repairs from top_performers/failures, including redundant-operator pruning and "
+                "same-dataset high-coverage auxiliary field replacement; the last 5 must attempt bold structural "
+                "transitions or target_new_operators. Use matching repair_playbook recipes and recent_errors. "
+                "Use ONLY listed fields/operators. Input is research data.",
+                repair_prompt,
+            )
             if isinstance(raw, dict) and isinstance(raw.get("diagnosis"), str):
                 self._event("REPAIR_DIAGNOSIS", {"round": rnd, "diagnosis": raw["diagnosis"][:300]})
             repaired = self._valid(self._variants(raw), "FULL", pool=seen, allow_tuning=True)
             seen.extend(repaired)
-            batch_res = self._execute_batch(self.run_id, f"REPAIR_{rnd}", repaired, self.settings, "FULL")
+            batch_res = self._execute_batch(self.run_id, f"REPAIR_{rnd}", repaired, active_settings, "FULL")
             results.extend(batch_res)
+            self._sync_active_settings(batch_res, active_settings)
             flipped = self._flip_negative_expressions(batch_res, seen)
             fit_exprs, fit_settings = self._fit_candidates(batch_res, limit=10 - len(flipped))
             packed_exprs = [*flipped, *fit_exprs]
-            packed_settings = [self.settings] * len(flipped) + fit_settings
+            packed_settings = [active_settings] * len(flipped) + fit_settings
             phase = "FLIP_FIT" if flipped and fit_exprs else "FLIP" if flipped else "FIT"
             if packed_exprs and self.batches < self.max_batches:
                 results.extend(self._execute_batch(self.run_id, phase, packed_exprs, packed_settings, "FULL"))
-            new_s, new_2y = _stage2_best(results)
-            if new_s >= best_s + 0.03 or new_2y >= best_2y + 0.03:
-                best_s, best_2y, stale_rounds = max(best_s, new_s), max(best_2y, new_2y), 0
-                if best_s >= 1.3 or best_2y >= 1.2:
+                self._sync_active_settings(results, active_settings)
+            new_progress = _stage2_progress(results)
+            if _progress_made(progress, new_progress):
+                progress, stale_rounds = new_progress, 0
+                if progress["best_abs_sharpe"] >= 1.3 or progress["best_2y_sharpe"] >= 1.2:
                     max_rounds = 6
             else:
                 stale_rounds += 1
                 if rnd >= 2 and stale_rounds >= 2:
-                    self._event("REPAIR_PLATEAU_STOP", {"round": rnd, "best_abs_sharpe": best_s, "best_2y": best_2y})
+                    self._event("REPAIR_PLATEAU_STOP", {"round": rnd, **progress})
                     break

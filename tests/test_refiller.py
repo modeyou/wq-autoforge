@@ -400,6 +400,49 @@ def test_theme_datasets_respects_brain_50_limit_and_paginates():
     assert any(row["dataset_id"] == "ds_page2" for row in out)
 
 
+def test_refiller_field_profiles_sort_tiers_and_include_cov_and_description():
+    rows = [
+        {"id": "sparse", "type": "MATRIX", "alphaCount": 0, "coverage": 0.05, "description": "sparse"},
+        {"id": "blue", "type": "MATRIX", "alphaCount": 1, "coverage": 0.4,
+         "description": "blue   ocean\nmeaning"},
+        {"id": "mid", "type": "MATRIX", "alphaCount": 0, "coverage": 0.2, "description": "mid"},
+    ]
+    fields = refiller._fields(rows)
+    assert [row["id"] for row in fields] == ["blue", "mid", "sparse"]
+    assert fields[0]["cov"] == 0.4 and fields[0]["desc"] == "blue ocean meaning"
+
+
+def test_scout_field_meta_preflight_rejects_unwrapped_vector(root, setup, monkeypatch):
+    store, plan, tracks, models = setup
+    plan.commander_refill.backends = ["llm_router_gpt"]
+    brain, router = _fake_scout({"seeds": [
+        _proposal("fresh", expr="rank(vector_field)"),
+        _proposal("fresh", expr="rank(vec_avg(vector_field))"),
+    ]})
+    brain.get_operators.return_value = [
+        {"name": "rank", "scope": ["REGULAR"], "level": "ALL", "definition": "rank(x)"},
+        {"name": "vec_avg", "scope": ["REGULAR"], "level": "ALL", "definition": "vec_avg(x)"},
+    ]
+
+    def theme_with_meta(_brain, _themes, _dead, field_meta_by_scope):
+        field_meta_by_scope[("USA", "TOP1000", 1, "fresh")] = {
+            "vector_field": {"id": "vector_field", "type": "VECTOR", "dataset": {"id": "fresh"}},
+        }
+        return [{"region": "USA", "universe": "TOP1000", "delay": 1, "dataset_id": "fresh",
+                 "theme_ids": ["th"], "fields": [{"id": "vector_field"}]}]
+
+    monkeypatch.setattr(refiller, "_theme_datasets", theme_with_meta)
+    monkeypatch.setattr(refiller, "_pyramid_datasets", lambda *_args: [])
+    instance = CommanderRefiller(
+        root, store, brain_factory=lambda **_: nullcontext(brain),
+        router_factory=lambda *_, **__: nullcontext(router),
+    )
+    result = _run(instance, setup)
+    assert result["status"] == "REPLENISHED" and result["added"] == 1 and result["rejected"] == 1
+    saved = store.get_idea_seed(result["seed_ids"][0])
+    assert saved["prototype_expressions_json"] == ["rank(vec_avg(vector_field))"]
+
+
 def test_refill_logs_brain_http_status_code(root, setup):
     store, plan, *_ = setup
     plan.commander_refill.backends = ["llm_router_gpt"]

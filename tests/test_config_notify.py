@@ -7,7 +7,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from wq_autoforge.config import load_notify_config, load_tracks_config
+from wq_autoforge.config import load_models_config, load_notify_config, load_tracks_config
 from wq_autoforge.notify import feishu
 from wq_autoforge.notify.feishu import FeishuError, FeishuNotifier
 
@@ -28,6 +28,12 @@ def test_tracks_are_reloaded_and_cannot_enable_automatic_submission(tmp_path):
 
 def test_missing_notification_config_is_disabled(tmp_path):
     assert not load_notify_config(tmp_path / "notify.json").enabled
+
+
+def test_research_roles_use_high_reasoning_effort():
+    models = load_models_config()
+    for role in ("commander_scout", "expand_variants", "repair_candidate", "describe_and_summarize"):
+        assert {candidate.reasoning_effort for candidate in models.roles[role].candidates} == {"high"}
 
 
 def test_feishu_disabled_keeps_network_idle_and_enabled_signs(monkeypatch):

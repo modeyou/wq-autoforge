@@ -9,11 +9,13 @@ REPAIR_PLAYBOOK: dict[str, str] = {
     ),
     "SELF_CORRELATION": (
         "Lower SelfCorr: shift horizon bucket (e.g. 5-20d -> 63-252d), condition on an auxiliary same-dataset field, "
-        "or swap cross-sectional group (industry <-> subindustry <-> bucket)."
+        "or swap cross-sectional group (industry <-> subindustry <-> bucket). Use FAST/CROWDING styles when margin "
+        "is the binding constraint, and SLOW/STATISTICAL styles when extreme-year or risk-neutralized stability is weak."
     ),
     "LOW_FITNESS": (
         "Lift Fitness = Sharpe*sqrt(|Returns|/max(Turnover,0.125)): compress turnover toward 12.5%-14% via "
-        "ts_decay_linear(x, 21..63) + hump(x, hump=0.05..0.15), and sharpen cross-sectional spread with group_zscore or signed_power."
+        "ts_decay_linear(x, 21..63) + hump(x, hump=0.05..0.15), and sharpen cross-sectional spread with group_zscore or signed_power. "
+        "Avoid long-window ts_decay_linear on sparse/event fields, and avoid hump when the signal already has low turnover."
     ),
     "LOW_2Y_SHARPE": (
         "Lift 2Y Sharpe: replace stale level signals with adaptive relative transforms (ts_zscore/ts_rank over 63-126d), "
@@ -28,7 +30,7 @@ REPAIR_PLAYBOOK: dict[str, str] = {
     ),
     "LOW_MARGIN": (
         "Lift Margin (>5bp): lower turnover (margin scales inversely with turnover) via 42-126d ts_decay_linear + hump, "
-        "and avoid overly tight neutralization that cancels raw signal magnitude."
+        "and avoid overly tight neutralization that cancels raw signal magnitude. Prefer FAST/CROWDING neutralizations for margin."
     ),
     "RISK_NEUTRALIZED": (
         "Fix Risk-Neutralized collapse: signal relies on style/sector beta; wrap with group_neutralize(x, subindustry/industry), "

@@ -151,19 +151,20 @@ def setup(tmp_path, *, brain=None, router=None, budget=None, stop=None, pool=Non
 def test_quick_negates_promotes_and_tags_after_all_gates(tmp_path):
     runner, seed, store, brain, router, notify = setup(tmp_path)
     out = runner.run_seed(seed, sleep_fn=lambda _: None)
-    assert out["status"] == "DONE" and out["candidates"] == ["a2_0"]
-    assert [(mode, len(expr)) for expr, _, mode in brain.submissions] == [("QUICK", 1), ("FULL", 1)]
+    assert out["status"] == "DONE" and out["candidates"] == [f"a2_{index}" for index in range(10)]
+    assert [(mode, len(expr)) for expr, _, mode in brain.submissions] == [("QUICK", 2), ("FULL", 10)]
     assert brain.submissions[1][0][0].startswith("-")
-    assert router.roles == ["expand_variants", "describe_and_summarize"]
-    assert [stage for stage, _ in brain.audit] == ["year", "pnl", "prod"]
+    assert router.roles[0] == "expand_variants"
+    assert router.roles[1:] == ["describe_and_summarize"] * 10
+    assert [stage for stage, _ in brain.audit[:3]] == ["year", "pnl", "prod"]
     candidate = store.get_candidate("a2_0")
     assert candidate["tier"] == "S+" and candidate["props_tagged"] == 1
     assert candidate["self_corr"] == pytest.approx(-1) and candidate["robustness_verdict"] == "PASS"
     assert brain.tagging[0][1]["color"] == "BLUE" and len(candidate["description"].split("\n\n")) == 3
     assert notify.send_card.call_args.args[-1] == "green"
-    assert store.get_daily_sim_count(ny_now().date().isoformat()) == 2
-    assert len(store.list_simulations(out["run_id"])) == 2
-    assert store.get_run(out["run_id"])["budget_used"] == 2
+    assert store.get_daily_sim_count(ny_now().date().isoformat()) == 12
+    assert len(store.list_simulations(out["run_id"])) == 12
+    assert store.get_run(out["run_id"])["budget_used"] == 12
 
 
 def test_quick_early_stop_never_spends_full(tmp_path):
@@ -174,6 +175,15 @@ def test_quick_early_stop_never_spends_full(tmp_path):
     notify.send_card.assert_not_called()
 
 
+def test_quick_zero_sharpe_data_quality_stops_before_pivot(tmp_path):
+    runner, seed, store, brain, router, _ = setup(tmp_path, brain=Brain(quick_sharpe=0.0))
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+    assert out["status"] == "EXHAUSTED"
+    assert store.list_events(event_type="QUICK_LOW_DATA_QUALITY")
+    assert "repair_candidate" not in router.roles
+    assert len(brain.submissions) == 1
+
+
 @pytest.mark.parametrize(("status", "charged", "batch_status"), [
     (400, 0, "NOT_SENT"),
     (500, 1, "SUBMIT_UNKNOWN"),
@@ -181,7 +191,9 @@ def test_quick_early_stop_never_spends_full(tmp_path):
 def test_submit_http_failure_preserves_quota_only_when_outcome_is_unknown(
     tmp_path, status, charged, batch_status,
 ):
-    runner, seed, store, brain, _, _ = setup(tmp_path, brain=Brain(quick=False))
+    runner, seed, store, brain, _, _ = setup(
+        tmp_path, brain=Brain(quick=False), router=Router(["rank(signal)"]),
+    )
     brain.submit_multi_simulation = Mock(side_effect=BrainHTTPError("POST", status, None))
     out = runner.run_seed(seed, sleep_fn=lambda _: None)
     assert out["status"] == "STUCK"
@@ -199,7 +211,9 @@ def test_submit_http_failure_preserves_quota_only_when_outcome_is_unknown(
 
 
 def test_multisim_429_retries_then_completes(tmp_path):
-    runner, seed, store, brain, _, _ = setup(tmp_path, brain=Brain(quick=False))
+    runner, seed, store, brain, _, _ = setup(
+        tmp_path, brain=Brain(quick=False), router=Router(["rank(signal)"]),
+    )
     original_submit = brain.submit_multi_simulation
     calls = 0
 
@@ -266,7 +280,9 @@ def test_multisim_429_backoff_interruption_rolls_back_as_unsent(tmp_path, runtim
 
 
 def test_quick_grey_zone_runs_diagnostic_pivot(tmp_path):
-    runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick_sharpe=0.9))
+    runner, seed, store, brain, router, notify = setup(
+        tmp_path, brain=Brain(quick_sharpe=0.9), stop={"min_quick_sharpe": 1.0},
+    )
     assert runner.run_seed(seed, sleep_fn=lambda _: None)["status"] == "EXHAUSTED"
     assert len(brain.submissions) == 2 and not brain.audit
     assert store.list_events(event_type="QUICK_DIAGNOSIS")
@@ -276,17 +292,22 @@ def test_quick_grey_zone_runs_diagnostic_pivot(tmp_path):
 
 
 def test_fit_optimizer_is_deterministic_and_bounded(tmp_path):
-    runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick=False, turnover=0.22, fitness=1.8))
+    runner, seed, store, brain, router, notify = setup(
+        tmp_path, brain=Brain(quick=False, turnover=0.22, fitness=2.2),
+        router=Router(["rank(signal)", "ts_rank(signal, 21)"]),
+    )
     out = runner.run_seed(seed, sleep_fn=lambda _: None)
     assert out["status"] == "DONE" and len(brain.submissions) == 2
-    assert store.get_candidate(out["candidates"][0])["tier"] == "B"
+    assert store.get_candidate(out["candidates"][0])["tier"] == "A"
     assert all(mode is None for _, _, mode in brain.submissions)
     fit_variants = brain.submissions[1][1]
-    assert isinstance(fit_variants, list) and len(fit_variants) == 6
+    assert isinstance(fit_variants, list) and len(fit_variants) == 10
     assert [brain.submissions[0][1]["decay"], *[s["decay"] for s in fit_variants[:4]]] == [0, 2, 4, 8, 12]
-    assert fit_variants[-1]["neutralization"] in {"INDUSTRY", "SECTOR"}
-    assert router.roles == ["expand_variants", "describe_and_summarize"]
-    assert len(store.list_simulations(out["run_id"])) == 7
+    assert {variant["decay"] for variant in fit_variants} <= {0, 2, 4, 8, 12, 16, 20}
+    assert {16, 20}.intersection(variant["decay"] for variant in fit_variants)
+    assert router.roles[0] == "expand_variants"
+    assert router.roles[1:] == ["describe_and_summarize"] * 12
+    assert len(store.list_simulations(out["run_id"])) == 12
 
 
 def test_theme_packs_flip_and_fit_into_one_multisim(tmp_path):
@@ -376,7 +397,8 @@ def test_interruption_while_waiting_for_sim_gate_leaves_no_reservation(tmp_path)
 def test_two_repair_rounds_then_stuck_without_expensive_gates(tmp_path, gate):
     runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick=False, gate=gate))
     out = runner.run_seed(seed, sleep_fn=lambda _: None)
-    assert out["status"] == "STUCK" and brain.audit == [] and brain.tagging == []
+    assert out["status"] == "STUCK" and brain.tagging == []
+    assert all(kind == "pnl" for kind, _ in brain.audit)
     assert router.roles == ["expand_variants", "repair_candidate", "repair_candidate"]
     assert len(brain.submissions) == 3 and store.get_idea_seed("s")["status"] == "STUCK"
 
@@ -403,11 +425,12 @@ def test_corr_boundaries_and_missing_prod_are_not_passes(tmp_path, prod, tier):
 def test_empty_os_pool_rejects_before_prod(tmp_path):
     runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick=False), pool={})
     assert runner.run_seed(seed, sleep_fn=lambda _: None)["status"] == "STUCK"
-    assert [kind for kind, _ in brain.audit] == ["year", "pnl"]
+    assert brain.audit[0:2] and [kind for kind, _ in brain.audit[:2]] == ["year", "pnl"]
+    assert "prod" not in [kind for kind, _ in brain.audit]
 
 
 def test_stop_during_poll_preserves_location_and_quota(tmp_path):
-    runner, seed, store, brain, router, notify = setup(tmp_path)
+    runner, seed, store, brain, router, notify = setup(tmp_path, router=Router(["rank(signal)"]))
     out = runner.run_seed(seed, sleep_fn=lambda _: store.set_runtime_status("STOPPED"))
     batch = store.list_batches(out["run_id"])[0]
     assert batch["status"] == "INTERRUPTED" and batch["location"] == "/simulations/1"

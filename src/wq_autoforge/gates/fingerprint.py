@@ -130,6 +130,15 @@ class _Skeleton(ast.NodeTransformer):
 
     def visit_Call(self, node: ast.Call) -> ast.Call:
         node.keywords.sort(key=lambda item: item.arg)
+        if isinstance(node.func, ast.Name) and node.func.id.startswith("ts_"):
+            for index, argument in enumerate(node.args):
+                value = argument
+                if isinstance(value, ast.UnaryOp) and isinstance(value.op, (ast.UAdd, ast.USub)):
+                    value = value.operand
+                if isinstance(value, ast.Constant) and type(value.value) is int:
+                    window = abs(value.value)
+                    bucket = "__win_short__" if window <= 20 else "__win_med__" if window <= 63 else "__win_long__"
+                    node.args[index] = ast.copy_location(ast.Name(id=bucket, ctx=ast.Load()), argument)
         return self.generic_visit(node)
 
 

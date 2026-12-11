@@ -15,6 +15,16 @@ from typing import Iterable, Mapping
 PYRAMID_BANNED_OPERATORS = frozenset({"trade_when", "add", "multiply"})
 _QUOTES = str.maketrans({"\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'"})
 _INFIX_SIGNATURE = re.compile(r"\s*([a-zA-Z_]\w*)\s*(?:!=|<=|>=|==|<|>)\s*([a-zA-Z_]\w*)\s*")
+_PROMPT_PRIORITY = (
+    "ts_rank", "ts_zscore", "ts_mean", "ts_delta", "ts_std_dev", "ts_corr", "ts_covariance",
+    "ts_regression", "ts_decay_linear", "ts_backfill", "ts_quantile", "ts_scale",
+    "rank", "zscore", "winsorize", "scale", "normalize", "quantile",
+    "group_rank", "group_zscore", "group_neutralize", "group_scale", "group_backfill",
+    "group_mean", "group_median", "bucket",
+    "signed_power", "log", "abs", "sqrt", "sign", "divide", "subtract", "reverse", "hump",
+    "pasteurize", "power", "exp", "min", "max", "if_else", "is_nan", "nan_mask",
+)
+_VECTOR_PROMPT_PRIORITY = ("vec_avg", "vec_sum", "vec_max", "vec_min", "vec_stddev", "vec_count")
 
 
 @dataclass(frozen=True)
@@ -162,3 +172,14 @@ class OperatorCatalog:
     def valid_names(self, scope: str = "REGULAR") -> frozenset[str]:
         return frozenset(name for name, spec in self._specs.items()
                          if scope in spec.scopes and name not in self.banned_operators)
+
+    def prompt_subset(self, scope: str = "REGULAR", *, banned_operators: Iterable[str] = (),
+                      include_vector: bool = False, priority_ops: Iterable[str] = ()) -> list[str]:
+        banned = self.banned_operators | frozenset(banned_operators)
+        available = {name for name, spec in self._specs.items()
+                     if scope in spec.scopes and name not in banned}
+        ordered = list(_PROMPT_PRIORITY)
+        if include_vector:
+            ordered.extend(_VECTOR_PROMPT_PRIORITY)
+        ordered.extend(str(name) for name in priority_ops if isinstance(name, str))
+        return list(dict.fromkeys(name for name in ordered if name in available))[:45]

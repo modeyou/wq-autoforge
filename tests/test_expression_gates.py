@@ -147,15 +147,20 @@ def test_fingerprint_ignores_format_but_hashes_material_settings_and_super_block
 
 def test_diversity_and_scorecard_distinguish_parameter_spin_from_structure():
     first, spin, other = "rank(ts_mean(close, -20))", "rank(ts_mean(close, 50))", "vec_avg(sentiment)"
-    assert structural_skeleton(first) == structural_skeleton(spin)
-    assert expression_similarity(first, spin) == 1.0
+    assert structural_skeleton(first) != structural_skeleton(spin)
+    assert "__win_short__" in structural_skeleton(first) and "__win_med__" in structural_skeleton(spin)
+    assert expression_similarity(first, spin) < 0.85
+    assert expression_similarity(first, "rank(ts_mean(close, 5))") == 1.0
     assert expression_similarity(first, other) < 0.85
-    assert check_batch_diversity([first, other]).ok
-    result = check_batch_diversity([first, spin, other])
-    assert not result.ok and result.unique_expressions == 3 and result.unique_structures == 2
-    assert [(p.left, p.right) for p in result.near_duplicate_pairs] == [(0, 1)]
-    scorecard = compute_diversity_scorecard([{"expression": item, "status": "DONE"} for item in (first, spin, other)])
-    assert scorecard["near_duplicate_pair_count"] == 1 and scorecard["status_counts"] == {"DONE": 3}
+    assert check_batch_diversity([first, spin, other]).ok
+    same_bucket = "rank(ts_mean(close, 5))"
+    result = check_batch_diversity([first, spin, same_bucket, other])
+    assert not result.ok and result.unique_expressions == 4 and result.unique_structures == 3
+    assert [(p.left, p.right) for p in result.near_duplicate_pairs] == [(0, 2)]
+    scorecard = compute_diversity_scorecard([
+        {"expression": item, "status": "DONE"} for item in (first, spin, same_bucket, other)
+    ])
+    assert scorecard["near_duplicate_pair_count"] == 1 and scorecard["status_counts"] == {"DONE": 4}
     assert not check_batch_diversity([]).ok
     with pytest.raises(ValueError, match="batch expression 1"):
         check_batch_diversity([first, "rank("])

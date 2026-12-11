@@ -307,8 +307,9 @@ def test_full_mode_allows_window_tuning_while_quick_keeps_strict_dedup(tmp_path)
         "rank(ts_mean(signal, 504))",
         "zscore(ts_mean(signal, 126))",
     ]
-    assert runner._valid(tweaks, "QUICK", pool=prior) == ["zscore(ts_mean(signal, 126))"]
+    assert runner._valid(tweaks, "QUICK", pool=prior) == [
+        "rank(ts_mean(signal, 126))", "zscore(ts_mean(signal, 126))",
+    ]
     full_ok = runner._valid(tweaks, "FULL", pool=prior, allow_tuning=True)
-    # 3 same-skeleton window tweaks + 1 different outer wrapper = 4 allowed; 4th identical skeleton capped.
-    assert len(full_ok) == 4
+    assert len(full_ok) == 5
     assert "zscore(ts_mean(signal, 126))" in full_ok
