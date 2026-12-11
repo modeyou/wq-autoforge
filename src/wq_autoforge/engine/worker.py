@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from math import isfinite
 from pathlib import Path
+from threading import Lock
 import time
 
 from ..brain.client import BrainClient, BrainError, BrainHTTPError, CaptchaRequiredError
@@ -22,6 +23,8 @@ from ..tracks.super_alpha_track import SuperAlphaTrackRunner
 from ..tracks.theme_track import ThemeTrackRunner
 from .refiller import CommanderRefiller
 from .scheduler import SUPPORTED_WORKER_TRACKS, compute_budget_snapshot, select_next_track
+
+_SCHEDULER_RUN_ID = "worker:scheduler"
 
 
 def notifier_for(root):
@@ -50,14 +53,16 @@ class AutoforgeWorker:
         self.config = self.root / "config"
         self.pnl = LocalOSPoolCache(self.data / "pnl_cache")
         self._llm_circuit: dict[tuple[str, str], float] = {}
+        self._llm_circuit_lock = Lock()
         self.refiller = CommanderRefiller(self.root, self.store, brain_factory=self.brain_factory,
-                                          router_factory=self.router_factory, llm_circuit=self._llm_circuit)
+                                          router_factory=self.router_factory, llm_circuit=self._llm_circuit,
+                                          circuit_lock=self._llm_circuit_lock)
 
     @contextmanager
     def _lease(self):
         with file_lock(self.data / ".worker.lock", timeout=0):
             self.store.recover_interrupted_runs()
-            self.store.set_runtime_kv("worker_activity", None)
+            self.store.clear_worker_activities()
             yield
 
     def _limit(self):
@@ -216,9 +221,29 @@ class AutoforgeWorker:
                     self.store, parent_seed, alpha_id=best[0], expr=best[1], alpha=best[2],
                     checks=best[3], gap_summary=gaps, source="recovery_polish", priority=82,
                 )
+        review_ids = []
+        for aid, expr, alpha, checks in recovered:
+            if not checks.checks_available or checks.hard_fail_ra_count != 0:
+                continue
+            failed = [row for row in checks.failed_items if row.get("failed_ra") or row.get("failed_ppa")]
+            if failed:
+                continue
+            review = {
+                "alpha_id": aid, "expression": expr, "metrics": _metrics(alpha),
+                "two_year_sharpe": checks.two_year_sharpe, "hard_fail_ra_count": checks.hard_fail_ra_count,
+                "failed_ppa_count": checks.failed_ppa_count, "priority": 90,
+                "required_action": "deterministic_regate_and_candidate_intake",
+            }
+            self.store.log_event(
+                "RECOVERED_CANDIDATE_REVIEW_PENDING", review,
+                level="WARNING", track=(self.store.get_run(batch["run_id"]) or {}).get("track"),
+                run_id=batch["run_id"],
+            )
+            review_ids.append(aid)
         self.store.log_event("INTERRUPTED_BATCH_RECOVERED", {
             "batch_id": batch["batch_id"], "recovered_count": len(recovered),
             "best_alpha_id": best[0], "polish_seed_id": polish_seed_id,
+            "candidate_review_ids": review_ids,
         })
 
     def _cycle(self, seed_id=None, track_filter=None, *, skip_unresolved_check: bool = False):
@@ -240,7 +265,7 @@ class AutoforgeWorker:
                            + self.store.list_batches(limit=None, status="SUBMIT_UNKNOWN"))
                 oldest_iso = min((b["updated_at"] for b in waiting), default=datetime.now(timezone.utc).isoformat())
                 waiting_s = max(0.0, time.time() - datetime.fromisoformat(oldest_iso).timestamp())
-                self.store.set_runtime_kv("worker_activity", {
+                self.store.update_worker_activity(_SCHEDULER_RUN_ID, {
                     "phase": "WAITING_REMOTE",
                     "unresolved_batches": unresolved,
                     "waiting_since": oldest_iso,
@@ -300,6 +325,7 @@ class AutoforgeWorker:
                 router_kwargs = {"on_fallback": lambda data: self.store.log_event("LLM_FALLBACK", data, level="WARNING")}
                 if self.router_factory is LLMRouter:
                     router_kwargs["circuit_state"] = self._llm_circuit
+                    router_kwargs["circuit_lock"] = self._llm_circuit_lock
                 router = None if selected == "super_alpha" else scopes.enter_context(
                     self.router_factory(models, **router_kwargs)
                 )
@@ -354,7 +380,7 @@ class AutoforgeWorker:
                                 "IDLE", "BUDGET_EXHAUSTED", "WAITING_REMOTE", "PAUSED", "PAUSED_CAPTCHA", "STOPPED"
                             }:
                                 backoff = True
-                        except (OSError, ValueError, RuntimeError) as exc:
+                        except Exception as exc:
                             self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")
                             backoff = True
                     state = self.store.get_runtime_status()
@@ -370,19 +396,21 @@ class AutoforgeWorker:
                         self.store.set_runtime_kv("worker_heartbeat", datetime.now(timezone.utc).isoformat())
                         try:
                             unresolved = self._unresolved_batches(self.notifier_factory(self.root))
-                        except (OSError, ValueError, RuntimeError) as exc:
+                        except Exception as exc:
                             self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")
                     if self.store.get_runtime_status() != "RUNNING":
                         self.sleep(poll_interval)
                         continue
                     # Reserve 1 slot per unresolved remote batch; remaining slots keep running concurrently!
                     available_slots = max(0, max_workers - unresolved)
+                    if unresolved == 0:
+                        self.store.remove_worker_activity(_SCHEDULER_RUN_ID)
                     if available_slots == 0 and not active:
                         waiting = (self.store.list_batches(limit=None, status="INTERRUPTED")
                                    + self.store.list_batches(limit=None, status="SUBMIT_UNKNOWN"))
                         oldest_iso = min((b["updated_at"] for b in waiting), default=datetime.now(timezone.utc).isoformat())
                         waiting_s = max(0.0, time.time() - datetime.fromisoformat(oldest_iso).timestamp())
-                        self.store.set_runtime_kv("worker_activity", {
+                        self.store.update_worker_activity(_SCHEDULER_RUN_ID, {
                             "phase": "WAITING_REMOTE",
                             "unresolved_batches": unresolved,
                             "waiting_since": oldest_iso,
@@ -402,7 +430,7 @@ class AutoforgeWorker:
                                     res = self._run_cycle(skip_unresolved_check=True)
                                     if res["status"] == "STOPPED":
                                         return
-                                except (OSError, ValueError, RuntimeError) as exc:
+                                except Exception as exc:
                                     self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")
                             break
                         active.add(pool.submit(self._run_cycle, skip_unresolved_check=True))
@@ -414,5 +442,5 @@ class AutoforgeWorker:
                 for fut in active:
                     try:
                         fut.result()
-                    except (OSError, ValueError, RuntimeError) as exc:
+                    except Exception as exc:
                         self.store.log_event("WORKER_ERROR", {"error": type(exc).__name__}, level="ERROR")

@@ -18,6 +18,7 @@ from ..gates.fingerprint import canonical_settings_dict, expression_similarity
 from ..gates.operators import OperatorCatalog, PYRAMID_BANNED_OPERATORS
 from ..gates.repair_playbook import select_repair_recipes
 from ..gates.robustness import audit_recent_3y_robustness
+from ..llm.router import LLMError
 from ..notify.feishu import FeishuError
 from ..ops.genius_rank import number
 from ._common import (BudgetExhausted, GuardedOSClient, RegularTrackRunner, _ROTATIONS,

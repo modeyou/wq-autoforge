@@ -15,7 +15,7 @@ from ..config import CommanderRefillConfig, Config, PlanConfig, Track, load_mode
 from ..db.store import AutoforgeStore
 from ..engine.refiller import CommanderRefiller
 from ..engine.scheduler import compute_budget_snapshot
-from ..engine.worker import notifier_for, pause_for_captcha
+from ..engine.worker import _SCHEDULER_RUN_ID, notifier_for, pause_for_captcha
 from ..filelock import atomic_write_json, file_lock
 from ..gates.ast_corrector import inspect_expression
 from ..gates.checks import near_pass_polish_summary, parse_alpha_checks
@@ -79,11 +79,18 @@ class ControlService:
         budget = compute_budget_snapshot(tracks, plan, self.store.get_daily_sim_count(day),
                                          self.store.get_all_track_daily_sim_counts(day))
         cooldown = ProdCorrRateLimiter(self.data / ".prod_corr.lock", self.data / ".prod_corr.json")
-        activity = self.store.get_runtime_kv("worker_activity")
-        if isinstance(activity, dict) and activity.get("seed_id"):
-            seed = self.store.get_idea_seed(activity["seed_id"])
-            if seed:
-                activity = {**activity, **{k: seed.get(k) for k in ("region", "universe", "dataset_id", "pyramid_key", "theme_id")}}
+        def enrich_activity(activity):
+            if isinstance(activity, dict) and activity.get("seed_id"):
+                seed = self.store.get_idea_seed(activity["seed_id"])
+                if seed:
+                    activity = {**activity, **{
+                        key: seed.get(key)
+                        for key in ("region", "universe", "dataset_id", "pyramid_key", "theme_id")
+                    }}
+            return activity
+
+        activity = enrich_activity(self.store.get_runtime_kv("worker_activity"))
+        activities = [enrich_activity(row) for row in self.store.list_worker_activities()]
         models = load_models_config(self.config / "models.json")
         scout_role = models.roles.get("commander_scout") or models.roles.get("expand_variants")
         scout_models = [
@@ -112,7 +119,7 @@ class ControlService:
         waiting_batches = [_batch_brief(r) for r in waiting_rows]
         shelved_batches = [_batch_brief(r) for r in shelved_rows]
         return {"status": self.store.get_runtime_status(), "worker_heartbeat": self.store.get_runtime_kv("worker_heartbeat"),
-                "worker_activity": activity, "ny_date": day,
+                "worker_activity": activity, "worker_activities": activities, "ny_date": day,
                 "daily_sim_count": budget["total_used"], "daily_sim_limit": budget["effective_daily_limit"],
                 "automatic_theme_limit": budget["track_base_limits"]["theme"],
                 "automatic_total_limit": budget["automatic_total_limit"],
@@ -192,9 +199,7 @@ class ControlService:
                     if bid not in shelved_ids and bid not in recovered_ids:
                         self.store.update_batch(bid, "SHELVED")
                         shelved_ids.append(bid)
-        act = self.store.get_runtime_kv("worker_activity")
-        if isinstance(act, dict) and act.get("phase") == "WAITING_REMOTE":
-            self.store.set_runtime_kv("worker_activity", None)
+        self.store.remove_worker_activity(_SCHEDULER_RUN_ID)
         self.store.set_runtime_kv("waiting_remote_alert_batches", None)
         if shelved_ids or recovered_ids:
             self.store.log_event("WAITING_BATCHES_SHELVED", {

@@ -169,7 +169,7 @@ class RegularTrackRunner:
 
     def _activity(self, **changes):
         self.activity.update(changes)
-        self.store.set_runtime_kv("worker_activity", self.activity)
+        self.store.update_worker_activity(self.run_id, self.activity)
         self.store.set_runtime_kv("worker_heartbeat", datetime.now(timezone.utc).isoformat())
 
     def _wait_ready(self):
@@ -312,8 +312,14 @@ class RegularTrackRunner:
             self.store.update_batch(batch_id, "INTERRUPTED" if location else "SUBMIT_UNKNOWN" if sent else "NOT_SENT")
             raise
         except BrainHTTPError as exc:
-            self.store.update_batch(batch_id, "INTERRUPTED" if location else
-                                    "ERROR" if exc.status_code < 500 or not sent else "SUBMIT_UNKNOWN")
+            if location is None and 400 <= exc.status_code < 500:
+                released = self.store.rollback_undelivered_batch(ny_date, batch_id)
+                self._event("UNDELIVERED_BATCH_RELEASED", {
+                    "batch_id": batch_id, "http_status": exc.status_code, "released": released,
+                }, "WARNING")
+            else:
+                self.store.update_batch(batch_id, "INTERRUPTED" if location else
+                                        "SUBMIT_UNKNOWN" if sent else "NOT_SENT")
             raise
         except Exception:
             self.store.update_batch(batch_id, "INTERRUPTED" if location else "SUBMIT_UNKNOWN" if sent else "NOT_SENT")
@@ -390,7 +396,7 @@ class RegularTrackRunner:
             self._event(f"{self.track.upper()}_RUN_FINISHED", {"status": final, "reason": reason,
                                               "ready_count": len(self.ready), "batches": self.batches},
                         "WARNING" if final == "STUCK" else "INFO")
-            self.store.set_runtime_kv("worker_activity", None)
+            self.store.remove_worker_activity(self.run_id)
         return {"run_id": self.run_id, "seed_id": seed["seed_id"], "status": final,
                 "reason": reason, "batches": self.batches, "candidates": self.ready}
 

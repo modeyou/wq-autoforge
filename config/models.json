@@ -1,10 +1,9 @@
 {
   "providers": {
     "tianxi": {
-      "base_url": "http://127.0.0.1:8787/v1",
+      "base_url": "https://tianxicode.lenovomm.com/v1",
       "wire_api": "responses",
-      "api_key_env": "TIANXI_API_KEY",
-      "default_api_key": "local",
+      "api_key_env": "WQ_TIANXICODE_API_KEY",
       "timeout_seconds": 240
     },
     "deepseek": {
@@ -32,22 +31,22 @@
         {
           "provider": "tianxi",
           "model": "gpt-6.2-astra",
-          "reasoning_effort": "high"
+          "reasoning_effort": "low"
         },
         {
           "provider": "tianxi",
           "model": "gpt-6.2-sol",
-          "reasoning_effort": "high"
+          "reasoning_effort": "low"
         },
         {
           "provider": "tianxi",
           "model": "deepseek-flash",
-          "reasoning_effort": "high"
+          "reasoning_effort": "low"
         },
         {
           "provider": "tianxi",
           "model": "qwen4-max",
-          "reasoning_effort": "high"
+          "reasoning_effort": "low"
         }
       ]
     },
@@ -58,22 +57,22 @@
         {
           "provider": "tianxi",
           "model": "gpt-6.2-astra",
-          "reasoning_effort": "high"
+          "reasoning_effort": "medium"
         },
         {
           "provider": "tianxi",
           "model": "gpt-6.2-sol",
-          "reasoning_effort": "high"
+          "reasoning_effort": "medium"
         },
         {
           "provider": "tianxi",
           "model": "deepseek-flash",
-          "reasoning_effort": "high"
+          "reasoning_effort": "medium"
         },
         {
           "provider": "tianxi",
           "model": "qwen4-max",
-          "reasoning_effort": "high"
+          "reasoning_effort": "medium"
         }
       ]
     },
@@ -84,22 +83,22 @@
         {
           "provider": "tianxi",
           "model": "gpt-6.2-astra",
-          "reasoning_effort": "high"
+          "reasoning_effort": "low"
         },
         {
           "provider": "tianxi",
           "model": "gpt-6.2-sol",
-          "reasoning_effort": "high"
+          "reasoning_effort": "low"
         },
         {
           "provider": "tianxi",
           "model": "qwen4-max",
-          "reasoning_effort": "high"
+          "reasoning_effort": "low"
         },
         {
           "provider": "tianxi",
           "model": "deepseek-flash",
-          "reasoning_effort": "high"
+          "reasoning_effort": "low"
         }
       ]
     }

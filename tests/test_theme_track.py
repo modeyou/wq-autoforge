@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from wq_autoforge.brain.client import BrainHTTPError
 from wq_autoforge.brain.pnl_cache import LocalOSPoolCache
 from wq_autoforge.config import load_tracks_config
 from wq_autoforge.db.store import AutoforgeStore
@@ -158,6 +159,29 @@ def test_quick_early_stop_never_spends_full(tmp_path):
     assert len(brain.submissions) == 1 and not brain.audit
     assert store.list_events(event_type="QUICK_EARLY_STOP")[0]["payload_json"]["best_abs_sharpe"] == 0.35
     notify.send_card.assert_not_called()
+
+
+@pytest.mark.parametrize(("status", "charged", "batch_status"), [
+    (400, 0, "NOT_SENT"),
+    (500, 1, "SUBMIT_UNKNOWN"),
+])
+def test_submit_http_failure_preserves_quota_only_when_outcome_is_unknown(
+    tmp_path, status, charged, batch_status,
+):
+    runner, seed, store, brain, _, _ = setup(tmp_path, brain=Brain(quick=False))
+    brain.submit_multi_simulation = Mock(side_effect=BrainHTTPError("POST", status, None))
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+    assert out["status"] == "STUCK"
+    assert store.get_daily_sim_count(ny_now().date().isoformat()) == charged
+    assert store.get_track_daily_sim_count(ny_now().date().isoformat(), "theme") == charged
+    assert store.get_run(out["run_id"])["budget_used"] == charged
+    assert store.get_batch(store.list_batches()[0]["batch_id"])["status"] == batch_status
+    simulation = store.list_simulations(out["run_id"])[0]
+    assert store.has_fingerprint(simulation["fingerprint"]) is (status >= 500)
+    if status < 500:
+        assert simulation["status"] == "CANCELLED"
+        event = store.list_events(event_type="UNDELIVERED_BATCH_RELEASED")[0]
+        assert event["payload_json"]["http_status"] == status
 
 
 def test_quick_grey_zone_runs_diagnostic_pivot(tmp_path):

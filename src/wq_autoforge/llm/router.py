@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+from _thread import LockType
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from threading import Lock
@@ -99,6 +100,7 @@ class LLMRouter:
         on_fallback: Callable[[dict], None] | None = None,
         sleep_fn: Callable[[float], None] = _default_sleep,
         circuit_state: dict[tuple[str, str], float] | None = None,
+        circuit_lock: LockType | None = None,
         circuit_cooldown_seconds: float = 300.0,
     ):
         self.config = config
@@ -107,7 +109,7 @@ class LLMRouter:
         self._on_fallback = on_fallback
         self._sleep = sleep_fn
         self._circuit = {} if circuit_state is None else circuit_state
-        self._circuit_lock = Lock()
+        self._circuit_lock = Lock() if circuit_lock is None else circuit_lock
         self._circuit_cooldown = max(0.0, float(circuit_cooldown_seconds))
 
     def __enter__(self):

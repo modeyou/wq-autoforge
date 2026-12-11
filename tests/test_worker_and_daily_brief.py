@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 from unittest.mock import Mock
 
 import pytest
@@ -97,6 +98,55 @@ def test_worker_idle_pause_and_stop(root):
     assert calls == [2]
     assert worker.store.get_runtime_kv("worker_heartbeat")
     factory.assert_not_called()
+
+
+def test_worker_run_forever_catches_unexpected_exception(root, monkeypatch):
+    worker = AutoforgeWorker(root, brain_factory=Mock(), notifier_factory=lambda _: Mock())
+    seed(worker.store, "one")
+    monkeypatch.setattr(
+        worker, "_run_cycle", Mock(side_effect=sqlite3.OperationalError("database is locked")),
+    )
+    worker.sleep = lambda _: worker.store.set_runtime_status("STOPPED")
+    worker.run_forever(0.01)
+    event = worker.store.list_events(event_type="WORKER_ERROR")[0]
+    assert event["payload_json"] == {"error": "OperationalError"}
+    assert worker.refiller._circuit_lock is worker._llm_circuit_lock
+
+
+def test_completed_batch_recovery_marks_passed_alpha_for_safe_review(root):
+    worker = AutoforgeWorker(root, brain_factory=Mock(), notifier_factory=lambda _: Mock())
+    store = worker.store
+    seed(store, "seed")
+    store.claim_next_pending_seed()
+    store.upsert_run(run_id="run", seed_id="seed", track="theme", objective="test",
+                     status="INTERRUPTED", budget_total=1)
+    store.upsert_batch(batch_id="batch", run_id="run", phase="FULL", sim_mode="FULL",
+                       location="/simulations/mock", status="INTERRUPTED",
+                       expression_count=1,
+                       settings_json={"region": "USA", "universe": "TOP3000", "delay": 1})
+    alpha = {
+        "id": "alpha-pass",
+        "regular": {"code": "rank(signal)", "operatorCount": 1},
+        "classifications": [{"id": "DATA_USAGE:SINGLE_DATA_SET"}],
+        "is": {
+            "sharpe": 2.2, "fitness": 2.0, "turnover": 0.1, "margin": 0.001,
+            "returns": 0.1, "drawdown": 0.05,
+            "checks": [
+                {"name": "LOW_SHARPE", "result": "PASS", "value": 2.2},
+                {"name": "LOW_2Y_SHARPE", "result": "PASS", "value": 2.0},
+                {"name": "MATCHES_THEMES", "result": "PASS", "themes": [{"id": "theme"}]},
+            ],
+        },
+    }
+    brain = Mock()
+    brain.fetch_multi_simulation_result.return_value = [{"alpha": alpha}]
+    worker._recover_completed_full_batch(brain, store.get_batch("batch"))
+    event = store.list_events(event_type="RECOVERED_CANDIDATE_REVIEW_PENDING")[0]
+    assert event["payload_json"]["alpha_id"] == "alpha-pass"
+    assert event["payload_json"]["priority"] == 90
+    assert event["payload_json"]["required_action"] == "deterministic_regate_and_candidate_intake"
+    recovered = store.list_events(event_type="INTERRUPTED_BATCH_RECOVERED")[0]
+    assert recovered["payload_json"]["candidate_review_ids"] == ["alpha-pass"]
 
 
 def test_restarting_waits_for_known_remote_batch_before_claim(root, monkeypatch):

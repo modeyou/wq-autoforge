@@ -32,6 +32,49 @@ def test_concurrent_daily_counts_are_atomic_and_dates_are_isolated(tmp_path):
         store.increment_daily_sim_count("2026-12-09", -1)
 
 
+def test_worker_activities_are_isolated_concurrently_by_run_id(tmp_path):
+    store = AutoforgeStore(tmp_path / "truth.sqlite")
+    run_ids = [f"run-{index}" for index in range(20)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(
+            lambda run_id: store.update_worker_activity(
+                run_id, {"run_id": run_id, "phase": "FULL", "track": "theme"},
+            ),
+            run_ids,
+        ))
+    assert {row["run_id"] for row in store.list_worker_activities()} == set(run_ids)
+    assert store.get_runtime_kv("worker_activity")["active_runs"] == 20
+    for run_id in run_ids[:-1]:
+        store.remove_worker_activity(run_id)
+    assert [row["run_id"] for row in store.list_worker_activities()] == [run_ids[-1]]
+    assert store.get_runtime_kv("worker_activity")["active_run_ids"] == [run_ids[-1]]
+    store.remove_worker_activity(run_ids[-1])
+    assert store.get_runtime_kv("worker_activity") is None
+    assert store.list_worker_activities() == []
+
+
+def test_rollback_undelivered_batch_releases_quota_and_fingerprint(tmp_path):
+    store = AutoforgeStore(tmp_path / "truth.sqlite")
+    store.upsert_run(run_id="run", track="theme", objective="test", status="RUNNING", budget_total=10)
+    batch = dict(batch_id="batch", run_id="run", phase="FULL", sim_mode="FULL",
+                 status="RESERVED", settings_json={"region": "USA"})
+    jobs = [
+        dict(run_id="run", batch_id="batch", fingerprint=f"fp-{index}", expression=f"rank(signal{index})",
+             settings_json={"region": "USA"}, status="RESERVED")
+        for index in range(2)
+    ]
+    assert store.reserve_simulations(
+        "2026-12-11", 2, 10, batch=batch, jobs=jobs, track="theme", track_limit=10,
+    ) == 2
+    assert store.rollback_undelivered_batch("2026-12-11", "batch") == 2
+    assert store.get_daily_sim_count("2026-12-11") == 0
+    assert store.get_track_daily_sim_count("2026-12-11", "theme") == 0
+    assert store.get_run("run")["budget_used"] == 0
+    assert store.get_batch("batch")["status"] == "NOT_SENT"
+    assert {row["status"] for row in store.list_simulations("run")} == {"CANCELLED"}
+    assert not any(store.has_fingerprint(f"fp-{index}") for index in range(2))
+
+
 def test_simulations_enforce_unique_fingerprint_and_batch_ownership(tmp_path):
     store = AutoforgeStore(tmp_path / "truth.sqlite")
     for run_id in ("r1", "r2"):

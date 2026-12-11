@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from threading import Lock
 import time
 from typing import Annotated
 
@@ -188,12 +189,14 @@ def _compact_prompt(packet):
 
 class CommanderRefiller:
     def __init__(self, root_dir, store, *, brain_factory=BrainClient, router_factory=LLMRouter,
-                 subprocess_runner=subprocess.run, llm_circuit=None):
+                 subprocess_runner=subprocess.run, llm_circuit=None, circuit_lock=None):
         self.root = Path(root_dir).resolve()
         self.data = self.root / "data"
         self.store = store
         self.brain_factory, self.router_factory = brain_factory, router_factory
-        self.subprocess_runner, self._llm_circuit = subprocess_runner, llm_circuit
+        self.subprocess_runner = subprocess_runner
+        self._llm_circuit = {} if llm_circuit is None else llm_circuit
+        self._circuit_lock = Lock() if circuit_lock is None else circuit_lock
 
     @staticmethod
     def status_snapshot(store, plan) -> dict:
@@ -400,6 +403,7 @@ class CommanderRefiller:
         router_kwargs = {"on_fallback": lambda ev: self.store.log_event("LLM_FALLBACK", ev, level="WARNING")}
         if self.router_factory is LLMRouter:
             router_kwargs["circuit_state"] = self._llm_circuit
+            router_kwargs["circuit_lock"] = self._circuit_lock
         self._check_captcha()
         with self.router_factory(effective_models, **router_kwargs) as router:
             result = router.call_json(role, _SCOUT_SYSTEM, prompt)

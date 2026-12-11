@@ -13,7 +13,7 @@ Run these from the repository root with the dedicated Windows virtual environmen
 
 BRAIN credentials come from the complete `BRAIN_EMAIL` / `BRAIN_PASSWORD` pair or the Windows Credential Locker service `wqb-mcp` (accounts `email` and `password`). On a verification challenge the BRAIN probe stops and records `PAUSED_CAPTCHA`. A failed probe exits nonzero. The BRAIN probe does not run simulations or change remote alpha properties.
 
-TianxiCode serves `http://127.0.0.1:8787/v1`; configure role chains in `config/models.json`. To enable Feishu, copy `config/notify.example.json` to the ignored `config/notify.json`, enable it and provide the URL and optional signing secret through `FEISHU_WEBHOOK_URL` / `FEISHU_SECRET`.
+TianxiCode is called directly at `https://tianxicode.lenovomm.com/v1`. Set the project-only credential in `WQ_TIANXICODE_API_KEY`; keep it separate from Codex's `TIANXICODE_API_KEY` so TianxiCode can report usage by client. Configure role chains in `config/models.json`. To enable Feishu, copy `config/notify.example.json` to the ignored `config/notify.json`, enable it and provide the URL and optional signing secret through `FEISHU_WEBHOOK_URL` / `FEISHU_SECRET`.
 
 Open [the command center](http://127.0.0.1:8899) to inspect the plan and add Theme or Pyramid seeds. Run `Start-Autoforge.cmd` for both processes or use `--worker-only` to start just the worker. For one controlled cycle use `python -m wq_autoforge.cli run-once --track pyramid` or select a specific pending seed with `--seed-id ID`. The Pyramid targets button reads live gaps on demand. After Stop, set the status to RUNNING and start the worker again. After a CAPTCHA, first resolve the challenge in BRAIN, then confirm in the command center.
 

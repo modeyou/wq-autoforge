@@ -15,6 +15,8 @@ _TRACKS = get_args(Track)
 RuntimeStatus = Literal["RUNNING", "PAUSED", "PAUSED_CAPTCHA", "STOPPED"]
 SEED_STATUSES = {"PENDING", "RUNNING", "DONE", "STUCK", "EXHAUSTED", "CANCELLED"}
 CANDIDATE_STATUSES = {"READY", "SUBMITTED", "DISCARDED"}
+_WORKER_ACTIVITY_KEY = "worker_activity"
+_WORKER_ACTIVITIES_KEY = "worker_activities"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -211,9 +213,10 @@ class AutoforgeStore:
 
     @contextmanager
     def _connection(self):
-        with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
+        with closing(sqlite3.connect(self.db_path, timeout=30)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA busy_timeout=30000")
             yield db
 
     @staticmethod
@@ -472,6 +475,70 @@ class AutoforgeStore:
         return self.get_runtime_state(key, default)
 
     @staticmethod
+    def _worker_activities(db) -> dict[str, dict]:
+        row = db.execute("SELECT value_json FROM runtime_state WHERE key=?", (_WORKER_ACTIVITIES_KEY,)).fetchone()
+        value = json.loads(row[0]) if row else {}
+        return value if isinstance(value, dict) else {}
+
+    def _publish_worker_activities(self, db, activities: dict[str, dict]) -> None:
+        if activities:
+            _, latest = max(
+                activities.items(),
+                key=lambda item: (item[1].get("_updated_at", ""), item[0]),
+            )
+            current = {key: value for key, value in latest.items() if key != "_updated_at"}
+            current.update(active_runs=len(activities), active_run_ids=sorted(activities))
+        else:
+            current = None
+        self._set_state(db, _WORKER_ACTIVITIES_KEY, activities)
+        self._set_state(db, _WORKER_ACTIVITY_KEY, current)
+
+    def update_worker_activity(self, run_id: str, activity: Mapping) -> None:
+        """Atomically publish one run slot and refresh the legacy activity projection."""
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("run_id must be a nonempty string")
+        if not isinstance(activity, Mapping):
+            raise ValueError("worker activity must be a mapping")
+        record = dict(activity)
+        if record.get("run_id", run_id) != run_id:
+            raise ValueError("worker activity run_id does not match its slot")
+        record["run_id"] = run_id
+        record["_updated_at"] = _now()
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            activities = self._worker_activities(db)
+            activities[run_id] = record
+            self._publish_worker_activities(db, activities)
+
+    def remove_worker_activity(self, run_id: str) -> None:
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("run_id must be a nonempty string")
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            activities = self._worker_activities(db)
+            if run_id in activities:
+                activities.pop(run_id)
+                self._publish_worker_activities(db, activities)
+
+    def clear_worker_activities(self) -> None:
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._publish_worker_activities(db, {})
+
+    def list_worker_activities(self) -> list[dict]:
+        activities = self.get_runtime_kv(_WORKER_ACTIVITIES_KEY, {})
+        if not isinstance(activities, dict):
+            return []
+        rows = []
+        for run_id, activity in activities.items():
+            if not isinstance(activity, dict):
+                continue
+            rows.append((activity.get("_updated_at", ""), run_id, {
+                key: value for key, value in activity.items() if key != "_updated_at"
+            }))
+        return [row for _, _, row in sorted(rows, reverse=True)]
+
+    @staticmethod
     def _status(db) -> RuntimeStatus:
         row = db.execute("SELECT value_json FROM runtime_state WHERE key='status'").fetchone()
         return json.loads(row[0]) if row else "RUNNING"
@@ -539,6 +606,41 @@ class AutoforgeStore:
                 self._set_state(db, key, used + count)
                 if track_key is not None:
                     self._set_state(db, track_key, track_used + count)
+            return count
+
+    def rollback_undelivered_batch(self, ny_date: str, batch_id: str) -> int:
+        """Rollback an explicitly rejected submission in one quota/evidence transaction."""
+        day_key = _ny_date_key(ny_date)
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            batch = db.execute(
+                "SELECT b.run_id, r.track FROM batches b JOIN runs r USING (run_id) WHERE b.batch_id=?",
+                (batch_id,),
+            ).fetchone()
+            if batch is None:
+                raise KeyError(batch_id)
+            track_key = self._track_sim_key(day_key, batch["track"])
+            reserved = db.execute(
+                "SELECT fingerprint FROM simulations WHERE batch_id=? AND run_id=? "
+                "AND status='RESERVED' AND alpha_id IS NULL",
+                (batch_id, batch["run_id"]),
+            ).fetchall()
+            count = len(reserved)
+            if count:
+                db.execute(
+                    "UPDATE simulations SET status='CANCELLED' WHERE batch_id=? AND run_id=? "
+                    "AND status='RESERVED' AND alpha_id IS NULL",
+                    (batch_id, batch["run_id"]),
+                )
+                used = self._sim_count(db, day_key)
+                track_used = self._sim_count(db, track_key)
+                self._set_state(db, day_key, max(0, used - count))
+                self._set_state(db, track_key, max(0, track_used - count))
+                db.execute(
+                    "UPDATE runs SET budget_used=max(0, budget_used-?), updated_at=? WHERE run_id=?",
+                    (count, _now(), batch["run_id"]),
+                )
+            db.execute("UPDATE batches SET status='NOT_SENT', updated_at=? WHERE batch_id=?", (_now(), batch_id))
             return count
 
     def update_batch(self, batch_id: str, status: str, *, location: str | None = None) -> None:

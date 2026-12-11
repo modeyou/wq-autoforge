@@ -31,6 +31,11 @@ def test_web_overview_status_and_plan(web):
     for key in ("overview", "seeds", "candidates", "runs", "events", "genius", "reports"):
         assert client.get(f"/api/{key}").status_code == 200
     assert client.get("/api/overview").json()["daily_sim_limit"] == 5000
+    svc.store.update_worker_activity("run-a", {"run_id": "run-a", "seed_id": "seed-a", "phase": "FULL"})
+    svc.store.update_worker_activity("run-b", {"run_id": "run-b", "seed_id": "seed-b", "phase": "REPAIR"})
+    overview = client.get("/api/overview").json()
+    assert {row["run_id"] for row in overview["worker_activities"]} == {"run-a", "run-b"}
+    assert overview["worker_activity"]["active_runs"] == 2
     assert client.post("/api/control/status", json={"status": "PAUSED"}).json()["status"] == "PAUSED"
     svc.store.set_runtime_status("PAUSED_CAPTCHA")
     for body in ({"status": "RUNNING"}, {"status": "PAUSED"}, {"status": "STOPPED"},

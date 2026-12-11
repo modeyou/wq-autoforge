@@ -8,6 +8,7 @@ from wq_autoforge.config import load_tracks_config
 from wq_autoforge.db.store import AutoforgeStore
 from wq_autoforge.gates.checks import parse_alpha_checks
 from wq_autoforge.gates.correlation import pnl_to_daily_returns
+from wq_autoforge.llm.router import LLMError
 from wq_autoforge.ops.genius_rank import ny_now
 from wq_autoforge.tracks.pyramid_track import PyramidTrackRunner
 from test_theme_track import Brain, Router, pnl_data
@@ -241,3 +242,22 @@ def test_repair_rotates_twice_only_if_prechecks_fail(tmp_path):
     assert router.roles == ["expand_variants", "repair_candidate", "repair_candidate"]
     assert {batch["phase"] for batch in store.list_batches()} == {"FULL", "REPAIR_1", "REPAIR_2"}
     assert not brain.audit
+
+
+def test_pyramid_catches_llm_error_during_quick_repair(tmp_path):
+    class RepairFailingRouter(Router):
+        def call_json(self, role, system, prompt):
+            if role == "repair_candidate":
+                self.roles.append(role)
+                raise LLMError("mock repair failure")
+            return super().call_json(role, system, prompt)
+
+    brain = PyramidBrain(quick=True)
+    brain.quick_sharpe = 0.9
+    runner, seed, store, _, router, _ = setup(
+        tmp_path, brain=brain, router=RepairFailingRouter([wrapped(1)]),
+    )
+    out = run(runner, seed, max_batches=3)
+    assert out["status"] == "EXHAUSTED"
+    assert router.roles == ["expand_variants", "repair_candidate"]
+    assert store.list_events(event_type="QUICK_EARLY_STOP")[0]["payload_json"]["best_abs_sharpe"] == 0.9

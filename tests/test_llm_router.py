@@ -1,10 +1,16 @@
 import json
+from threading import Lock
 
 import httpx
 import pytest
 
 from wq_autoforge.config import load_models_config
 from wq_autoforge.llm.router import LLMError, LLMRouter
+
+
+@pytest.fixture(autouse=True)
+def _project_tianxi_key(monkeypatch):
+    monkeypatch.setenv("WQ_TIANXICODE_API_KEY", "test-placeholder")
 
 
 def _answer(text='{"ok":true}'):
@@ -26,7 +32,7 @@ def test_http_fallback_uses_configured_order_and_reports_actual_model(failures):
     def handler(request):
         body = json.loads(request.content)
         assert request.url.path == "/v1/responses"
-        assert body["reasoning"] == {"effort": "high"}
+        assert body["reasoning"] == {"effort": "low"}
         requests.append(body["model"])
         return httpx.Response(502) if len(requests) <= failures * 3 else _answer()
 
@@ -176,3 +182,15 @@ def test_circuit_breaker_skips_recently_failed_model_across_calls():
     assert r1.model == "gpt-6.2-sol" and r2.model == "gpt-6.2-sol"
     # First call retries gpt-6.2-astra 3 times then falls back; second call skips gpt-6.2-astra immediately.
     assert requests == ["gpt-6.2-astra", "gpt-6.2-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-sol"]
+
+
+def test_router_uses_supplied_shared_circuit_lock():
+    shared_lock = Lock()
+    first = LLMRouter(load_models_config(), circuit_lock=shared_lock)
+    second = LLMRouter(load_models_config(), circuit_lock=shared_lock)
+    try:
+        assert first._circuit_lock is shared_lock
+        assert second._circuit_lock is shared_lock
+    finally:
+        first.close()
+        second.close()

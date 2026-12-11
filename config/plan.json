@@ -1,17 +1,1 @@
-{
-  "version": "1",
-  "updated_at": "2026-12-09T21:00:00+08:00",
-  "daily_report_time_cst": "21:00",
-  "daily_sim_limit": 4000,
-  "track_weights": {
-    "theme": 0.55,
-    "pyramid": 0.35,
-    "super_alpha": 0.1
-  },
-  "active_focus": [
-    "theme",
-    "pyramid",
-    "super_alpha"
-  ],
-  "notes": "Layer 0 foundation and read-only validation."
-}
+{"daily_sim_limit":5000,"track_weights":{"theme":0.3,"pyramid":0.6,"super_alpha":0.1},"version":"2026-12-11T13:21:07.692489+00:00","updated_at":"2026-12-11T13:21:07.692489Z","daily_report_time_cst":"21:00","active_focus":["theme","pyramid","super_alpha"],"notes":"Layer 0 foundation and read-only validation.","commander_refill":{"enabled":true,"min_pending_total":5,"cooldown_minutes":60,"max_daily_refills":15,"target_seeds_per_refill":20,"backends":["llm_router_gpt"],"antigravity_model":"pro","scout_model":"deepseek-flash","reuse_conversation":true,"conversation_rotate_days":2}}
