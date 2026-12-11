@@ -1,10 +1,21 @@
+from unittest.mock import Mock
+
+import pytest
+
 from wq_autoforge.gates.checks import parse_alpha_checks
 from wq_autoforge.gates.field_quality import ranked_field_profiles
-from wq_autoforge.gates.operators import OperatorCatalog
-from wq_autoforge.tracks._common import _progress_made, _stage2_progress, _trim_prompt_payload
+from wq_autoforge.gates.fingerprint import canonical_settings_dict
+from wq_autoforge.gates.operators import OperatorCatalog, _PROMPT_PRIORITY
+from wq_autoforge.tracks._common import (
+    BudgetExhausted,
+    _fingerprint,
+    _progress_made,
+    _stage2_progress,
+    _trim_prompt_payload,
+)
 from wq_autoforge.tracks.theme_track import _strict_theme
 from test_pyramid_track import setup as setup_pyramid
-from test_theme_track import setup as setup_theme
+from test_theme_track import operators, setup as setup_theme
 
 
 def _alpha(alpha_id, *, sharpe, fitness, hard_fail=False, risk=None):
@@ -53,6 +64,98 @@ def test_operator_prompt_subset_priority_vector_and_bans():
     with_vector = catalog.prompt_subset("REGULAR", include_vector=True, priority_ops=("trade_when",))
     assert "vec_avg" in with_vector and "trade_when" in with_vector
     assert len(with_vector) <= 45
+
+
+def test_operator_prompt_subset_keeps_all_legal_priority_ops_before_truncation():
+    priority = ("priority_one", "priority_two", "vec_avg")
+    catalog = OperatorCatalog.from_platform_json([
+        {"name": name, "definition": f"{name}(x)", "scope": ["REGULAR"], "level": "ALL"}
+        for name in (*_PROMPT_PRIORITY, *priority)
+    ])
+
+    subset = catalog.prompt_subset("REGULAR", include_vector=True, priority_ops=priority)
+
+    assert subset[:3] == list(priority)
+    assert len(subset) == 45
+
+
+def _prepare_repair_runner(runner, seed, store, *, track):
+    initial_settings = canonical_settings_dict({
+        "region": "USA", "universe": "TOP3000", "delay": 1,
+        "neutralization": "INDUSTRY", "decay": 0, "truncation": 0.08, "visualization": False,
+    })
+    result_settings = {**initial_settings, "neutralization": "FAST", "decay": 8}
+    runner.seed = seed
+    runner.run_id = f"{track}-repair-settings"
+    store.upsert_run(
+        run_id=runner.run_id, seed_id=seed["seed_id"], track=track,
+        objective="repair settings", status="RUNNING", budget_total=10,
+    )
+    runner.settings = initial_settings
+    runner.catalog = OperatorCatalog.from_platform_json(operators())
+    runner.field_meta = {
+        "signal": {"id": "signal", "type": "MATRIX", "dataset": {"id": "sample"}, "alphaCount": 1},
+    }
+    runner.field_profiles = []
+    runner.target_new_operators = []
+    runner.recent_errors = []
+    runner.banned = set()
+    runner.ppa_status = None
+    runner.batches = 0
+    runner.max_batches = 4
+    runner.is_3x = False
+    stale_fingerprint = _fingerprint("rank(signal)", initial_settings, "FULL")
+    store.has_fingerprint = Mock(side_effect=lambda fingerprint: fingerprint == stale_fingerprint)
+    return result_settings
+
+
+@pytest.mark.parametrize("track", ["theme", "pyramid"])
+def test_repair_valid_uses_active_settings_for_fingerprint(tmp_path, track):
+    runner, seed, store, _, _, _ = (
+        setup_theme(tmp_path) if track == "theme" else setup_pyramid(tmp_path)
+    )
+    result_settings = _prepare_repair_runner(runner, seed, store, track=track)
+    alpha = _alpha("initial", sharpe=1.5, fitness=1.2)
+    results = [("rank(signal)", result_settings, alpha, parse_alpha_checks(alpha))]
+    runner._valid = Mock(wraps=runner._valid)
+    runner._flip_negative_expressions = Mock(return_value=[])
+    runner._fit_candidates = Mock(return_value=([], []))
+    runner._qualified = Mock(return_value=False)
+    runner._ensure_quota = Mock()
+    runner._pending_failures = Mock(return_value=[])
+    runner._execute_batch = Mock(side_effect=BudgetExhausted)
+    if track == "theme":
+        runner._call = Mock(return_value={"diagnosis": "repair", "expressions": ["rank(signal)"]})
+    else:
+        runner._prompt = Mock(return_value=(["rank(signal)"], None))
+
+    with pytest.raises(BudgetExhausted):
+        runner._improve(["rank(signal)"], results)
+
+    repair_call = runner._valid.call_args
+    assert repair_call.args[0] == ["rank(signal)"]
+    assert repair_call.kwargs["settings"] == result_settings
+    assert store.has_fingerprint.call_args.args[0] == _fingerprint(
+        "rank(signal)", result_settings, "FULL",
+    )
+
+
+@pytest.mark.parametrize("track", ["theme", "pyramid"])
+def test_flip_valid_uses_active_settings(tmp_path, track):
+    runner, seed, store, _, _, _ = (
+        setup_theme(tmp_path) if track == "theme" else setup_pyramid(tmp_path)
+    )
+    runner.seed = seed
+    runner.run_id = f"{track}-flip-settings"
+    runner.batches = 0
+    runner.max_batches = 4
+    runner._valid = Mock(return_value=[])
+    active_settings = {"decay": 8, "neutralization": "FAST"}
+    negative = _alpha("negative", sharpe=-1.5, fitness=0.5)
+    result = ("rank(signal)", active_settings, negative, parse_alpha_checks(negative))
+
+    assert runner._flip_negative_expressions([result], [], active_settings) == []
+    assert runner._valid.call_args.kwargs["settings"] == active_settings
 
 
 def test_prompt_trim_drops_low_priority_feedback_before_failures():
@@ -113,6 +216,44 @@ def test_stage2_progress_counts_hard_fail_fitness_and_risk_gap_improvements():
     assert current["min_hard_fail_ra"] == 0
     assert current["best_fitness"] > previous["best_fitness"]
     assert current["best_risk_neut_gap"] < previous["best_risk_neut_gap"]
+    assert _progress_made(previous, current)
+
+
+def test_pyramid_sweep_missing_margin_uses_risk_neutralization_order(tmp_path):
+    runner, _, _, _, _, _ = setup_pyramid(tmp_path)
+    settings = canonical_settings_dict({
+        "region": "USA", "universe": "TOP3000", "delay": 1,
+        "neutralization": "INDUSTRY", "decay": 0, "truncation": 0.08, "visualization": False,
+    })
+    runner.neuts = ["FAST", "STATISTICAL"]
+    alpha = _alpha(
+        "missing-margin", sharpe=1.5, fitness=1.0,
+        risk={"sharpe": 0.95, "fitness": 0.68, "margin": 0.00047},
+    )
+    alpha["is"]["margin"] = None
+
+    variants = runner._sweep(settings, alpha, parse_alpha_checks(alpha))
+
+    assert variants[0]["neutralization"] == "STATISTICAL"
+
+
+def test_stage2_progress_detects_normalized_margin_improvement():
+    base = _alpha(
+        "base", sharpe=1.5, fitness=1.2,
+        risk={"sharpe": 1.0, "fitness": 0.7, "margin": 0.0004},
+    )
+    better = _alpha(
+        "better", sharpe=1.5, fitness=1.2,
+        risk={"sharpe": 1.0, "fitness": 0.7, "margin": 0.00049},
+    )
+    previous = _stage2_progress([
+        ("a", {"decay": 0, "neutralization": "INDUSTRY"}, base, parse_alpha_checks(base)),
+    ])
+    current = _stage2_progress([
+        ("b", {"decay": 8, "neutralization": "FAST"}, better, parse_alpha_checks(better)),
+    ])
+
+    assert previous["best_risk_neut_gap"] - current["best_risk_neut_gap"] > 0.05
     assert _progress_made(previous, current)
 
 

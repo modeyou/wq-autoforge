@@ -174,12 +174,13 @@ class OperatorCatalog:
                          if scope in spec.scopes and name not in self.banned_operators)
 
     def prompt_subset(self, scope: str = "REGULAR", *, banned_operators: Iterable[str] = (),
-                      include_vector: bool = False, priority_ops: Iterable[str] = ()) -> list[str]:
+                      include_vector: bool = False, priority_ops: Iterable[str] = (),
+                      limit: int = 45) -> list[str]:
         banned = self.banned_operators | frozenset(banned_operators)
         available = {name for name, spec in self._specs.items()
                      if scope in spec.scopes and name not in banned}
-        ordered = list(_PROMPT_PRIORITY)
+        ordered = [str(name) for name in priority_ops if isinstance(name, str)]
         if include_vector:
             ordered.extend(_VECTOR_PROMPT_PRIORITY)
-        ordered.extend(str(name) for name in priority_ops if isinstance(name, str))
-        return list(dict.fromkeys(name for name in ordered if name in available))[:45]
+        ordered.extend(_PROMPT_PRIORITY)
+        return list(dict.fromkeys(name for name in ordered if name in available))[:limit]

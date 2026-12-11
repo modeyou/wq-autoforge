@@ -478,7 +478,7 @@ class ThemeTrackRunner(RegularTrackRunner):
             self._maybe_auto_polish(results)
         return ("DONE", "qualified candidates") if self.ready else ("STUCK", "no candidate cleared qualification")
 
-    def _flip_negative_expressions(self, batch_results, seen):
+    def _flip_negative_expressions(self, batch_results, seen, active_settings):
         inverted = [
             _flip_sign(expr)
             for expr, _, alpha, _ in sorted(batch_results, key=lambda r: _metrics(r[2])["sharpe"] or 0.0)
@@ -486,7 +486,9 @@ class ThemeTrackRunner(RegularTrackRunner):
         ]
         if not inverted or self.batches >= self.max_batches:
             return []
-        flipped = self._valid(inverted[:4], "FULL", pool=seen, allow_tuning=True)
+        flipped = self._valid(
+            inverted[:4], "FULL", pool=seen, settings=active_settings, allow_tuning=True,
+        )
         if not flipped:
             return []
         seen.extend(flipped)
@@ -544,7 +546,7 @@ class ThemeTrackRunner(RegularTrackRunner):
         seen = list(exprs)
         active_settings = dict(self.settings)
         self._sync_active_settings(results, active_settings)
-        flipped = self._flip_negative_expressions(results, seen)
+        flipped = self._flip_negative_expressions(results, seen, active_settings)
         fit_exprs, fit_settings = self._fit_candidates(results, limit=10 - len(flipped))
         packed_exprs = [*flipped, *fit_exprs]
         packed_settings = [active_settings] * len(flipped) + fit_settings
@@ -592,12 +594,14 @@ class ThemeTrackRunner(RegularTrackRunner):
             )
             if isinstance(raw, dict) and isinstance(raw.get("diagnosis"), str):
                 self._event("REPAIR_DIAGNOSIS", {"round": rnd, "diagnosis": raw["diagnosis"][:300]})
-            repaired = self._valid(self._variants(raw), "FULL", pool=seen, allow_tuning=True)
+            repaired = self._valid(
+                self._variants(raw), "FULL", pool=seen, settings=active_settings, allow_tuning=True,
+            )
             seen.extend(repaired)
             batch_res = self._execute_batch(self.run_id, f"REPAIR_{rnd}", repaired, active_settings, "FULL")
             results.extend(batch_res)
-            self._sync_active_settings(batch_res, active_settings)
-            flipped = self._flip_negative_expressions(batch_res, seen)
+            self._sync_active_settings(results, active_settings)
+            flipped = self._flip_negative_expressions(batch_res, seen, active_settings)
             fit_exprs, fit_settings = self._fit_candidates(batch_res, limit=10 - len(flipped))
             packed_exprs = [*flipped, *fit_exprs]
             packed_settings = [active_settings] * len(flipped) + fit_settings

@@ -140,9 +140,9 @@ def _stage2_progress(results):
         for key, target in (("sharpe", 1.0), ("fitness", 0.7), ("margin", 0.0005)):
             value = number(risk.get(key))
             if value is not None:
-                gaps.append(target - value)
+                gaps.append(max(0.0, (target - value) / target))
         if gaps:
-            risk_gaps.append(max(0.0, max(gaps)))
+            risk_gaps.append(max(gaps))
     return {
         "best_abs_sharpe": max(sharpes, default=0.0),
         "best_2y_sharpe": max(two_ys, default=0.0),
