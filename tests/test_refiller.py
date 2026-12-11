@@ -305,3 +305,31 @@ def test_scout_sanitizes_null_optional_fields_and_extra_keys(root, setup):
     assert saved["track"] == "theme" and saved["region"] == "USA"
     assert saved["theme_id"] == "" and saved["pyramid_key"] == ""
     assert "low alphaCount" in saved["notes"]
+
+
+def test_scout_excludes_zero_alpha_pyramid_regions(root, setup):
+    store, plan, tracks, models = setup
+    plan.commander_refill.backends = ["llm_router_gpt"]
+    brain, router = _fake_scout({"seeds": [
+        _proposal("chn_ds", track="pyramid") | {"region": "CHN", "universe": "TOP2000U"},
+        _proposal("deu_ds", track="pyramid") | {"region": "DEU", "universe": "TOP500"},
+        _proposal("usa_ds", track="pyramid") | {"region": "USA", "universe": "TOP3000"},
+    ]})
+    brain.get_pyramid_alphas.return_value = {"pyramids": [
+        {"region": "USA", "category": "model", "delay": 1, "alphaCount": 3},
+        {"region": "CHN", "category": "other", "delay": 1, "alphaCount": 0},
+        {"region": "DEU", "category": "analyst", "delay": 1, "alphaCount": 0},
+    ]}
+    brain.get_pyramid_multipliers.return_value = {"pyramids": [
+        {"region": "USA", "category": "model", "delay": 1, "multiplier": 1.5},
+        {"region": "CHN", "category": "other", "delay": 1, "multiplier": 2.0},
+        {"region": "DEU", "category": "analyst", "delay": 1, "multiplier": 1.8},
+    ]}
+    instance = CommanderRefiller(
+        root, store, brain_factory=lambda **_: nullcontext(brain),
+        router_factory=lambda *_, **__: nullcontext(router),
+    )
+    res = instance.maybe_refill(plan, tracks, models, total_used=0, automatic_limit=100, force=True)
+    assert res["status"] == "REPLENISHED" and res["added"] == 1 and res["rejected"] == 2
+    saved = store.get_idea_seed(res["seed_ids"][0])
+    assert saved["region"] == "USA"

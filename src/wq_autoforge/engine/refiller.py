@@ -35,6 +35,8 @@ _PROMPT_LIMIT_BYTES = 14_000
 _SCOUT_SYSTEM = (
     "Scout research seeds using the supplied BRAIN evidence. Return a JSON object with 'seeds' and optional "
     "'lessons' arrays. Prefer verified, lightly used fields in active tracks and respect track weights. "
+    "For Pyramid track, ONLY target regions in 'pyramid_focus_regions' (regions where the account already has "
+    "submitted alphas and multiple lit pyramids); NEVER create Pyramid seeds for 0-alpha regions (such as CHN/DEU/AMR). "
     "Do not reuse pending or cooling datasets. Only use listed data and valid operators; apply vector aggregation "
     "to VECTOR fields and avoid banned operators in Pyramid. Allowed seed keys ONLY: track, region, universe, delay, "
     "dataset_id, hypothesis, prototype_expressions, priority, theme_id, pyramid_key, stop_criteria, notes. "
@@ -298,7 +300,9 @@ class CommanderRefiller:
             f"{plan.version} with {cfg.target_seeds_per_refill} verified seeds. Run {cli} overview, "
             f"{cli} research-memory --limit-runs 40, {cli} list-themes, and {cli} dataset-brief on chosen "
             f"low-usage datasets. Use the active focus and track weights from overview; avoid pending and "
-            f"dead_datasets_cooldown scopes. Verify field scope, operators, hypotheses and stop criteria. "
+            f"dead_datasets_cooldown scopes. For Pyramid track, focus ONLY on regions with existing submitted alphas "
+            f"and multiple lit pyramids from {cli} pyramid-targets active_regions; NEVER create Pyramid seeds for "
+            f"0-alpha regions like CHN, DEU or AMR. Verify field scope, operators, hypotheses and stop criteria. "
             f"Write seeds via {cli} add-seeds-file and record evidence-backed insights via {cli} record-lesson. "
             "Never submit any alpha. Stop if BRAIN requires human verification."
         )
@@ -351,6 +355,7 @@ class CommanderRefiller:
         packet = {
             "target_count": cfg.target_seeds_per_refill, "active_focus": plan.active_focus,
             "track_weights": plan.track_weights, "active_themes": themes, "theme_blue_ocean_datasets": theme_data,
+            "pyramid_focus_regions": targets.get("active_regions") or [],
             "pyramid_target_datasets": pyramid_data, "pending_scopes": sorted(pending)[:20],
             "promising_to_iterate": [{**row, "diagnoses": row["diagnoses"][:2]}
                                      for row in memory["promising_to_iterate"][:5]],
@@ -379,6 +384,7 @@ class CommanderRefiller:
         self._check_captcha()
         if not isinstance(result.data, dict) or not isinstance(seeds := result.data.get("seeds"), list):
             raise _RefillBackendError("gpt_invalid_response")
+        active_pyramid_regions = set(targets.get("active_regions") or ())
         added, rejected, reject_reasons = [], 0, defaultdict(int)
         for item in seeds:
             if len(added) == cfg.target_seeds_per_refill:
@@ -391,6 +397,10 @@ class CommanderRefiller:
                 reject_reasons[f"schema:{err_key}"] += 1
                 continue
             scope = (seed.track, seed.region, seed.dataset_id)
+            if seed.track == "pyramid" and active_pyramid_regions and seed.region not in active_pyramid_regions:
+                rejected += 1
+                reject_reasons["zero_alpha_region"] += 1
+                continue
             if seed.track not in plan.active_focus or scope[1:] in dead or scope in pending:
                 rejected += 1
                 reject_reasons["scope_filtered"] += 1

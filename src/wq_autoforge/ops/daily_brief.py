@@ -49,19 +49,34 @@ def pyramid_targets(brain, season, complete_count):
         return row.get("region"), row.get("delay"), category.get("id") if isinstance(category, dict) else category
 
     counts = {key(row): row.get("alphaCount") for row in raw_counts}
+    region_lit: dict[str, int] = {}
+    region_alphas: dict[str, int] = {}
+    for (reg, _d, _c), cnt in counts.items():
+        if isinstance(reg, str) and type(cnt) is int and cnt >= 0:
+            region_alphas[reg] = region_alphas.get(reg, 0) + cnt
+            if cnt >= complete_count:
+                region_lit[reg] = region_lit.get(reg, 0) + 1
+    active_regions = {reg for reg, total in region_alphas.items() if total > 0}
     cells = []
     for row in raw_multipliers:
         region, delay, category = key(row)
         count, multiplier = counts.get((region, delay, category)), number(row.get("multiplier"))
         if type(count) is not int or count < 0 or not isinstance(region, str) or type(delay) is not int or not isinstance(category, str) or multiplier is None:
             continue
-        cells.append({"region": region, "delay": delay, "category": category, "count": count,
-                      "multiplier": multiplier, "remaining": max(0, complete_count - count)})
+        cells.append({
+            "region": region, "delay": delay, "category": category, "count": count,
+            "multiplier": multiplier, "remaining": max(0, complete_count - count),
+            "region_lit_pyramids": region_lit.get(region, 0),
+            "region_total_alphas": region_alphas.get(region, 0),
+        })
     return {
+        "active_regions": sorted(active_regions, key=lambda reg: (-region_lit.get(reg, 0), -region_alphas.get(reg, 0), reg)),
         "half_lit": sorted((r for r in cells if r["count"] in {1, 2} and r["remaining"]),
-                           key=lambda r: (-r["count"], -r["multiplier"], r["region"], r["category"], r["delay"])),
-        "high_multiplier_unlit": sorted((r for r in cells if r["count"] == 0 and r["multiplier"] > 1),
-                                        key=lambda r: (-r["multiplier"], r["region"], r["category"], r["delay"]))[:20],
+                           key=lambda r: (-r["count"], -r["region_lit_pyramids"], -r["multiplier"], r["region"], r["category"], r["delay"])),
+        "high_multiplier_unlit": sorted(
+            (r for r in cells if r["count"] == 0 and r["multiplier"] > 1 and (not active_regions or r["region"] in active_regions)),
+            key=lambda r: (-r["region_lit_pyramids"], -r["region_total_alphas"], -r["multiplier"], r["region"], r["category"], r["delay"]),
+        )[:20],
     }
 
 

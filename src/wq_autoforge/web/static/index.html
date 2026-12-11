@@ -181,7 +181,7 @@ function overview(o) {
   }
   const wNote=$('waiting-note'), wAct=$('waiting-actions');
   wNote.textContent=shelvedList.length?('已存搁置批次：'+shelvedList.length+' 批（'+shelvedList.slice(0,3).map(b=>[b.region,b.dataset_id||b.track].filter(Boolean).join('/')).join('、')+(shelvedList.length>3?' 等':'')+'）'):'';
-  const busyBtn=wAct.querySelector('button:disabled');
+  const busyBtn=wAct.querySelector('button:disabled:not([data-empty])');
   if(!busyBtn){
     wAct.replaceChildren();
     if(waitingList.length){
@@ -192,14 +192,14 @@ function overview(o) {
         $('shelved-result').textContent=txt; message(txt);
       },'primary','取消并搁置卡住的远端批次以释放 BRAIN 槽位，立刻放行其他排队种子'));
     }
-    if(shelvedList.length){
-      wAct.append(action('↻ 复查/重跑搁置批次 ('+shelvedList.length+')',async()=>{
-        $('shelved-result').textContent='正在逐批核查 BRAIN 状态并清理超时僵尸槽位…';
-        const r=await api('control/retry-shelved',{});await load();
-        const txt='复查完成：捞回 '+r.recovered+' 批 · 取消远端僵尸 '+r.cancelled_remote+' 批 · 重新入队 '+r.requeued_seeds+' 个种子 · 仍在运行 '+r.still_running+' 批';
-        $('shelved-result').textContent=txt; message(txt);
-      },'','已跑完则捞回结果；卡死>15分钟自动 DELETE 释放槽位并把原种子放回排队重跑'));
-    }
+    const retryBtn=action('↻ 复查/重跑搁置批次 ('+shelvedList.length+')',async()=>{
+      $('shelved-result').textContent='正在逐批核查 BRAIN 状态并清理超时僵尸槽位…';
+      const r=await api('control/retry-shelved',{});await load();
+      const txt='复查完成：捞回 '+r.recovered+' 批 · 取消远端僵尸 '+r.cancelled_remote+' 批 · 重新入队 '+r.requeued_seeds+' 个种子 · 仍在运行 '+r.still_running+' 批';
+      $('shelved-result').textContent=txt; message(txt);
+    },'','已跑完则捞回结果；卡死>15分钟自动 DELETE 释放槽位并把原种子放回排队重跑');
+    if(!shelvedList.length){ retryBtn.disabled=true; retryBtn.dataset.empty='1'; }
+    wAct.append(retryBtn);
   }
   $('heartbeat').textContent='心跳 '+when(o.worker_heartbeat);
   $('cooldown').textContent=Math.ceil(o.prod_corr_cooldown_remaining)+' s';
