@@ -53,8 +53,11 @@ class ScriptedSession(requests.Session):
 
 @pytest.fixture(autouse=True)
 def environment_credentials(monkeypatch):
+    brain.reset_read_coordination()
     monkeypatch.setenv("BRAIN_EMAIL", uuid4().hex + "@example.invalid")
     monkeypatch.setenv("BRAIN_PASSWORD", uuid4().hex)
+    yield
+    brain.reset_read_coordination()
 
 
 def client(tmp_path, *steps, **kwargs):
@@ -132,7 +135,14 @@ def test_authentication_challenge_does_not_post_twice(tmp_path):
 
 def test_get_retry_after_and_pending_recordset(tmp_path, monkeypatch):
     waits = []
-    monkeypatch.setattr(brain.time, "sleep", waits.append)
+    now = [1000.0]
+    monkeypatch.setattr(brain.time, "monotonic", lambda: now[0])
+
+    def sleep(seconds):
+        waits.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(brain.time, "sleep", sleep)
     until = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=10), usegmt=True)
     probe = client(tmp_path, auth(),
                    ("GET", "/operators", response(429, **{"Retry-After": "1.25"})),
@@ -143,6 +153,77 @@ def test_get_retry_after_and_pending_recordset(tmp_path, monkeypatch):
     assert probe.get_operators() == []
     assert probe.get_alpha_pnl("A1") == {"records": []}
     assert waits == [1.25, pytest.approx(10, abs=2), 0]
+
+
+def test_read_requests_are_gated_to_four_concurrent_calls(tmp_path):
+    probe = BrainClient(tmp_path, session=Mock(), metadata_cache=False)
+    probe._auth = Mock(return_value=True)
+    state_lock = Lock()
+    active = maximum = 0
+
+    def send(method, _path, **_kwargs):
+        nonlocal active, maximum
+        if method in {"GET", "OPTIONS"}:
+            with state_lock:
+                active += 1
+                maximum = max(maximum, active)
+            brain.time.sleep(0.02)
+            with state_lock:
+                active -= 1
+        return response(body=[])
+
+    probe._send = send
+    methods = ["GET", "OPTIONS"] * 4
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda method: probe._request(method, "/operators", retry=False), methods))
+
+    assert maximum == 4
+
+
+@pytest.mark.parametrize("method", ["GET", "OPTIONS"])
+def test_read_429_backoff_is_shared_between_clients(tmp_path, monkeypatch, method):
+    now = [100.0]
+    sleeps = []
+    send_order = []
+
+    monkeypatch.setattr(brain.time, "monotonic", lambda: now[0])
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(brain.time, "sleep", sleep)
+    first = BrainClient(tmp_path, session=Mock(), metadata_cache=False)
+    first._auth = Mock(return_value=True)
+    first._send = Mock(return_value=response(429, **{"Retry-After": "10"}))
+    with pytest.raises(BrainHTTPError) as failed:
+        first._request(method, "/operators", retry=False)
+    assert failed.value.method == method
+
+    second = BrainClient(tmp_path, session=Mock(), metadata_cache=False)
+    second._auth = Mock(return_value=True)
+
+    def second_send(sent_method, _path, **_kwargs):
+        send_order.append(sent_method)
+        return response(body=[])
+
+    second._send = second_send
+    second._request(method, "/operators", retry=False)
+    assert sleeps == [10]
+    assert send_order == [method]
+
+
+def test_post_bypasses_read_gate_backoff_and_does_not_extend_it(tmp_path, monkeypatch):
+    probe = BrainClient(tmp_path, session=Mock(), metadata_cache=False)
+    probe._auth = Mock(return_value=True)
+    sleeps = []
+    monkeypatch.setattr(brain.time, "sleep", sleeps.append)
+    with brain._READ_BACKOFF_LOCK:
+        brain._READ_BACKOFF_UNTIL = brain.time.monotonic() + 30
+    probe._send = Mock(return_value=response(201))
+    assert probe._request("POST", "/simulations", retry=False).status_code == 201
+    assert sleeps == []
+    assert probe._send.call_args.args[0] == "POST"
 
 
 def test_get_retries_are_bounded_and_long_retry_after_is_respected(tmp_path, monkeypatch):
@@ -167,6 +248,7 @@ def test_post_simulation_is_never_replayed(tmp_path, status):
     with pytest.raises(BrainHTTPError) as failed:
         probe.submit_single_simulation("rank(close)", {})
     assert failed.value.status_code == status
+    assert failed.value.method == "POST"
     assert [method for method, *_ in probe.session.calls] == ["POST", "POST"]
 
 

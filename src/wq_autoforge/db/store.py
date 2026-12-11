@@ -349,14 +349,89 @@ class AutoforgeStore:
                 raise KeyError(value)
             return changed
 
-    def update_seed_status(self, seed_id: str, status: str, notes: str | None = None, *, expected=None) -> None:
-        self._update_status("idea_seeds", "seed_id", seed_id, status, SEED_STATUSES, notes=notes, expected=expected)
+    def update_seed_status(self, seed_id: str, status: str, notes: str | None = None, *, expected=None) -> bool:
+        changed = self._update_status(
+            "idea_seeds", "seed_id", seed_id, status, SEED_STATUSES, notes=notes, expected=expected,
+        )
+        if changed and status in {"DONE", "EXHAUSTED", "CANCELLED"}:
+            self.clear_seed_transient_retry(seed_id)
+        return changed
+
+    def requeue_seed_transient(
+        self, seed_id: str, *, expected: str = "RUNNING", retry_limit: int | None = 6,
+        lower_priority: bool = True,
+    ) -> tuple[bool, int]:
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            seed = db.execute(
+                "SELECT status, priority FROM idea_seeds WHERE seed_id=?", (seed_id,),
+            ).fetchone()
+            if seed is None:
+                raise KeyError(seed_id)
+            if seed["status"] != expected:
+                return False, 0
+            retry_count = 0
+            state_row = db.execute(
+                "SELECT value_json FROM runtime_state WHERE key='seed_transient_retries'",
+            ).fetchone()
+            counts = json.loads(state_row[0]) if state_row else {}
+            if not isinstance(counts, dict):
+                counts = {}
+            raw_count = counts.get(seed_id, 0)
+            retry_count = raw_count if type(raw_count) is int and raw_count >= 0 else 0
+            if retry_limit is not None:
+                if retry_count >= retry_limit:
+                    return False, retry_count
+                retry_count += 1
+                counts[seed_id] = retry_count
+                self._set_state(db, "seed_transient_retries", counts)
+            priority_sql = "priority=CASE WHEN priority > 1 THEN priority - 1 ELSE 1 END," if lower_priority else ""
+            changed = db.execute(
+                f"UPDATE idea_seeds SET status='PENDING', {priority_sql} updated_at=? WHERE seed_id=? AND status=?",
+                (_now(), seed_id, expected),
+            ).rowcount == 1
+            return changed, retry_count
+
+    def clear_seed_transient_retry(self, seed_id: str) -> None:
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            state_row = db.execute(
+                "SELECT value_json FROM runtime_state WHERE key='seed_transient_retries'",
+            ).fetchone()
+            counts = json.loads(state_row[0]) if state_row else {}
+            if not isinstance(counts, dict) or seed_id not in counts:
+                return
+            counts.pop(seed_id, None)
+            self._set_state(db, "seed_transient_retries", counts)
 
     def update_candidate_status(self, alpha_id: str, status: str) -> None:
         self._update_status("candidates", "alpha_id", alpha_id, status, CANDIDATE_STATUSES)
 
     def list_runs(self, track=None, status=None, limit=50, *, since=None) -> list[dict]:
         return self._list("runs", "created_at DESC, run_id", limit, since=since, track=track, status=status)
+
+    def transient_stuck_candidates(self, since: str) -> list[dict]:
+        with self._connection() as db:
+            rows = db.execute("""
+                SELECT s.*, r.run_id, r.track AS run_track, r.status AS run_status,
+                       r.created_at AS run_created_at, r.updated_at AS run_updated_at,
+                       (SELECT count(*) FROM batches b WHERE b.run_id=r.run_id) AS batch_count,
+                       (SELECT count(*) FROM simulations sm WHERE sm.run_id=r.run_id) AS simulation_count,
+                       (SELECT e.payload_json FROM events e
+                        WHERE e.run_id=r.run_id AND e.event_type LIKE '%_RUN_FINISHED'
+                        ORDER BY e.id DESC LIMIT 1) AS finish_payload_json,
+                       (SELECT e.payload_json FROM events e
+                        WHERE e.run_id=r.run_id AND e.event_type LIKE '%_ERROR'
+                        ORDER BY e.id DESC LIMIT 1) AS error_payload_json
+                FROM idea_seeds s
+                JOIN runs r ON r.run_id=(
+                    SELECT r2.run_id FROM runs r2 WHERE r2.seed_id=s.seed_id
+                    ORDER BY r2.created_at DESC, r2.run_id DESC LIMIT 1
+                )
+                WHERE s.status='STUCK' AND r.created_at>=?
+                ORDER BY r.created_at DESC, s.seed_id
+            """, (since,)).fetchall()
+            return [self._decoded_row(row) for row in rows]
 
     def list_batches(self, run_id=None, limit=100, *, status=None) -> list[dict]:
         return self._list("batches", "created_at DESC, batch_id", limit, run_id=run_id, status=status)

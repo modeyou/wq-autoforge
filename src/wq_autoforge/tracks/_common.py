@@ -8,7 +8,7 @@ import time
 from uuid import uuid4
 from zipfile import BadZipFile
 
-from ..brain.client import BrainError, BrainHTTPError, CaptchaRequiredError
+from ..brain.client import BrainError, BrainHTTPError, CaptchaRequiredError, _BrainTransportError
 from ..gates.checks import parse_alpha_checks
 from ..gates.correlation import ProdCorrCooldownError, compute_local_self_correlation, pnl_to_daily_returns
 from ..gates.fingerprint import simulation_fingerprint
@@ -555,6 +555,17 @@ class RegularTrackRunner:
                 # Recheck control state in short intervals throughout a shared cooldown.
                 wait(exc.retry_after + 0.01)
 
+    @staticmethod
+    def _is_transient_seed_error(exc):
+        if isinstance(exc, _BrainTransportError):
+            return True
+        if isinstance(exc, BrainHTTPError):
+            return (
+                getattr(exc, "method", None) in {"GET", "OPTIONS"}
+                and exc.status_code in {429, 500, 502, 503, 504}
+            )
+        return isinstance(exc, LLMError)
+
     def run_seed(self, seed: dict, *, max_batches: int = 12, sleep_fn=time.sleep) -> dict:
         if type(max_batches) is not int or max_batches < 1:
             raise ValueError("max_batches must be positive")
@@ -571,6 +582,7 @@ class RegularTrackRunner:
                                              "stop_criteria": seed["stop_criteria_json"]})
         final, reason = "STUCK", "unexpected execution error"
         interrupted = False
+        requeued_transient = False
         try:
             self._activity()
             self._wait_ready()
@@ -582,15 +594,37 @@ class RegularTrackRunner:
         except RunInterrupted as exc:
             reason, interrupted = str(exc), True
         except BudgetExhausted:
-            final, reason = ("DONE" if self.ready else "STUCK"), "NY automatic simulation budget exhausted"
+            reason = "NY automatic simulation budget exhausted"
+            if self.batches == 0 and not self.ready:
+                requeued, _ = self.store.requeue_seed_transient(
+                    seed["seed_id"], retry_limit=None, lower_priority=False,
+                )
+                if requeued:
+                    final, requeued_transient = "PENDING", True
+                    self._event("SEED_REQUEUED_TRANSIENT", {
+                        "reason": "budget_exhausted", "error": "BudgetExhausted",
+                    })
+            if not requeued_transient:
+                final = "DONE" if self.ready else "STUCK"
         except (BrainError, LLMError, ValueError, OSError) as exc:
             reason = type(exc).__name__
             detail = str(exc) if isinstance(exc, (BrainError, LLMError)) else "Review the run input and stored evidence"
             self._event(f"{self.track.upper()}_ERROR", {"error": reason, "detail": detail}, "ERROR")
+            if self.batches == 0 and not self.ready and self._is_transient_seed_error(exc):
+                requeued, retry_count = self.store.requeue_seed_transient(seed["seed_id"])
+                if requeued:
+                    final, requeued_transient = "PENDING", True
+                    payload = {
+                        "reason": "transient_error", "error": reason, "retry_count": retry_count,
+                    }
+                    if isinstance(exc, BrainHTTPError):
+                        payload.update(method=exc.method, status_code=exc.status_code)
+                    self._event("SEED_REQUEUED_TRANSIENT", payload)
             if self.ready:
                 final = "DONE"
         finally:
-            self.store.finish_run(self.run_id, "INTERRUPTED" if interrupted else final)
+            run_status = "INTERRUPTED" if interrupted or requeued_transient else final
+            self.store.finish_run(self.run_id, run_status)
             self.store.update_seed_status(seed["seed_id"], final, expected="RUNNING")
             self._event(f"{self.track.upper()}_RUN_FINISHED", {"status": final, "reason": reason,
                                               "ready_count": len(self.ready), "batches": self.batches},

@@ -52,13 +52,24 @@ _SCOUT_SYSTEM = (
     "ts_delta; leave complex high-order operator stacks for downstream variant expansion. "
     "Allowed seed keys ONLY: track, region, universe, delay, "
     "dataset_id, hypothesis, prototype_expressions, priority, theme_id, pyramid_key, stop_criteria, notes. "
-    "Use empty string '' instead of null for unused optional string fields (theme_id, pyramid_key, dataset_id, notes), "
-    "and stop_criteria MUST be a JSON object such as {\"min_quick_sharpe\":0.85} (never a string). "
+    "Use empty string '' instead of null for unused optional string fields (theme_id, pyramid_key, dataset_id, notes). "
+    "pyramid_key must use colon-separated identifiers such as USA:D1:fundamental or be \"\"; never use '/' or spaces. "
+    "stop_criteria MUST be a JSON object such as {\"min_quick_sharpe\":0.85} (never a string). "
     "Lessons use id, region, category and content, optionally delay and field_type. Never submit alphas or include credentials."
 )
 
 _SEED_FIELDS = frozenset(SeedInput.model_fields)
 _SEED_STR_DEFAULTS = ("dataset_id", "theme_id", "pyramid_key", "notes")
+_PYRAMID_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,100}$")
+
+
+def _sanitize_pyramid_key(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = re.sub(r"[/|\s]+", ":", value.strip())
+    text = re.sub(r"[^A-Za-z0-9_.:-]", "", text)
+    text = re.sub(r":+", ":", text).strip(":")[:100]
+    return text if _PYRAMID_KEY_PATTERN.fullmatch(text) else ""
 
 
 def _sanitize_seed_item(item):
@@ -74,6 +85,8 @@ def _sanitize_seed_item(item):
     for key in _SEED_STR_DEFAULTS:
         if key in cleaned and cleaned[key] is None:
             cleaned[key] = ""
+    if "pyramid_key" in cleaned:
+        cleaned["pyramid_key"] = _sanitize_pyramid_key(cleaned["pyramid_key"])
     if extra_notes and not cleaned.get("notes"):
         cleaned["notes"] = "; ".join(extra_notes)[:4000]
     if isinstance(cleaned.get("notes"), (list, dict)):

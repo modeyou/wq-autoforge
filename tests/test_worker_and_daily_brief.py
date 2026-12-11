@@ -9,9 +9,11 @@ from unittest.mock import Mock
 import pytest
 
 from wq_autoforge.brain.client import CaptchaRequiredError
+from wq_autoforge.cli import main
 from wq_autoforge.config import load_tracks_config
 from wq_autoforge.db.store import AutoforgeStore
 from wq_autoforge.engine.worker import AutoforgeWorker
+from wq_autoforge.ops.control import ControlService
 from wq_autoforge.ops.daily_brief import collect_daily_brief, save_daily_report
 from wq_autoforge.ops.genius_rank import ny_now
 
@@ -112,6 +114,100 @@ def test_worker_run_forever_catches_unexpected_exception(root, monkeypatch):
     event = worker.store.list_events(event_type="WORKER_ERROR")[0]
     assert event["payload_json"] == {"error": "OperationalError"}
     assert worker.refiller._circuit_lock is worker._llm_circuit_lock
+
+
+def _stuck_seed_with_run(store, seed_id, run_id, *, finish_reason, run_status="STUCK",
+                         error=None, detail=None, batches=0, simulations=0):
+    seed(store, seed_id)
+    store.claim_next_pending_seed(seed_id=seed_id)
+    store.upsert_run(
+        run_id=run_id, seed_id=seed_id, track="theme", objective="transient fixture",
+        status="RUNNING", budget_total=1,
+    )
+    store.finish_run(run_id, run_status)
+    store.log_event(
+        "THEME_RUN_FINISHED", {"status": run_status, "reason": finish_reason}, run_id=run_id,
+    )
+    if error or detail:
+        store.log_event(
+            "THEME_ERROR", {"error": error or finish_reason, "detail": detail or ""},
+            level="ERROR", run_id=run_id,
+        )
+    if batches:
+        store.upsert_batch(
+            batch_id=f"batch-{run_id}", run_id=run_id, phase="QUICK", sim_mode="QUICK",
+            status="COMPLETE", expression_count=simulations or 1, settings_json={},
+        )
+    for index in range(simulations):
+        store.record_simulation(
+            run_id=run_id, batch_id=f"batch-{run_id}", fingerprint=f"fp-{run_id}-{index}",
+            expression="rank(signal)", settings_json={}, sim_type="QUICK", status="COMPLETE",
+        )
+    store.update_seed_status(seed_id, "STUCK", expected="RUNNING")
+
+
+def test_requeue_transient_stuck_only_restores_zero_simulation_transients(root):
+    service = ControlService(root, brain_factory=Mock(side_effect=AssertionError("no BRAIN")))
+    store = service.store
+    eligible = {
+        "get429": ("BrainHTTPError", "BRAIN GET returned HTTP 429", "STUCK"),
+        "get503": ("BrainHTTPError", "BRAIN GET returned HTTP 503", "STUCK"),
+        "options500": ("BrainHTTPError", "BRAIN OPTIONS returned HTTP 500", "STUCK"),
+        "transport": ("_BrainTransportError", "", "STUCK"),
+        "llm": ("LLMError", "temporary model failure", "STUCK"),
+        "budget": ("NY automatic simulation budget exhausted", "", "STUCK"),
+        "interrupted": ("RunInterrupted STOPPED", "", "INTERRUPTED"),
+    }
+    for index, (seed_id, (error, detail, run_status)) in enumerate(eligible.items()):
+        _stuck_seed_with_run(
+            store, seed_id, f"run-{seed_id}", finish_reason=error,
+            run_status=run_status, error=error, detail=detail,
+        )
+    _stuck_seed_with_run(
+        store, "ran_simulation", "run-ran_simulation", finish_reason="BrainHTTPError",
+        error="BrainHTTPError", detail="BRAIN GET returned HTTP 429", batches=1, simulations=1,
+    )
+    _stuck_seed_with_run(
+        store, "research_failed", "run-research_failed",
+        finish_reason="QUICK Sharpe below pre-registered floor",
+    )
+    _stuck_seed_with_run(
+        store, "value_error", "run-value_error", finish_reason="ValueError",
+        error="ValueError", detail="invalid research input",
+    )
+
+    dry = service.requeue_transient_stuck(hours=24, dry_run=True)
+    assert set(dry["seed_ids"]) == set(eligible)
+    assert dry["requeued"] == 7
+    assert all(store.get_idea_seed(seed_id)["status"] == "STUCK" for seed_id in eligible)
+    assert not store.list_events(event_type="STUCK_SEEDS_REQUEUED_TRANSIENT")
+
+    result = service.requeue_transient_stuck(hours=24, dry_run=False)
+    assert result["requeued"] == 7
+    assert result["reason_counts"] == {
+        "brain_get_http_429": 1, "brain_get_http_5xx": 1,
+        "brain_options_http_5xx": 1, "brain_transport": 1,
+        "llm_error": 1, "budget_exhausted": 1, "interrupted_zero_batches": 1,
+    }
+    assert all(store.get_idea_seed(seed_id)["status"] == "PENDING" for seed_id in eligible)
+    assert store.get_idea_seed("ran_simulation")["status"] == "STUCK"
+    assert store.get_idea_seed("research_failed")["status"] == "STUCK"
+    assert store.get_idea_seed("value_error")["status"] == "STUCK"
+    assert store.list_events(event_type="STUCK_SEEDS_REQUEUED_TRANSIENT")[0]["payload_json"]["count"] == 7
+
+
+def test_requeue_transient_stuck_cli_dry_run(monkeypatch, capsys):
+    expected = {
+        "hours": 24, "dry_run": True, "requeued": 2,
+        "reason_counts": {"llm_error": 2}, "seed_ids": ["a", "b"],
+    }
+    service = Mock(requeue_transient_stuck=Mock(return_value=expected))
+    monkeypatch.setattr("wq_autoforge.ops.control.ControlService", Mock(return_value=service))
+
+    main(["requeue-transient-stuck", "--hours", "24", "--dry-run"])
+
+    service.requeue_transient_stuck.assert_called_once_with(hours=24, dry_run=True)
+    assert json.loads(capsys.readouterr().out)["seed_ids"] == ["a", "b"]
 
 
 def test_completed_batch_recovery_marks_passed_alpha_for_safe_review(root):

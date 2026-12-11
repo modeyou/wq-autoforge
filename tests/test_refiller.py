@@ -47,6 +47,16 @@ def _completed(code=0, stdout="", stderr=""):
     return CompletedProcess([], code, stdout=stdout, stderr=stderr)
 
 
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("USA / D1 fundamental", "USA:D1:fundamental"),
+    ("USA|| D1  fundamental//quality", "USA:D1:fundamental:quality"),
+    ({"invalid": "object"}, ""),
+])
+def test_sanitize_pyramid_key(raw, expected):
+    cleaned = refiller._sanitize_seed_item({"pyramid_key": raw})
+    assert cleaned["pyramid_key"] == expected
+
+
 def test_guardrails_lock_and_ny_daily_reset(root, setup, monkeypatch):
     store, plan, *_ = setup
     now = datetime(2026, 12, 10, 23, 59)

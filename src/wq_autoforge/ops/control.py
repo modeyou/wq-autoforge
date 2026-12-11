@@ -1,7 +1,7 @@
 """Shared local control plane for CLI, the dashboard and Commander."""
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 from typing import Annotated, Literal
@@ -27,6 +27,12 @@ from .research_memory import build_research_memory
 from .seed_input import SeedInput
 from .genius_rank import (DISCLAIMER, analyze_cached_ranking, current_ny_season, fetch_genius_board,
                           identity_key, ny_now, parse_what_if, read_cached_genius_board, season_date)
+
+_TRANSIENT_READ_HTTP = re.compile(r"^BRAIN (GET|OPTIONS) returned HTTP (429|5\d\d)$")
+_RESEARCH_FAILURE_MARKERS = (
+    "valueerror", "no candidate", "below pre-registered floor", "no expression",
+    "quick sharpe", "exhausted", "registry", "unexpected execution error",
+)
 
 class PlanPatch(Config):
     daily_sim_limit: Annotated[int, Field(ge=1, le=5000)] | None = None
@@ -162,6 +168,63 @@ class ControlService:
         if result.get("reason") == "paused_captcha":
             raise CaptchaRequiredError()
         return result
+
+    @staticmethod
+    def _transient_stuck_reason(run):
+        finish = run.get("finish_payload_json") or {}
+        error = run.get("error_payload_json") or {}
+        finish_reason = str(finish.get("reason") or "")
+        error_name = str(error.get("error") or finish_reason)
+        detail = str(error.get("detail") or "")
+        match = _TRANSIENT_READ_HTTP.fullmatch(detail)
+        if match:
+            method, status = match.groups()
+            status_group = "429" if status == "429" else "5xx"
+            return f"brain_{method.lower()}_http_{status_group}"
+        if error_name == "_BrainTransportError" or finish_reason == "_BrainTransportError":
+            return "brain_transport"
+        if error_name == "LLMError" or finish_reason == "LLMError":
+            return "llm_error"
+        if finish_reason == "NY automatic simulation budget exhausted":
+            return "budget_exhausted"
+        normalized = f"{finish_reason} {detail}".casefold()
+        if run.get("run_status") == "INTERRUPTED" and not any(
+            marker in normalized for marker in _RESEARCH_FAILURE_MARKERS
+        ):
+            return "interrupted_zero_batches"
+        return None
+
+    def requeue_transient_stuck(self, *, hours: int = 24, dry_run: bool = False) -> dict:
+        if type(hours) is not int or hours < 1:
+            raise ValueError("hours must be a positive integer")
+        since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+        reason_counts = {}
+        matched = []
+        for run in self.store.transient_stuck_candidates(since):
+            if run.get("batch_count") != 0 or run.get("simulation_count") != 0:
+                continue
+            reason = self._transient_stuck_reason(run)
+            if reason is None:
+                continue
+            matched.append((run["seed_id"], reason))
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        seed_ids = [seed_id for seed_id, _ in matched]
+        if not dry_run:
+            requeued = []
+            for seed_id, _ in matched:
+                if self.store.update_seed_status(seed_id, "PENDING", expected="STUCK"):
+                    self.store.clear_seed_transient_retry(seed_id)
+                    requeued.append(seed_id)
+            seed_ids = requeued
+            if requeued:
+                self.store.log_event("STUCK_SEEDS_REQUEUED_TRANSIENT", {
+                    "hours": hours, "count": len(requeued),
+                    "reason_counts": reason_counts, "seed_ids": requeued,
+                })
+        return {
+            "hours": hours, "dry_run": dry_run, "requeued": len(seed_ids),
+            "reason_counts": reason_counts, "seed_ids": seed_ids,
+        }
 
     def control_worker(self, change: StatusChange):
         self.store.set_runtime_status(change.status, confirm_captcha_resolved=change.confirm_captcha_resolved)

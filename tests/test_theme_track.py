@@ -6,14 +6,15 @@ from unittest.mock import Mock
 
 import pytest
 
-from wq_autoforge.brain.client import BrainHTTPError
+from wq_autoforge.brain.client import BrainHTTPError, _BrainTransportError
 from wq_autoforge.brain.pnl_cache import LocalOSPoolCache
 from wq_autoforge.config import load_tracks_config
 from wq_autoforge.db.store import AutoforgeStore
 from wq_autoforge.engine.concurrency import SimulationGate
 from wq_autoforge.gates.correlation import pnl_to_daily_returns
+from wq_autoforge.llm.router import LLMError
 from wq_autoforge.ops.genius_rank import ny_now
-from wq_autoforge.tracks._common import RunInterrupted, _fingerprint
+from wq_autoforge.tracks._common import BudgetExhausted, RunInterrupted, _fingerprint
 from wq_autoforge.tracks.theme_track import ThemeTrackRunner
 from test_brain import auth, client, response
 
@@ -182,6 +183,85 @@ def test_quick_zero_sharpe_data_quality_stops_before_pivot(tmp_path):
     assert store.list_events(event_type="QUICK_LOW_DATA_QUALITY")
     assert "repair_candidate" not in router.roles
     assert len(brain.submissions) == 1
+
+
+@pytest.mark.parametrize("error", [
+    BrainHTTPError("GET", 429, 0.0),
+    _BrainTransportError("temporary transport"),
+    LLMError("temporary model failure"),
+])
+def test_zero_batch_transient_error_requeues_seed(tmp_path, error):
+    runner, seed, store, _, _, _ = setup(tmp_path)
+    original_priority = store.get_idea_seed(seed["seed_id"])["priority"]
+    runner._pipeline = Mock(side_effect=error)
+
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+
+    saved = store.get_idea_seed(seed["seed_id"])
+    assert out["status"] == "PENDING" and saved["status"] == "PENDING"
+    assert saved["priority"] == max(1, original_priority - 1)
+    assert store.get_run(out["run_id"])["status"] == "INTERRUPTED"
+    event = store.list_events(event_type="SEED_REQUEUED_TRANSIENT")[0]
+    assert event["payload_json"]["retry_count"] == 1
+
+
+def test_zero_batch_transient_retry_limit_marks_seventh_failure_stuck(tmp_path):
+    runner, seed, store, _, _, _ = setup(tmp_path)
+    current = seed
+    for attempt in range(1, 8):
+        runner._pipeline = Mock(side_effect=BrainHTTPError("GET", 429, 0.0))
+        out = runner.run_seed(current, sleep_fn=lambda _: None)
+        assert out["status"] == ("PENDING" if attempt <= 6 else "STUCK")
+        if attempt <= 6:
+            current = store.claim_next_pending_seed(("theme",))
+
+    assert store.get_idea_seed(seed["seed_id"])["status"] == "STUCK"
+    assert len(store.list_events(event_type="SEED_REQUEUED_TRANSIENT")) == 6
+    assert store.get_runtime_kv("seed_transient_retries")[seed["seed_id"]] == 6
+
+
+def test_zero_batch_budget_exhaustion_requeues_without_retry_limit(tmp_path):
+    runner, seed, store, _, _, _ = setup(tmp_path)
+    current = seed
+    for attempt in range(1, 9):
+        runner._pipeline = Mock(side_effect=BudgetExhausted())
+        out = runner.run_seed(current, sleep_fn=lambda _: None)
+        assert out["status"] == "PENDING"
+        if attempt < 8:
+            current = store.claim_next_pending_seed(("theme",))
+
+    assert store.get_idea_seed(seed["seed_id"])["status"] == "PENDING"
+    assert len(store.list_events(event_type="SEED_REQUEUED_TRANSIENT")) == 8
+    assert seed["seed_id"] not in (store.get_runtime_kv("seed_transient_retries", {}) or {})
+
+
+@pytest.mark.parametrize(("error", "batches"), [
+    (BrainHTTPError("GET", 429, 0.0), 1),
+    (ValueError("invalid research input"), 0),
+])
+def test_nonrequeueable_or_post_batch_failures_remain_stuck(tmp_path, error, batches):
+    runner, seed, store, _, _, _ = setup(tmp_path)
+
+    def fail():
+        runner.batches = batches
+        raise error
+
+    runner._pipeline = Mock(side_effect=fail)
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+
+    assert out["status"] == "STUCK"
+    assert store.get_idea_seed(seed["seed_id"])["status"] == "STUCK"
+    assert not store.list_events(event_type="SEED_REQUEUED_TRANSIENT")
+
+
+def test_terminal_seed_status_clears_transient_retry_counter(tmp_path):
+    store = AutoforgeStore(tmp_path / "test.sqlite")
+    store.upsert_idea_seed(seed_id="retry", track="theme", priority=10, status="RUNNING",
+                           region="USA", universe="TOP3000", delay=1, dataset_id="sample",
+                           hypothesis="study", prototype_expressions_json=[], stop_criteria_json={})
+    assert store.requeue_seed_transient("retry") == (True, 1)
+    store.update_seed_status("retry", "EXHAUSTED", expected="PENDING")
+    assert "retry" not in (store.get_runtime_kv("seed_transient_retries", {}) or {})
 
 
 @pytest.mark.parametrize(("status", "charged", "batch_status"), [

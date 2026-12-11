@@ -415,7 +415,7 @@ class AutoforgeWorker:
                         try:
                             result = fut.result()
                             if isinstance(result, dict) and result.get("status") in {
-                                "IDLE", "BUDGET_EXHAUSTED", "WAITING_REMOTE",
+                                "IDLE", "PENDING", "BUDGET_EXHAUSTED", "WAITING_REMOTE",
                                 "PAUSED", "PAUSED_CAPTCHA", "STOPPED",
                             }:
                                 idle_backoff = True

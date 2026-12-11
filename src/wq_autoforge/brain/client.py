@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import re
 import ssl
-from threading import Lock, RLock
+from threading import BoundedSemaphore, Lock, RLock
 import time
 from urllib.parse import quote, urljoin, urlsplit
 from uuid import uuid4
@@ -36,6 +36,17 @@ _AUTH_LOCKS_GUARD = Lock()
 _METADATA_LOCK_STRIPES = tuple(Lock() for _ in range(64))
 _METADATA_CACHE = TTLCache()
 _CACHE_MISS = object()
+_READ_METHODS = frozenset({"GET", "OPTIONS"})
+_READ_SEMAPHORE = BoundedSemaphore(4)
+_READ_BACKOFF_UNTIL = 0.0
+_READ_BACKOFF_LOCK = Lock()
+
+
+def reset_read_coordination() -> None:
+    """Reset shared read throttling state between isolated test cases."""
+    global _READ_BACKOFF_UNTIL
+    with _READ_BACKOFF_LOCK:
+        _READ_BACKOFF_UNTIL = 0.0
 
 
 def _process_auth_lock(cache_path: Path) -> RLock:
@@ -58,6 +69,7 @@ class _BrainTransportError(BrainError):
 
 class BrainHTTPError(BrainError):
     def __init__(self, method: str, status_code: int, retry_after: float | None):
+        self.method = method
         self.status_code = status_code
         self.retry_after = retry_after
         super().__init__(f"BRAIN {method} returned HTTP {status_code}")
@@ -348,27 +360,49 @@ class BrainClient:
         if not 200 <= response.status_code < 300:
             raise BrainHTTPError(method, response.status_code, _retry_after(response))
 
+    @staticmethod
+    def _wait_for_read_backoff() -> None:
+        with _READ_BACKOFF_LOCK:
+            remaining = _READ_BACKOFF_UNTIL - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(30.0, remaining))
+
+    @staticmethod
+    def _extend_read_backoff(wait: float) -> None:
+        global _READ_BACKOFF_UNTIL
+        until = time.monotonic() + wait
+        with _READ_BACKOFF_LOCK:
+            _READ_BACKOFF_UNTIL = max(_READ_BACKOFF_UNTIL, until)
+
     def _request(self, method: str, path: str, *, retry: bool = True, pending_json: bool = False,
                  **kwargs) -> requests.Response:
         self._auth()
+        read_request = method in _READ_METHODS
         renewed = False
         retries = 0
         while True:
             try:
-                response = self._send(method, path, **kwargs)
+                if read_request:
+                    self._wait_for_read_backoff()
+                    with _READ_SEMAPHORE:
+                        response = self._send(method, path, **kwargs)
+                else:
+                    response = self._send(method, path, **kwargs)
             except _BrainTransportError:
-                if retry and method in {"GET", "OPTIONS"} and retries < self.max_get_retries:
+                if retry and read_request and retries < self.max_get_retries:
                     time.sleep(2 ** retries)
                     retries += 1
                     continue
                 raise
             if response.status_code == 401:
                 self._invalidate()
-                if retry and method in {"GET", "OPTIONS"} and not renewed:
+                if retry and read_request and not renewed:
                     self._auth()
                     renewed = True
                     continue
             wait = _retry_after(response)
+            if read_request and response.status_code == 429 and wait is not None and wait <= 30:
+                self._extend_read_backoff(wait)
             pending = pending_json and 200 <= response.status_code < 300 and not response.content and wait is not None
             if retry and method == "GET" and (response.status_code in RETRYABLE or pending) and retries < self.max_get_retries:
                 wait = 2 ** retries if wait is None else wait

@@ -127,6 +127,9 @@ def main(argv: list[str] | None = None) -> int:
     refill = sub.add_parser("refill-now")
     refill.add_argument("--backend", choices=REFILL_BACKENDS)
     refill.add_argument("--force", action="store_true")
+    rescue = sub.add_parser("requeue-transient-stuck")
+    rescue.add_argument("--hours", type=int, default=24)
+    rescue.add_argument("--dry-run", action="store_true")
     seeds_cmd = sub.add_parser("list-seeds")
     seeds_cmd.add_argument("--status", default="")
     seeds_cmd.add_argument("--track", default="")
@@ -211,6 +214,8 @@ def _runtime_command(args):
             _print_json(service.overview())
         elif args.command == "refill-now":
             _print_json(service.trigger_refill(backend=args.backend, force=args.force))
+        elif args.command == "requeue-transient-stuck":
+            _print_json(service.requeue_transient_stuck(hours=args.hours, dry_run=args.dry_run))
         elif args.command == "list-seeds":
             _print_json(service.store.list_idea_seeds(args.status or None, args.track or None, args.limit))
         elif args.command == "list-themes":
