@@ -291,7 +291,7 @@ def test_scout_sanitizes_null_optional_fields_and_extra_keys(root, setup):
         "track": "THEME", "region": "usa", "universe": "top1000", "delay": 1,
         "dataset_id": "fresh", "hypothesis": "clean signal",
         "prototype_expressions": ["rank(signal)"],
-        "theme_id": None, "pyramid_key": None, "notes": None, "stop_criteria": None,
+        "theme_id": None, "pyramid_key": None, "notes": None, "stop_criteria": "Stop if QUICK Sharpe < 1.0",
         "rationale": "low alphaCount blue ocean", "category": "news", "priority": 120,
     }
     brain, router = _fake_scout({"seeds": [dirty_seed]})

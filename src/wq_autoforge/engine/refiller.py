@@ -38,7 +38,8 @@ _SCOUT_SYSTEM = (
     "Do not reuse pending or cooling datasets. Only use listed data and valid operators; apply vector aggregation "
     "to VECTOR fields and avoid banned operators in Pyramid. Allowed seed keys ONLY: track, region, universe, delay, "
     "dataset_id, hypothesis, prototype_expressions, priority, theme_id, pyramid_key, stop_criteria, notes. "
-    "Use empty string '' instead of null for unused optional string fields (theme_id, pyramid_key, dataset_id, notes). "
+    "Use empty string '' instead of null for unused optional string fields (theme_id, pyramid_key, dataset_id, notes), "
+    "and stop_criteria MUST be a JSON object such as {\"min_quick_sharpe\":1.0} (never a string). "
     "Lessons use id, region, category and content, optionally delay and field_type. Never submit alphas or include credentials."
 )
 
@@ -61,18 +62,25 @@ def _sanitize_seed_item(item):
             cleaned[key] = ""
     if extra_notes and not cleaned.get("notes"):
         cleaned["notes"] = "; ".join(extra_notes)[:4000]
+    if isinstance(cleaned.get("notes"), (list, dict)):
+        cleaned["notes"] = json.dumps(cleaned["notes"], ensure_ascii=False)[:4000]
     if isinstance(cleaned.get("track"), str):
         cleaned["track"] = cleaned["track"].strip().lower()
     for key in ("region", "universe"):
         if isinstance(cleaned.get(key), str):
             cleaned[key] = cleaned[key].strip().upper()
-    if cleaned.get("stop_criteria") is None:
+    stop_val = cleaned.get("stop_criteria")
+    if not isinstance(stop_val, dict):
+        if isinstance(stop_val, str) and stop_val.strip() and not cleaned.get("notes"):
+            cleaned["notes"] = stop_val.strip()[:4000]
         cleaned["stop_criteria"] = {}
     exprs = cleaned.get("prototype_expressions")
     if exprs is None:
         cleaned["prototype_expressions"] = []
     elif isinstance(exprs, str):
         cleaned["prototype_expressions"] = [exprs]
+    elif isinstance(exprs, list):
+        cleaned["prototype_expressions"] = [e for e in exprs if isinstance(e, str) and e.strip()]
     if cleaned.get("priority") is None:
         cleaned.pop("priority", None)
     elif isinstance(cleaned.get("priority"), (int, float)):
