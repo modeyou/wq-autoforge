@@ -16,6 +16,7 @@ from wq_autoforge.engine import refiller
 from wq_autoforge.engine.refiller import CommanderRefiller
 from wq_autoforge.engine.worker import AutoforgeWorker
 from wq_autoforge.filelock import file_lock
+from wq_autoforge.llm.router import LLMAttempt, LLMError
 from test_worker_and_daily_brief import root, seed
 
 
@@ -209,6 +210,28 @@ def test_override_legacy_role_and_zero_valid_response(root, setup):
     assert instance.status_snapshot(store, plan)["daily_count"] == 0
     assert store.list_events(event_type="COMMANDER_REFILL_FAILED")
     runner.assert_not_called()
+
+
+def test_refill_records_sanitized_llm_attempts(root, setup):
+    store, *_ = setup
+    brain, router = _fake_scout({})
+    router.call_json.side_effect = LLMError(
+        "Non-retryable failure for commander_scout",
+        (LLMAttempt("tianxi", "deepseek-flash", "missing_credentials", "Set WQ_TIANXICODE_API_KEY"),),
+    )
+    instance = CommanderRefiller(
+        root,
+        store,
+        brain_factory=lambda **_: nullcontext(brain),
+        router_factory=lambda *_, **__: nullcontext(router),
+    )
+    result = _run(instance, setup, backend_override="llm_router_gpt")
+    expected = (
+        "Non-retryable failure for commander_scout: "
+        "tianxi/deepseek-flash [missing_credentials] Set WQ_TIANXICODE_API_KEY"
+    )
+    assert result["errors"][0]["reason"] == expected
+    assert store.list_events(event_type="COMMANDER_REFILL_FALLBACK")[0]["payload_json"]["reason"] == expected
 
 
 def test_worker_refills_then_claims_in_same_cycle(root, setup, monkeypatch):

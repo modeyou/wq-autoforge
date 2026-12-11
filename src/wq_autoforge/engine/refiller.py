@@ -20,7 +20,7 @@ from ..config import Config, REFILL_BACKENDS
 from ..filelock import file_lock
 from ..gates.ast_corrector import correct_expression
 from ..gates.operators import OperatorCatalog
-from ..llm.router import LLMRouter
+from ..llm.router import LLMError, LLMRouter
 from ..ops.daily_brief import _rows, list_active_themes, pyramid_targets
 from ..ops.genius_rank import current_ny_season, number, ny_now
 from ..ops.research_memory import build_research_memory
@@ -271,6 +271,8 @@ class CommanderRefiller:
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 # Provider and subprocess diagnostics may contain credentials or request data.
                 if isinstance(exc, _RefillBackendError):
+                    reason = str(exc)
+                elif isinstance(exc, LLMError):
                     reason = str(exc)
                 elif isinstance(exc, BrainHTTPError):
                     reason = f"BrainHTTPError:{exc.status_code}"
