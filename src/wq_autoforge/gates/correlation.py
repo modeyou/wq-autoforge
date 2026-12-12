@@ -78,13 +78,23 @@ def _pearson(a: dict, b: dict) -> float | None:
 
 def compute_local_self_correlation(candidate_daily: Mapping, pool_daily_map: Mapping) -> tuple[float | None, str | None]:
     """Return the highest signed Pearson correlation, or (None, None) without evidence."""
+    best, best_id, _ = self_correlation_evidence(candidate_daily, pool_daily_map)
+    return best, best_id
+
+
+def self_correlation_evidence(candidate_daily: Mapping, pool_daily_map: Mapping) -> tuple[float | None, str | None, int]:
+    """Return the highest signed correlation, its peer and the number of defined correlations."""
     candidate = _normalize_daily(candidate_daily)
     best, best_id = None, None
+    count = 0
     for alpha_id in sorted(pool_daily_map):
         value = _pearson(candidate, _normalize_daily(pool_daily_map[alpha_id]))
-        if value is not None and (best is None or value > best):
+        if value is None:
+            continue
+        count += 1
+        if best is None or value > best:
             best, best_id = value, alpha_id
-    return best, best_id
+    return best, best_id, count
 
 
 def compute_mutual_correlation_matrix(daily_map: Mapping) -> dict[str, dict[str, float | None]]:

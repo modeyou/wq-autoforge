@@ -216,7 +216,9 @@ def _field_info(node: ast.AST, meta: dict[str, dict] | None, catalog: OperatorCa
              group: bool = False, enum: bool = False) -> None:
         if isinstance(item, ast.Name):
             name = item.id
-            if name in {"true", "false"} or group and name in _GROUP_FIELDS or enum and name not in (meta or {}):
+            if name in {"true", "false"} or name.lower() == "nan":
+                return
+            if group and name in _GROUP_FIELDS or enum and name not in (meta or {}):
                 return
             if meta is None:
                 fields.add(name)

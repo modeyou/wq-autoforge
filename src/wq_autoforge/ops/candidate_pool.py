@@ -34,10 +34,17 @@ def _historical(db):
     return rejected
 
 
-def _records(store, history):
+def _records(store, history: bool | None = None):
+    """Read both pools for search, or just the requested pool for detail and projection."""
     with store._connection() as db:
         db.execute("BEGIN")
-        if history:
+        rows = {}
+        if history is not True:
+            sql = """SELECT c.*,s.operator_count,s.single_dataset,s.two_year_sharpe,s.risk_neut_json,
+                     s.raw_summary_json FROM candidates c LEFT JOIN simulations s
+                     ON s.run_id=c.run_id AND s.alpha_id=c.alpha_id ORDER BY s.sim_id"""
+            rows = {r["alpha_id"]: store._decoded_row(r) for r in db.execute(sql)}
+        if history is not False:
             rejects = _historical(db)
             sql = """SELECT s.*, r.seed_id, r.track, i.dataset_id,i.theme_id,i.pyramid_key,
                      r.region,r.universe,r.delay FROM simulations s JOIN runs r USING(run_id)
@@ -45,7 +52,6 @@ def _records(store, history):
                      WHERE r.track='pyramid' AND s.alpha_id IS NOT NULL
                      AND NOT EXISTS(SELECT 1 FROM candidates c WHERE c.alpha_id=s.alpha_id)
                      ORDER BY s.sim_id"""
-            rows = {}
             for record in db.execute(sql):
                 key = record["run_id"], record["alpha_id"]
                 if key not in rejects:
@@ -56,17 +62,14 @@ def _records(store, history):
                            robustness_json={"shortfalls": gaps}, metrics_json={k: row[k] for k in METRICS},
                            self_corr=None, prod_corr=None, mutual_corr=None)
                 rows[row["alpha_id"]] = row
-        else:
-            sql = """SELECT c.*,s.operator_count,s.single_dataset,s.two_year_sharpe,s.risk_neut_json,
-                     s.raw_summary_json FROM candidates c LEFT JOIN simulations s
-                     ON s.run_id=c.run_id AND s.alpha_id=c.alpha_id ORDER BY s.sim_id"""
-            rows = {r["alpha_id"]: store._decoded_row(r) for r in db.execute(sql)}
-        for check in db.execute("""SELECT alpha_id,check_name,result,actual_val,limit_val FROM checks
-                                WHERE check_name IN ('LOW_SUB_UNIVERSE_SHARPE','LOW_2Y_SHARPE',
-                                'CONCENTRATED_WEIGHT') OR result='FAIL' ORDER BY id"""):
-            row = rows.get(check["alpha_id"])
-            if row is None:
-                continue
+        if not rows:
+            return rows
+        sql = """SELECT alpha_id,check_name,result,actual_val FROM checks
+                 WHERE alpha_id IN (SELECT value FROM json_each(?))
+                 AND (check_name IN ('LOW_SUB_UNIVERSE_SHARPE','LOW_2Y_SHARPE','CONCENTRATED_WEIGHT')
+                      OR result='FAIL') ORDER BY alpha_id, id"""
+        for check in db.execute(sql, (json.dumps(list(rows)),)):
+            row = rows[check["alpha_id"]]
             if check["check_name"] == "LOW_SUB_UNIVERSE_SHARPE":
                 row["sub"] = check["actual_val"]
             if check["check_name"] == "LOW_2Y_SHARPE" and row.get("two_year_sharpe") is None:
@@ -135,8 +138,7 @@ def _views(row):
 
 def search(svc, query):
     base = baseline(svc)
-    rows = _records(svc.store, False)
-    rows.update(_records(svc.store, True))
+    rows = _records(svc.store)
     options = {k: set() for k in CATEGORIES}
     counts, matches = Counter(), []
     if (query.view not in VIEWS or query.sort not in (*CATEGORIES, *NUMBERS, "created_at", "alpha_id")

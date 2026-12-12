@@ -156,7 +156,23 @@ const pool = (() => {
     host.replaceChildren(ops);
     const block=(title,content)=>host.append(el('h3',title),content instanceof Node?content:el('pre',content||'未记录'));
     const grid=(title,keys,rows)=>{const wrap=el('div',null,'table-wrap');table(wrap,keys,rows,'无可用记录');block(title,wrap);};
-    ops.append(action('复制表达式',async()=>{await navigator.clipboard.writeText(r.expression);}));
+    let copyTimer;
+    const copy=action('复制表达式',async()=>{
+      clearTimeout(copyTimer);
+      copy.textContent='复制表达式';
+      try {
+        await navigator.clipboard.writeText(r.expression);
+        copy.textContent='已复制';
+      } catch (error) {
+        copy.textContent='复制失败';
+        throw error;
+      } finally {
+        copyTimer=setTimeout(()=>{copy.textContent='复制表达式';},1800);
+      }
+    });
+    copy.setAttribute('aria-live','polite');
+    copy.style.minWidth='7em';
+    ops.append(copy);
     async function mark(status){
       if(!confirm(status==='SUBMITTED'?'确认已由人工在 BRAIN 提交？':'确认丢弃该候选？'))return;
       await api('candidates/'+id+'/status',{status});picked.delete(r.alpha_id);renderPicked();dialog.close();await load();

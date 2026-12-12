@@ -33,6 +33,8 @@ def test_correlations_align_dates_and_distinguish_undefined():
     assert corr.compute_local_self_correlation(a, {"negative": b}) == (pytest.approx(-1), "negative")
     assert corr.compute_local_self_correlation(a, {"none": short}) == (None, None)
     assert corr.compute_local_self_correlation(a, {"negative": b, "same": same}) == (pytest.approx(1), "same")
+    peers = {"negative": b, "same": same, "short": short, "constant": constant}
+    assert corr.self_correlation_evidence(a, peers) == (pytest.approx(1), "same", 2)
     matrix = corr.compute_mutual_correlation_matrix({"a": a, "b": b, "short": short, "constant": constant})
     assert matrix["a"]["a"] == pytest.approx(1)
     assert matrix["a"]["b"] == matrix["b"]["a"] == pytest.approx(-1)

@@ -10,7 +10,7 @@ from ..brain.client import BrainError, BrainHTTPError, CaptchaRequiredError
 from ..brain.pnl_cache import paginated
 from ..engine.scheduler import compute_budget_snapshot
 from ..gates.checks import RA_CHECK_NAMES, evaluate_super_alpha_candidate, parse_alpha_checks
-from ..gates.correlation import compute_local_self_correlation, pnl_to_daily_returns
+from ..gates.correlation import compute_local_self_correlation, pnl_to_daily_returns, self_correlation_evidence
 from ..gates.fingerprint import canonical_settings_dict, simulation_fingerprint
 from ..gates.robustness import audit_recent_3y_robustness
 from ..notify.feishu import FeishuError
@@ -252,10 +252,9 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
                 self.basket_pnl[peer] = pnl_to_daily_returns(self._brain("get_alpha_pnl", peer))
             value, _ = compute_local_self_correlation(daily, {peer: self.basket_pnl[peer]})
             if value is None:
-                return None
+                return None, len(values)
             values.append(value)
-        self.mutual_peer_count = len(values)
-        return max(values, default=0.0)
+        return max(values, default=0.0), len(values)
 
     def _screen(self, row):
         aid, fp, settings = (row[k] for k in ("alpha_id", "fingerprint", "settings_json"))
@@ -310,9 +309,10 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
                 return reject("self_corr_unavailable")
             if self.os_pool is None:
                 self.os_pool = self.pnl_cache.sync_region(GuardedOSClient(self), settings["region"], alpha_type="SUPER")
-            own = 0.0
+            own, self_peer_count = 0.0, 0
             if self.os_pool:
-                own, _ = compute_local_self_correlation(daily, {p: v for p, v in self.os_pool.items() if p != aid})
+                own, _, self_peer_count = self_correlation_evidence(
+                    daily, {p: v for p, v in self.os_pool.items() if p != aid})
         except BrainHTTPError as exc:
             if exc.status_code not in _UNAVAILABLE:
                 raise
@@ -321,7 +321,7 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
             self.crowded |= own is not None
             return reject("self_corr", value=own)
         try:
-            mutual = self._mutual_corr(aid, settings, daily)
+            mutual, mutual_peer_count = self._mutual_corr(aid, settings, daily)
         except BrainHTTPError as exc:
             if exc.status_code not in _UNAVAILABLE:
                 raise
@@ -338,8 +338,8 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
             yearly, yearly_status = None, exc.status_code
         robust = audit_recent_3y_robustness(yearly, pnl, alpha, self.cfg, reject_on_verified_failure=True)
         report = asdict(robust)
-        report["self_peer_count"] = len(set(self.os_pool or {}) - {aid})
-        report["mutual_peer_count"] = getattr(self, "mutual_peer_count", None)
+        report["self_peer_count"] = self_peer_count
+        report["mutual_peer_count"] = mutual_peer_count
         if yearly_status is not None:
             report["yearly_stats_http_status"] = yearly_status
         if robust.verdict == "REJECT":

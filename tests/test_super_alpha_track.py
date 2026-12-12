@@ -272,12 +272,30 @@ def test_super_alpha_tier_36_qualifies_tags_and_handles_429_and_usa_rule(tmp_pat
     assert sleeps and sum(sleeps) >= 1.0
     cand = store.get_candidate("SA1")
     assert cand["self_corr"] == 0.0
+    assert cand["robustness_json"]["self_peer_count"] == 0
+    assert cand["robustness_json"]["mutual_peer_count"] == 0
     assert cache.sync_region.call_args.args[1] == "USA"
     assert cache.sync_region.call_args.kwargs == {"alpha_type": "SUPER"}
     assert cand["tier"] == "36" and cand["props_tagged"] == 1 and cand["robustness_verdict"] == "UNAVAILABLE"
     assert brain.tagged[0][1]["color"] == "BLUE"
     assert "selection_description" in brain.tagged[0][1] and "combo_description" in brain.tagged[0][1]
     assert notifier.send_card.call_args.args[-1] == "green"
+
+
+def test_super_counts_only_comparable_peers(tmp_path):
+    store = AutoforgeStore(tmp_path / "test.sqlite")
+    brain = FakeSuperBrain(region="EUR", pool_count=22, sharpe=6.4, fitness=6.2, prod_corr=.45)
+    cache = Mock()
+    daily = {row["date"]: row["pnl"] for row in _daily_pnl(8)}
+    cache.sync_region.return_value = {"SA1": daily, "valid": daily, "constant": dict.fromkeys(daily, 1)}
+    store.upsert_candidate(alpha_id="os_EUR_1", track="super_alpha", tier="36", region="EUR",
+                           universe="TOP2500", delay=1, expression="1", settings_json={}, metrics_json={},
+                           robustness_verdict="PASS", robustness_json={})
+    runner = SuperAlphaTrackRunner(store, brain, Mock(), load_tracks_config(), Mock(), cache)
+    runner.run_seed(_seed(store), sleep_fn=lambda _: None)
+    report = store.get_candidate("SA1")["robustness_json"]
+    assert report["self_peer_count"] == 1
+    assert report["mutual_peer_count"] == 1
 
 
 def test_super_alpha_below_35_36_is_downgraded_to_b_tier_yellow(tmp_path):

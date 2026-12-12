@@ -210,6 +210,7 @@ class AutoforgeStore:
             elif version[0] != str(SCHEMA_VERSION):
                 raise RuntimeError(f"Unsupported SQLite schema version: {version[0]}")
             db.execute("CREATE INDEX IF NOT EXISTS seed_queue ON idea_seeds(status, track, priority DESC, created_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS checks_by_alpha ON checks(alpha_id)")
 
     @contextmanager
     def _connection(self):

@@ -3,7 +3,7 @@ from unittest.mock import Mock
 from test_web_and_mcp import root, web  # noqa: F401 - root is required by the web fixture
 from test_quality_upgrades import setup_theme
 from wq_autoforge.ops.genius_rank import current_ny_season
-from wq_autoforge.gates.ast_corrector import expression_inventory
+from wq_autoforge.gates.ast_corrector import expression_inventory, validate_fields
 from wq_autoforge.ops.season_inventory import _season
 
 
@@ -11,6 +11,16 @@ def candidate(store, aid, expr):
     store.upsert_candidate(alpha_id=aid, track="theme", tier="B", region="USA", universe="TOP3000",
                            delay=1, expression=expr, settings_json={}, metrics_json={"margin": .00061},
                            robustness_verdict="PASS", robustness_json={})
+
+
+def test_nan_is_not_a_field_in_inventory_or_preflight():
+    meta = {"nan_score": {"type": "MATRIX", "dataset_id": "test"}}
+    for literal in ("nan", "NaN", "NAN"):
+        expr = f"if_else(nan_score > 0, rank(nan_score), {literal})"
+        assert expression_inventory(expr).fields_used == ["nan_score"]
+        result = validate_fields(expr, meta)
+        assert result.ok and result.fields_used == ["nan_score"]
+    assert not validate_fields("if_else(nan_score > 0, nan_score, nan_other)", meta).ok
 
 
 def test_inventory_and_projection(web):
@@ -75,7 +85,16 @@ def test_history_view_keeps_rejected_simulation_outside_candidates(web):
         "alpha_id": "history", "gate": "pyramid_checks",
         "reasons": ["turnover 0.04 is below 0.05"],
     }, track="pyramid", run_id="run")
+    candidate(svc.store, "ready", "rank(y)")
+    svc.store.record_check(alpha_id="ready", check_name="LOW_2Y_SHARPE", actual_val=1.8, result="PASS")
+    svc.store.record_check(alpha_id="history", check_name="LOW_SUB_UNIVERSE_SHARPE", actual_val=.9, result="FAIL")
+    svc.store.record_check(alpha_id="history", check_name="CONCENTRATED_WEIGHT", result="WARNING")
+    svc.store.record_check(alpha_id="unrelated", check_name="OTHER", result="FAIL")
+    ready = client.post("/api/pool/search", json={}).json()["rows"]
+    assert len(ready) == 1 and ready[0]["two_year"] == 1.8 and not ready[0]["warnings"]
     result = client.post("/api/pool/search", json={"view": "history"}).json()
+    assert result["rows"][0]["sub"] == .9
+    assert result["rows"][0]["warnings"] == ["LOW_SUB_UNIVERSE_SHARPE", "CONCENTRATED_WEIGHT"]
     assert result["total"] == 1 and result["counts"]["history"] == 1
     assert result["rows"][0]["reason"] == "低于换手下限"
     assert svc.store.get_candidate("history") is None
