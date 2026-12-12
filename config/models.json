@@ -18,6 +18,7 @@
       "max_retries_per_model": 3,
       "retry_backoff_seconds": 1.0,
       "candidates": [
+        {"provider": "tianxi", "model": "gpt-6.3-astra", "reasoning_effort": "high"},
         {"provider": "tianxi", "model": "gpt-6.2-astra", "reasoning_effort": "high"},
         {"provider": "tianxi", "model": "gpt-6.2-sol", "reasoning_effort": "high"},
         {"provider": "tianxi", "model": "qwen4-max", "reasoning_effort": "high"},
@@ -28,6 +29,11 @@
       "max_retries_per_model": 3,
       "retry_backoff_seconds": 1.0,
       "candidates": [
+        {
+          "provider": "tianxi",
+          "model": "gpt-6.3-astra",
+          "reasoning_effort": "high"
+        },
         {
           "provider": "tianxi",
           "model": "gpt-6.2-astra",
@@ -56,6 +62,11 @@
       "candidates": [
         {
           "provider": "tianxi",
+          "model": "gpt-6.3-astra",
+          "reasoning_effort": "high"
+        },
+        {
+          "provider": "tianxi",
           "model": "gpt-6.2-astra",
           "reasoning_effort": "high"
         },
@@ -80,6 +91,11 @@
       "max_retries_per_model": 3,
       "retry_backoff_seconds": 1.0,
       "candidates": [
+        {
+          "provider": "tianxi",
+          "model": "gpt-6.3-astra",
+          "reasoning_effort": "high"
+        },
         {
           "provider": "tianxi",
           "model": "gpt-6.2-astra",

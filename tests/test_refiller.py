@@ -550,7 +550,7 @@ def test_cli_refill_flags_and_json(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["added"] == 2
 
 
-@pytest.mark.parametrize("chosen", ["deepseek-flash", "qwen4-max"])
+@pytest.mark.parametrize("chosen", ["gpt-6.3-astra", "deepseek-flash", "qwen4-max"])
 def test_scout_model_selection_prioritizes_chosen_model_with_fallback(root, setup, chosen):
     store, plan, tracks, models = setup
     plan.commander_refill.backends = ["llm_router_gpt"]
@@ -580,7 +580,7 @@ def test_overview_exposes_available_scout_models_and_persists_choice(root):
     with TestClient(create_app(root, service=svc)) as client:
         ov = client.get("/api/overview").json()
         avail = [m["model"] for m in ov["commander_refill_status"]["available_scout_models"]]
-        assert "deepseek-flash" in avail and "qwen4-max" in avail
+        assert {"gpt-6.3-astra", "deepseek-flash", "qwen4-max"} <= set(avail)
         current = ov["latest_plan"]["commander_refill"]
         res = client.post("/api/control/plan", json={"commander_refill": {**current, "scout_model": "qwen4-max"}})
         assert res.status_code == 200
