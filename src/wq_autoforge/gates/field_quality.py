@@ -22,7 +22,9 @@ def field_profile(row: Mapping, *, prior: Mapping | None = None) -> dict:
         coverage = _number(prior.get("cov_mean_recent"))
     flags = [str(flag).split("(", 1)[0] for flag in prior.get("flags", []) if isinstance(flag, str)]
     if coverage is None:
-        tier = 2 if "BACKFILL_REQUIRED" in flags else 0
+        tier = 2 if "BACKFILL_REQUIRED" in flags else 1
+        if "UNKNOWN_COVERAGE" not in flags:
+            flags.append("UNKNOWN_COVERAGE")
     elif coverage >= 0.35:
         tier = 0
     elif coverage >= 0.15:

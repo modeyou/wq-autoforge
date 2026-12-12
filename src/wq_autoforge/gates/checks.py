@@ -347,7 +347,32 @@ def evaluate_pyramid_b_tier(
     return True, strict_gaps
 
 
-def near_pass_polish_summary(alpha_details: dict[str, Any], parsed: ParsedChecks) -> str | None:
+def pyramid_repair_gaps(metrics, parsed, policy):
+    gaps = {}
+    lo, hi = policy.turnover_range
+    turnover = _number(metrics.get("turnover"))
+    if turnover is not None and not lo <= turnover <= hi:
+        gaps["LOW_TURNOVER" if turnover < lo else "HIGH_TURNOVER"] = f"turnover={turnover:.2%} outside {lo:.1%}-{hi:.1%}"
+    if policy.require_risk_neutralized:
+        risk = parsed.risk_neutralized or {}
+        targets = {"sharpe": policy.risk_neut_min_sharpe, "fitness": policy.risk_neut_min_fitness,
+                   "margin": policy.risk_neut_min_margin_bp / 10000}
+        missing = [k for k in targets if _number(risk.get(k)) is None]
+        if missing:
+            gaps["RN_MISSING"] = "risk-neutralized evidence missing: " + "/".join(missing)
+        if any(_number(risk.get(k)) is not None and risk[k] < target for k, target in targets.items()):
+            gaps["RISK_NEUTRALIZED"] = "risk-neutralized metrics below target"
+    margin = _margin_bp(metrics)
+    if margin is not None and margin <= policy.min_margin_bp:
+        gaps["LOW_MARGIN"] = f"margin={margin:.2f}bp"
+    if parsed.two_year_sharpe is not None and parsed.two_year_sharpe <= policy.min_2y_sharpe:
+        gaps["LOW_2Y_SHARPE"] = f"2Y={parsed.two_year_sharpe:g}"
+    if (fit := _number(metrics.get("fitness"))) is not None and fit <= policy.min_fitness:
+        gaps["LOW_FITNESS"] = f"fitness={fit:g}"
+    return gaps
+
+
+def near_pass_polish_summary(alpha_details: dict[str, Any], parsed: ParsedChecks, *, policy=None) -> str | None:
     """Return concise polish target gaps when an alpha is 0-hard-FAIL (>=1.50) or 1-2 hard FAIL (>=1.58)."""
     if not parsed.checks_available:
         return None
@@ -360,7 +385,7 @@ def near_pass_polish_summary(alpha_details: dict[str, Any], parsed: ParsedChecks
     if not ((parsed.hard_fail_ra_count == 0 and sharpe >= 1.50)
             or (1 <= parsed.hard_fail_ra_count <= 2 and sharpe >= 1.58)):
         return None
-    gaps = []
+    gaps = list(pyramid_repair_gaps(metrics, parsed, policy).values()) if policy else []
     for row in parsed.failed_items:
         if row.get("failed_ra"):
             val = _number(row.get("value"))
@@ -369,11 +394,11 @@ def near_pass_polish_summary(alpha_details: dict[str, Any], parsed: ParsedChecks
             if val is not None and lim is not None:
                 label += f"={val:.2f}/{lim:.2f}"
             gaps.append(label)
-    if (margin := _margin_bp(metrics)) is not None and margin < 5.0:
+    if not policy and (margin := _margin_bp(metrics)) is not None and margin < 5.0:
         gaps.append(f"margin={margin:.2f}bp<5bp")
-    if (fit := _number(metrics.get("fitness"))) is not None and fit < 1.0 and not any("LOW_FITNESS" in g for g in gaps):
+    if not policy and (fit := _number(metrics.get("fitness"))) is not None and fit < 1.0 and not any("LOW_FITNESS" in g for g in gaps):
         gaps.append(f"fitness={fit:.2f}<1.0")
-    if parsed.two_year_sharpe is not None and parsed.two_year_sharpe < 1.6 and not any("2Y" in g for g in gaps):
+    if not policy and parsed.two_year_sharpe is not None and parsed.two_year_sharpe < 1.6 and not any("2Y" in g for g in gaps):
         gaps.append(f"2Y={parsed.two_year_sharpe:.2f}<1.6")
     return ", ".join(gaps[:6]) if gaps else "polish metrics toward S/A tier"
 

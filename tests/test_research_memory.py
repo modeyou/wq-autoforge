@@ -4,6 +4,20 @@ from wq_autoforge.db.store import AutoforgeStore
 from wq_autoforge.ops.research_memory import build_research_memory
 
 
+def test_control_comparison_excludes_quick_and_multi_axis_changes():
+    from wq_autoforge.ops.research_memory import _paired_settings
+
+    def sim(aid, decay, neut, sharpe):
+        return dict(alpha_id=aid, fingerprint=aid, expression="rank(x)", sharpe=sharpe,
+                    settings_json={"decay": decay, "neutralization": neut})
+
+    sims = [sim("QUICK:1", 2, "FAST", 3), sim("two", 4, "SLOW", 2),
+            sim("one", 8, "FAST", 1.5), sim("base", 0, "FAST", 1)]
+    assert list(_paired_settings(sims)) == [
+        {"axis": "decay", "from": 0, "to": 8, "control": "base", "variant": "one",
+         "delta": {"sharpe": .5}}]
+
+
 def test_research_memory_classifies_promising_dead_and_lessons(tmp_path):
     store = AutoforgeStore(tmp_path / "mem.sqlite")
 

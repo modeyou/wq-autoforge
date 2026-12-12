@@ -80,6 +80,9 @@ def test_diagnose_reports_universe_resolution_and_missing_data(webdata_zip):
     assert diagnose_dataset(webdata_zip, "USA", 1, "profileonly")["community"]["count"] is None
     with pytest.raises(ValueError, match="No field profile"):
         diagnose_dataset(webdata_zip, "USA", 1, "dataset2")
+    partial = diagnose_dataset(webdata_zip, "USA", 1, "dataset2", allow_partial=True)
+    assert partial["profile"]["match"] == "unavailable"
+    assert partial["community"]["count"] == 1001 and partial["fields"] == []
 
 
 def test_diagnose_cache_key_uses_file_and_returns_isolated_copies(webdata_zip, monkeypatch):

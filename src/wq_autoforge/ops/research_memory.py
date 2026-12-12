@@ -3,12 +3,40 @@
 from collections import Counter, defaultdict
 
 
+def research_lessons(rows):
+    """Keep operational notes in storage, out of research prompts."""
+    return [row for row in rows
+            if row.get("category", "").lower() not in {"allocation", "scheduling", "operations", "budget"}
+            and (row.get("stage") in {"verified", "provisional"} or row.get("evidence_runs_json"))]
+
+
+def _paired_settings(sims):
+    """Compare only FULL runs of one expression with one changed setting."""
+    controls = {}
+    for sim in reversed(sims):
+        if not sim.get("alpha_id") or sim.get("sharpe") is None or sim["fingerprint"].startswith("QUICK:"):
+            continue
+        settings = sim["settings_json"]
+        for axis in ("decay", "neutralization"):
+            if axis not in settings:
+                continue
+            key = (sim["expression"], axis, tuple(sorted((k, str(v)) for k, v in settings.items() if k != axis)))
+            control = controls.setdefault(key, sim)
+            before = control["settings_json"][axis]
+            if before != settings[axis]:
+                yield {"axis": axis, "from": before, "to": settings[axis],
+                       "control": control["alpha_id"], "variant": sim["alpha_id"],
+                       "delta": {k: round(sim[k] - control[k], 7)
+                                 for k in ("sharpe", "fitness", "two_year_sharpe", "margin", "turnover")
+                                 if sim.get(k) is not None and control.get(k) is not None}}
+
+
 def build_research_memory(store, *, limit_runs: int = 50) -> dict:
     """Summarize recent runs, top signals, rejection bottlenecks and dead datasets."""
     runs = store.list_runs(limit=limit_runs)
     events = store.list_events(limit=500)
     candidates = store.list_candidates(limit=200)
-    lessons = store.list_lessons(limit=30)
+    lessons = research_lessons(store.list_lessons(limit=30))
 
     evts_by_run: dict[str, list[dict]] = defaultdict(list)
     for event in events:
@@ -16,9 +44,16 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
             evts_by_run[event["run_id"]].append(event)
 
     ready_by_scope: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
+    review = []
     for cand in candidates:
         if cand["status"] in {"READY", "SUBMITTED"}:
             key = (cand["track"], cand["region"], cand.get("dataset_id") or "POOL")
+            if cand["tier"] == "B":
+                evidence = cand.get("robustness_json") or {}
+                review.append({"alpha_id": cand["alpha_id"], "track": key[0], "region": key[1],
+                               "dataset_id": key[2], "status": cand["status"],
+                               "polish_of": evidence.get("polish_of"), "robustness": cand.get("robustness_verdict")})
+                continue
             ready_by_scope[key].append({
                 "alpha_id": cand["alpha_id"],
                 "tier": cand["tier"],
@@ -47,6 +82,7 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
             "best_sim": None,
             "rejection_gates": Counter(),
             "diagnoses": [],
+            "comparisons": [],
             "statuses": Counter(),
         })
         bucket["runs"] += 1
@@ -55,7 +91,10 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
         if pyramid_key and not bucket["pyramid_key"]:
             bucket["pyramid_key"] = pyramid_key
 
-        for sim in store.list_simulations(run_id=run["run_id"], limit=100):
+        sims = store.list_simulations(run_id=run["run_id"], limit=100)
+        if len(bucket["comparisons"]) < 3:
+            bucket["comparisons"].extend(list(_paired_settings(sims))[:3 - len(bucket["comparisons"])])
+        for sim in sims:
             if sim.get("sharpe") is not None:
                 bucket["ok_sims"] += 1
                 score = abs(sim["sharpe"])
@@ -78,7 +117,7 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
         for event in evts_by_run.get(run["run_id"], ()):
             etype = event["event_type"]
             payload = event["payload_json"] or {}
-            if etype == "CANDIDATE_REJECTED" and payload.get("gate"):
+            if etype in {"CANDIDATE_REJECTED", "B_TIER_SKIPPED"} and payload.get("gate"):
                 bucket["rejection_gates"][payload["gate"]] += 1
             elif etype in {"QUICK_DIAGNOSIS", "REPAIR_DIAGNOSIS"} and payload.get("diagnosis"):
                 if len(bucket["diagnoses"]) < 3:
@@ -99,6 +138,7 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
             "best_sim": row["best_sim"],
             "top_rejection_gates": dict(row["rejection_gates"].most_common(4)),
             "diagnoses": row["diagnoses"],
+            "comparisons": row["comparisons"],
             "statuses": dict(row["statuses"]),
         }
         if ready_by_scope.get(key):
@@ -118,6 +158,7 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
     return {
         "total_runs_analyzed": len(runs),
         "ready_winners": winners,
+        "manual_review_b": review,
         "promising_to_iterate": promising[:15],
         "needs_second_angle": [
             {k: r[k] for k in ("track", "region", "dataset_id", "runs", "best_abs_sharpe", "ok_sims", "error_sims")}

@@ -65,6 +65,20 @@ _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+def failure_recipes(failures: list[dict], *, max_recipes: int = 3) -> list[str]:
+    """Prioritize the leading candidate's observed gaps, never metric key names."""
+    targets = {}
+    for row in failures:
+        labels = [row.get("check"), *row.get("gaps", ()), *row.get("failed_RA", ())]
+        labels.extend(c["name"] for c in row.get("checks", ()) if c.get("result") in ("FAIL", "WARNING"))
+        for label in labels:
+            if label in REPAIR_PLAYBOOK:
+                targets[label] = REPAIR_PLAYBOOK[label]
+            elif label and label.startswith(("LOW_ROBUST_UNIVERSE", "LOW_ASI_JPN", "LOW_GLB_")):
+                targets["LOW_SUB_UNIVERSE_SHARPE"] = REPAIR_PLAYBOOK["LOW_SUB_UNIVERSE_SHARPE"]
+    return list(targets.values())[:max_recipes]
+
+
 def select_repair_recipes(context_text: str, *, max_recipes: int = 4) -> list[str]:
     """Match failing/warning checks or gap notes to targeted quantitative repair recipes."""
     lowered = context_text.lower()

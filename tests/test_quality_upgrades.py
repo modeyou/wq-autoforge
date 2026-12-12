@@ -47,11 +47,12 @@ def test_field_quality_tiers_low_alpha_count_description_and_sparse_last():
     ]
     prior = {"miss_backfill": {"flags": ["BACKFILL_REQUIRED"], "cadence": "monthly"}}
     ranked = ranked_field_profiles(rows, prior_by_id=prior)
-    assert [row["id"] for row in ranked] == ["missing_good", "blue", "mid", "sparse", "miss_backfill"]
+    assert [row["id"] for row in ranked] == ["blue", "mid", "missing_good", "sparse", "miss_backfill"]
+    assert ranked[2]["cov"] is None and "UNKNOWN_COVERAGE" in ranked[2]["flags"]
     blue = next(row for row in ranked if row["id"] == "blue")
     assert blue["cov"] == 0.5 and blue["desc"].startswith("economic meaning")
     assert len(blue["desc"]) == 80
-    assert next(row for row in ranked if row["id"] == "miss_backfill")["flags"] == ["BACKFILL_REQUIRED"]
+    assert "BACKFILL_REQUIRED" in ranked[-1]["flags"]
 
 
 def test_operator_prompt_subset_priority_vector_and_bans():
@@ -263,3 +264,66 @@ def test_theme_strict_qualification_requires_theme_a_fitness():
     seed = {"theme_id": ""}
     assert not _strict_theme(low, parse_alpha_checks(low), seed, False, 2.0)
     assert _strict_theme(good, parse_alpha_checks(good), seed, False, 2.0)
+
+
+def test_b_review_keeps_warning_and_admits_second_balanced_choice(tmp_path):
+    runner, seed, _, *_ = setup_theme(tmp_path)
+    runner.seed = {**seed, "theme_id": ""}
+    runner.ready = []
+    runner._event = Mock()
+    runner._qualify_b_tier = Mock(side_effect=[None, "balanced"])
+    rows = []
+    for aid, sh, fit, warn in [("low", 5, .25, False), ("first", 3, .6, True),
+                               ("weak", 2.9, .7, True), ("balanced", 2, 1.3, False)]:
+        alpha = _alpha(aid, sharpe=sh, fitness=fit)
+        if warn:
+            alpha["is"]["checks"][1].update(result="WARNING", value=0)
+        rows.append(("rank(signal)", {}, alpha, parse_alpha_checks(alpha)))
+    runner._audit_b(rows, set())
+    assert [c.args[0][2]["id"] for c in runner._qualify_b_tier.call_args_list] == ["first", "balanced"]
+    assert runner.ready == ["balanced"]
+    assert {v["alpha_id"] for v in runner._event.call_args.args[1]["skipped"]} == {"low", "weak"}
+
+
+@pytest.mark.parametrize("setup", [setup_theme, setup_pyramid])
+def test_unknown_anchor_outranks_unrelated_fields(tmp_path, setup):
+    runner, seed, *_ = setup(tmp_path)
+    runner.seed = {**seed, "prototype_expressions_json": ["rank(anchor)"]}
+    runner._event = Mock()
+    runner.prior = {}
+    runner.field_meta = {f"x{i}": {"id": f"x{i}", "type": "MATRIX", "coverage": .8,
+                                  "dataset": "ds"} for i in range(30)}
+    runner.field_meta["anchor"] = {"id": "anchor", "type": "MATRIX", "dataset": "ds"}
+    profiles = runner._profiles(runner.field_meta)
+    assert profiles[0]["id"] == "anchor" and profiles[0]["cov"] is None
+
+
+def test_recipe_uses_actual_gaps_not_keys():
+    from wq_autoforge.gates.repair_playbook import REPAIR_PLAYBOOK, failure_recipes
+    failures = [{"fitness": 2, "turnover": .15, "2Y_Sharpe": 2, "failed_RA": ["CONCENTRATED_WEIGHT"],
+                 "gaps": {"RN_MISSING": "missing"}}]
+    assert failure_recipes(failures) == [REPAIR_PLAYBOOK["CONCENTRATED_WEIGHT"]]
+
+
+@pytest.mark.parametrize("track", ["theme", "pyramid"])
+def test_progress_can_extend_initial_four_rounds(tmp_path, track):
+    setup = setup_theme if track == "theme" else setup_pyramid
+    runner, seed, store, *_ = setup(tmp_path)
+    settings = _prepare_repair_runner(runner, seed, store, track=track)
+    runner.max_batches = 12
+    runner._local_selfcorr_warning = Mock(return_value=None)
+    runner._ensure_quota = Mock()
+    runner._qualified = Mock(return_value=False)
+    runner._fit_candidates = Mock(return_value=([], []))
+    runner._valid = Mock(return_value=["rank(signal)"])
+    runner._call = Mock(return_value={"expressions": ["rank(signal)"]})
+    runner._prompt = Mock(return_value=(["rank(signal)"], None))
+
+    def result(i):
+        alpha = _alpha(str(i), sharpe=1.1 + i * .11, fitness=.6)
+        alpha["is"]["checks"][1]["value"] = .8
+        return ("rank(signal)", settings, alpha, parse_alpha_checks(alpha))
+
+    runner._execute_batch = Mock(side_effect=[[result(i)] for i in range(1, 7)])
+    runner._improve(["rank(signal)"], [result(0)])
+    assert runner._execute_batch.call_count == 6

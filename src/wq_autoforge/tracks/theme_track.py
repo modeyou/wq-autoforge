@@ -1,7 +1,6 @@
 """Bounded Theme research with durable per-simulation evidence."""
 
 from dataclasses import asdict
-import json
 from pathlib import Path
 
 from ..brain.client import BrainError, BrainHTTPError, CaptchaRequiredError, supports_simulation_mode
@@ -13,10 +12,9 @@ from ..gates.checks import (
 )
 from ..gates.correlation import compute_local_self_correlation, pnl_to_daily_returns
 from ..gates.diversity import check_batch_diversity, theme_diversity_axes
-from ..gates.field_quality import ranked_field_profiles
 from ..gates.fingerprint import canonical_settings_dict, expression_similarity
 from ..gates.operators import OperatorCatalog
-from ..gates.repair_playbook import select_repair_recipes
+from ..gates.repair_playbook import failure_recipes, select_repair_recipes
 from ..gates.robustness import audit_recent_3y_robustness
 from ..llm.router import LLMError
 from ..notify.feishu import FeishuError
@@ -121,15 +119,7 @@ class ThemeTrackRunner(RegularTrackRunner):
         self.settings = canonical_settings_dict({"region": region, "universe": universe, "delay": delay,
                                                 "neutralization": preferred or default, "truncation": 0.08,
                                                 "visualization": False})
-        profiles = {row["field"]: row for row in self.prior.get("fields", [])}
-        fields = sorted(self.theme_fields or self.field_meta,
-                        key=lambda f: (number(self.field_meta[f].get("alphaCount")) is None,
-                                       number(self.field_meta[f].get("alphaCount")) or 0, f))
-        selected_rows = [self.field_meta[field] for field in fields]
-        self.field_profiles = [
-            {key: value for key, value in profile.items() if key not in {"coverage_raw"}}
-            for profile in ranked_field_profiles(selected_rows, prior_by_id=profiles, limit=16)
-        ]
+        self.field_profiles = self._profiles(self.theme_fields or self.field_meta)
         self._event("THEME_SCOPE", {"quick": self.quick, "quick_supported": supports_simulation_mode(options),
                                    "fields": len(self.field_meta), "theme_fields": len(self.theme_fields),
                                    "neutralizations": self.neuts})
@@ -153,6 +143,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                     continue
             elif sum(1 for old in valid if expression_similarity(expr, old) > 0.98) >= 3:
                 continue
+            self._origin(raw, corrected)
             valid.append(expr)
             if len(valid) == 10:
                 break
@@ -248,7 +239,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                       tier=tier, **{k: settings[k] for k in ("region", "universe", "delay")},
                       dataset_id=self.seed["dataset_id"], theme_id=self.seed.get("theme_id"),
                       expression=expr, settings_json=settings, metrics_json=metrics,
-                      robustness_verdict=robust.verdict, robustness_json=asdict(robust),
+                      robustness_verdict=robust.verdict, robustness_json={**asdict(robust), **self._lineage(expr)},
                       self_corr=own, prod_corr=production, props_tagged=0, status="READY", description=desc)
         self.store.upsert_candidate(**record)
         if policy.auto_set_properties:
@@ -269,16 +260,22 @@ class ThemeTrackRunner(RegularTrackRunner):
                 self._event("FEISHU_FAILED", {"kind": "candidate", "error": str(exc)}, "WARNING")
         return aid
 
+    def _b_precheck(self, result):
+        expr, settings, alpha, _ = result
+        theme_id = self.seed.get("theme_id") or None
+        ok, reasons = evaluate_theme_b_tier(alpha, self.cfg, prod_corr=0, self_corr=0, theme_id=theme_id)
+        return ({} if ok else None), reasons
+
     def _qualify_b_tier(self, result):
         expr, settings, alpha, _ = result
         aid = alpha["id"]
+        args, reasons = self._b_precheck(result)
+        if args is None:
+            return self._b_reject(aid, "precheck", reasons=reasons)
         theme_id = self.seed.get("theme_id") or None
-        ok, _ = evaluate_theme_b_tier(alpha, self.cfg, prod_corr=0, self_corr=0, theme_id=theme_id)
-        if not ok:
-            return None
         existing = self.store.get_candidate(aid)
         if existing:
-            return aid if existing["status"] == "READY" else None
+            return aid if existing["status"] == "READY" else self._b_reject(aid, "already_reviewed")
         self._activity(phase="ROBUSTNESS")
         try:
             year = self._brain("get_alpha_yearly_stats", aid)
@@ -286,7 +283,7 @@ class ThemeTrackRunner(RegularTrackRunner):
         except BrainHTTPError as exc:
             if exc.status_code not in {403, 404, 412}:
                 raise
-            return None
+            return self._b_reject(aid, "robustness_unavailable", http_status=exc.status_code)
         robust = audit_recent_3y_robustness(year, pnl, alpha, self.cfg)
         policy = self.cfg.theme
         if self.os_pool is None:
@@ -295,22 +292,22 @@ class ThemeTrackRunner(RegularTrackRunner):
         daily = pnl_to_daily_returns(pnl)
         own, _ = compute_local_self_correlation(daily, {k: v for k, v in self.os_pool.items() if k != aid})
         if own is None or own >= min(0.50, policy.max_self_corr):
-            return None
+            return self._b_reject(aid, "self_corr", value=own)
         self._activity(phase="PRODCORR")
         try:
             production = number(self._prod_corr(aid).get("max"))
         except BrainHTTPError as exc:
             if not 400 <= exc.status_code < 500:
                 raise
-            return None
+            return self._b_reject(aid, "prod_corr_unavailable", http_status=exc.status_code)
         if production is None or production > min(0.70, policy.max_prod_corr):
-            return None
+            return self._b_reject(aid, "prod_corr", value=production)
         ok, shortfalls = evaluate_theme_b_tier(alpha, self.cfg, prod_corr=production, self_corr=own, theme_id=theme_id)
         if not ok:
-            return None
+            return self._b_reject(aid, "tier", reasons=shortfalls)
         metrics = _metrics(alpha)
         desc = self._description(expr, aid, metrics, "B")
-        rob_json = {**asdict(robust), "shortfalls": shortfalls[:8]}
+        rob_json = {**asdict(robust), **self._lineage(expr), "shortfalls": shortfalls[:8]}
         self.store.upsert_candidate(
             alpha_id=aid, run_id=self.run_id, seed_id=self.seed["seed_id"], track="theme", tier="B",
             **{k: settings[k] for k in ("region", "universe", "delay")}, dataset_id=self.seed["dataset_id"],
@@ -326,7 +323,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                 if isinstance(exc, CaptchaRequiredError):
                     raise
                 self._event("CANDIDATE_TAG_FAILED", {"alpha_id": aid, "error": str(exc)}, "WARNING")
-        self._event("CANDIDATE_READY", {"alpha_id": aid, "tier": "B", "prod_corr": production, "shortfalls": shortfalls[:5]})
+        self._event("CANDIDATE_READY", {"alpha_id": aid, "tier": "B", "prod_corr": production, "robustness": robust.verdict, "shortfalls": shortfalls[:5]})
         return aid
 
     def _maybe_auto_polish(self, results):
@@ -368,6 +365,7 @@ class ThemeTrackRunner(RegularTrackRunner):
         is_polish = bool(criteria.get("polish_of"))
         recipes = select_repair_recipes(self.seed["hypothesis"], max_recipes=3) if is_polish else []
         prompt = {"hypothesis": self.seed["hypothesis"][:320],
+                  "core_fields": self.core_fields,
                   "prototypes": [s[:155] for s in self.seed["prototype_expressions_json"][:4]],
                   "fields": self.field_profiles[:16 if is_polish else 12], "dataset": self.seed["dataset_id"],
                   "operators": self.catalog.prompt_subset(
@@ -378,7 +376,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                   "must_use_one_of_listed_fields": self.is_3x,
                   **({"repair_playbook": recipes} if recipes else {}),
                   **({"lessons": lessons} if lessons else {})}
-        _trim_prompt_payload(prompt, ("lessons", "operators", "fields", "prototypes"))
+        _trim_prompt_payload(prompt, ("lessons", "prototypes", "fields", "operators"))
         expand_instr = (
             "Return JSON {expressions:[string]} with 10-12 REGULAR FASTEXPR variants so deterministic "
             "deduplication can still fill a 10-child MultiSim. "
@@ -411,6 +409,7 @@ class ThemeTrackRunner(RegularTrackRunner):
             if 0.50 <= best < threshold and self.batches < self.max_batches - 1:
                 try:
                     pivot_prompt = {"scorecard": _scorecard(quick), "rotation_menu": _ROTATIONS,
+                                    "core_fields": self.core_fields,
                                     "fields": self.field_profiles[:12], "hypothesis": self.seed["hypothesis"][:250],
                                     "operators": self.catalog.prompt_subset(
                                         "REGULAR", include_vector=any(
@@ -418,7 +417,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                                         ),
                                         priority_ops=self.target_new_operators,
                                     )}
-                    _trim_prompt_payload(pivot_prompt, ("operators", "fields"))
+                    _trim_prompt_payload(pivot_prompt, ("scorecard", "fields", "operators"))
                     pivot_data = self._call(
                         "repair_candidate",
                         "Return JSON {diagnosis:string,expressions:[string]}. First diagnose in 1-2 sentences WHICH QUICK "
@@ -464,17 +463,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                     self.ready.append(ready)
         strict_ready = bool(self.ready)
         if not strict_ready:
-            b_checked = set()
-            ranked = sorted(results, key=lambda r: (r[3].hard_fail_ra_count == 0, abs(_metrics(r[2])["sharpe"] or 0)), reverse=True)
-            for result in ranked:
-                aid = result[2]["id"]
-                if aid in expensive_audited or aid in b_checked or len(b_checked) >= 2:
-                    continue
-                if result[3].hard_fail_ra_count == 0:
-                    b_checked.add(aid)
-                    if ready := self._qualify_b_tier(result):
-                        self.ready.append(ready)
-                        break
+            self._audit_b(results, expensive_audited)
             self._maybe_auto_polish(results)
         return ("DONE", "qualified candidates") if self.ready else ("STUCK", "no candidate cleared qualification")
 
@@ -557,7 +546,9 @@ class ThemeTrackRunner(RegularTrackRunner):
         progress = _stage2_progress(results)
         max_rounds = 6 if (progress["best_abs_sharpe"] >= 1.3 or progress["best_2y_sharpe"] >= 1.2) else 4
         stale_rounds = 0
-        for rnd in range(1, max_rounds + 1):
+        rnd = 0
+        while rnd < max_rounds:
+            rnd += 1
             if any(map(self._qualified, results)) or self.batches >= self.max_batches:
                 break
             self._ensure_quota()
@@ -566,8 +557,9 @@ class ThemeTrackRunner(RegularTrackRunner):
                 self_corr = self._local_selfcorr_warning(results)
                 if self_corr is not None:
                     failures.insert(0, {"check": "SELF_CORRELATION", "value": round(self_corr, 4)})
-            recipes = select_repair_recipes(json.dumps(failures, ensure_ascii=False), max_recipes=3)
+            recipes = failure_recipes(failures)
             repair_prompt = {"top_performers": _scorecard(results, limit=3),
+                             "core_fields": self.core_fields,
                              "failures": failures, "repair_playbook": recipes, "rotation_menu": _ROTATIONS,
                              "fields": self.field_profiles[:16], "hypothesis": self.seed["hypothesis"][:250],
                              "operators": self.catalog.prompt_subset(
@@ -581,7 +573,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                              }, "recent_errors": self.recent_errors,
                              "target_new_operators": self.target_new_operators[:12]}
             _trim_prompt_payload(repair_prompt, (
-                "operators", "fields", "scorecard", "repair_playbook", "top_performers", "failures",
+                "target_new_operators", "top_performers", "failures", "fields", "operators", "repair_playbook",
             ))
             raw = self._call(
                 "repair_candidate",

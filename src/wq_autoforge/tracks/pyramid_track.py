@@ -1,7 +1,6 @@
 """Bounded Pyramid research and basket qualification for regular alphas."""
 
 from dataclasses import asdict
-import json
 from pathlib import Path
 import time
 
@@ -11,13 +10,13 @@ from ..engine.scheduler import compute_budget_snapshot
 from ..gates.ast_corrector import correct_expression
 from ..gates.checks import (
     evaluate_pyramid_b_tier, evaluate_pyramid_candidate, near_pass_polish_summary, parse_alpha_checks,
+    pyramid_repair_gaps,
 )
 from ..gates.correlation import compute_local_self_correlation, pnl_to_daily_returns
 from ..gates.diversity import check_batch_diversity, compute_diversity_scorecard
-from ..gates.field_quality import ranked_field_profiles
 from ..gates.fingerprint import canonical_settings_dict, expression_similarity
 from ..gates.operators import OperatorCatalog, PYRAMID_BANNED_OPERATORS
-from ..gates.repair_playbook import select_repair_recipes
+from ..gates.repair_playbook import failure_recipes, select_repair_recipes
 from ..gates.robustness import audit_recent_3y_robustness
 from ..llm.router import LLMError
 from ..notify.feishu import FeishuError
@@ -81,14 +80,7 @@ class PyramidTrackRunner(RegularTrackRunner):
         )) if isinstance(target, list) else []
         status = criteria.get("ppa_status")
         self.ppa_status = 403 if type(status) is int and status == 403 else None
-        prior_fields = {row["field"]: row for row in self.prior.get("fields", [])}
-        self.field_profiles = [
-            {key: value for key, value in profile.items() if key not in {"coverage_raw"}}
-            for profile in ranked_field_profiles(
-                list(self.field_meta.values()), prior_by_id=prior_fields, limit=16,
-            )
-            if isinstance(profile.get("type"), str)
-        ]
+        self.field_profiles = self._profiles(self.field_meta)
         self._event("PYRAMID_SCOPE", {"pyramid_key": self.seed.get("pyramid_key"), "quick": self.quick,
                                      "fields": len(self.field_meta), "ppa_status": self.ppa_status,
                                      "operator_cap": self._op_cap(), "target_new_operators": self.target_new_operators[:12]})
@@ -133,6 +125,7 @@ class PyramidTrackRunner(RegularTrackRunner):
             if reason is not None:
                 self._event("EXPRESSION_REJECTED", {"reason": reason, "errors": corrected.errors[:3]}, "WARNING")
                 continue
+            self._origin(raw, corrected)
             valid.append(expr)
             if len(valid) == 10:
                 break
@@ -160,6 +153,7 @@ class PyramidTrackRunner(RegularTrackRunner):
         )
         lessons = _regional_lessons(self.store, self.seed["region"])
         message = {"dataset": self.seed["dataset_id"], "hypothesis": self.seed["hypothesis"][:320],
+                   "core_fields": self.core_fields,
                    "fields": list(self.field_profiles), "operators": operators, "target_new_operators": targets,
                    **({"lessons": lessons} if lessons else {}), **payload}
         schema = "{diagnosis:string,expressions:[string]}" if return_diagnosis else "{expressions:[string]}"
@@ -169,8 +163,8 @@ class PyramidTrackRunner(RegularTrackRunner):
         ) + instruction
         instruction += " " + self._rules()
         _trim_prompt_payload(message, (
-            "lessons", "operators", "fields", "prototypes", "scorecard",
-            "repair_playbook", "top_performers", "failures", "target_new_operators",
+            "lessons", "target_new_operators", "prototypes", "scorecard", "top_performers", "failures",
+            "fields", "operators", "repair_playbook",
         ))
         data = self._call(role, instruction, message)
         variants = self._variants(data)[:12]
@@ -238,6 +232,7 @@ class PyramidTrackRunner(RegularTrackRunner):
         for expr, settings, alpha, checks in _rank_results(results)[:4]:
             metrics = _metrics(alpha)
             failures.append({
+                "gaps": pyramid_repair_gaps(metrics, checks, self.cfg.pyramid),
                 "expr": expr[:160], "failed_RA": [r["name"] for r in checks.failed_items if r["failed_ra"]][:6],
                 "riskNeutralized_gaps": self._risk_gaps(checks), "2Y_Sharpe": checks.two_year_sharpe,
                 "sharpe": metrics["sharpe"], "fitness": metrics["fitness"],
@@ -323,17 +318,7 @@ class PyramidTrackRunner(RegularTrackRunner):
                     self.ready.append(ready)
         strict_ready = bool(self.ready)
         if not strict_ready:
-            b_checked = set()
-            ranked = sorted(results, key=lambda r: (r[3].hard_fail_ra_count == 0, abs(_metrics(r[2])["sharpe"] or 0)), reverse=True)
-            for result in ranked:
-                aid = result[2]["id"]
-                if aid in expensive_audited or aid in b_checked or len(b_checked) >= 2:
-                    continue
-                if result[3].hard_fail_ra_count == 0:
-                    b_checked.add(aid)
-                    if ready := self._qualify_b_tier(result):
-                        self.ready.append(ready)
-                        break
+            self._audit_b(results, expensive_audited)
             self._maybe_auto_polish(results)
         return ("DONE", "qualified candidates") if self.ready else ("STUCK", "no candidate cleared qualification")
 
@@ -414,7 +399,9 @@ class PyramidTrackRunner(RegularTrackRunner):
         progress = _stage2_progress(results)
         max_rounds = 6 if (progress["best_abs_sharpe"] >= 1.3 or progress["best_2y_sharpe"] >= 1.2) else 4
         stale_rounds = 0
-        for rnd in range(1, max_rounds + 1):
+        rnd = 0
+        while rnd < max_rounds:
+            rnd += 1
             if self.batches >= self.max_batches or any(map(self._qualified, results)):
                 break
             self._ensure_quota()
@@ -423,7 +410,7 @@ class PyramidTrackRunner(RegularTrackRunner):
                 self_corr = self._local_selfcorr_warning(results)
                 if self_corr is not None:
                     failures.insert(0, {"check": "SELF_CORRELATION", "value": round(self_corr, 4)})
-            recipes = select_repair_recipes(json.dumps(failures, ensure_ascii=False), max_recipes=3)
+            recipes = failure_recipes(failures)
             raw, diag = self._prompt(
                 "repair_candidate",
                 "Return 10-12 variants: the first 5 must perform single-axis targeted repairs from "
@@ -568,7 +555,7 @@ class PyramidTrackRunner(RegularTrackRunner):
             alpha_id=aid, run_id=self.run_id, seed_id=self.seed["seed_id"], track=self.track, tier=tier,
             **{k: settings[k] for k in ("region", "universe", "delay")}, dataset_id=self.seed["dataset_id"],
             pyramid_key=self.seed.get("pyramid_key") or None, expression=expr, settings_json=settings,
-            metrics_json=metrics, robustness_verdict=robust.verdict, robustness_json=asdict(robust),
+            metrics_json=metrics, robustness_verdict=robust.verdict, robustness_json={**asdict(robust), **self._lineage(expr)},
             self_corr=own, mutual_corr=mutual, prod_corr=production, status="READY", description=description)
         self.basket_pnl[aid] = daily
         if policy.auto_set_properties:
@@ -587,25 +574,30 @@ class PyramidTrackRunner(RegularTrackRunner):
                          "green", "candidate")
         return aid
 
-    def _qualify_b_tier(self, result):
+    def _b_precheck(self, result):
         expr, settings, alpha, _ = result
-        aid = alpha["id"]
         regular = alpha.get("regular") or {}
         corrected, reason = self._inspect(regular.get("code") or expr)
         if reason:
-            return None
+            return None, [reason]
         if isinstance(alpha.get("pyramids"), list) and len(alpha["pyramids"]) > self.cfg.pyramid.max_pyramids_per_alpha:
-            return None
+            return None, ["max_pyramids"]
         actual = alpha.get("settings") or {}
         if any(k in actual and actual[k] != settings[k] for k in ("region", "universe", "delay")):
-            return None
+            return None, ["setting_scope"]
         args = {"field_count": corrected.field_count, "operators_used": corrected.operators_used,
                 "ppa_status": self.ppa_status}
-        ok, _ = evaluate_pyramid_b_tier(alpha, self.cfg, **args, prod_corr=0, self_corr=0, mutual_corr=0)
-        if not ok:
-            return None
+        ok, reasons = evaluate_pyramid_b_tier(alpha, self.cfg, **args, prod_corr=0, self_corr=0, mutual_corr=0)
+        return (args if ok else None), reasons
+
+    def _qualify_b_tier(self, result):
+        expr, settings, alpha, _ = result
+        aid = alpha["id"]
+        args, reasons = self._b_precheck(result)
+        if args is None:
+            return self._b_reject(aid, "precheck", reasons=reasons)
         if existing := self.store.get_candidate(aid):
-            return aid if existing["track"] == self.track and existing["status"] == "READY" else None
+            return aid if existing["track"] == self.track and existing["status"] == "READY" else self._b_reject(aid, "already_reviewed")
         policy = self.cfg.pyramid
         self._activity(phase="ROBUSTNESS")
         try:
@@ -614,33 +606,33 @@ class PyramidTrackRunner(RegularTrackRunner):
         except BrainHTTPError as exc:
             if exc.status_code not in {403, 404, 412}:
                 raise
-            return None
+            return self._b_reject(aid, "robustness_unavailable", http_status=exc.status_code)
         robust = audit_recent_3y_robustness(year, pnl, alpha, self.cfg)
         if self.os_pool is None:
             self.os_pool = self.pnl_cache.sync_region(GuardedOSClient(self), settings["region"])
         daily = pnl_to_daily_returns(pnl)
         own, _ = compute_local_self_correlation(daily, {k: v for k, v in self.os_pool.items() if k != aid})
         if own is None or own > policy.max_self_corr:
-            return None
+            return self._b_reject(aid, "self_corr", value=own)
         mutual = self._mutual_corr(aid, settings, daily)
         if mutual is None or mutual > policy.max_mutual_corr:
-            return None
+            return self._b_reject(aid, "mutual_corr", value=mutual)
         self._activity(phase="PRODCORR")
         try:
             production = number(self._prod_corr(aid).get("max"))
         except BrainHTTPError as exc:
             if not 400 <= exc.status_code < 500:
                 raise
-            return None
+            return self._b_reject(aid, "prod_corr_unavailable", http_status=exc.status_code)
         if production is None or production > policy.max_prod_corr:
-            return None
+            return self._b_reject(aid, "prod_corr", value=production)
         ok, shortfalls = evaluate_pyramid_b_tier(alpha, self.cfg, **args,
                                                  prod_corr=production, self_corr=own, mutual_corr=mutual)
         if not ok:
-            return None
+            return self._b_reject(aid, "tier", reasons=shortfalls)
         metrics = _metrics(alpha)
         description = self._description(expr, aid, metrics, "B")
-        rob_json = {**asdict(robust), "shortfalls": shortfalls[:8]}
+        rob_json = {**asdict(robust), **self._lineage(expr), "shortfalls": shortfalls[:8]}
         self.store.upsert_candidate(
             alpha_id=aid, run_id=self.run_id, seed_id=self.seed["seed_id"], track=self.track, tier="B",
             **{k: settings[k] for k in ("region", "universe", "delay")}, dataset_id=self.seed["dataset_id"],
@@ -656,7 +648,7 @@ class PyramidTrackRunner(RegularTrackRunner):
                 raise
             except BrainError as exc:
                 self._event("CANDIDATE_TAG_FAILED", {"alpha_id": aid, "error": type(exc).__name__}, "WARNING")
-        self._event("CANDIDATE_READY", {"alpha_id": aid, "tier": "B", "prod_corr": production,
+        self._event("CANDIDATE_READY", {"alpha_id": aid, "tier": "B", "prod_corr": production, "robustness": robust.verdict,
                                         "mutual_corr": mutual, "pyramid_key": self.seed.get("pyramid_key"),
                                         "shortfalls": shortfalls[:5]})
         return aid
@@ -668,7 +660,7 @@ class PyramidTrackRunner(RegularTrackRunner):
             reverse=True,
         )
         near = [(expr, alpha, checks, gaps) for expr, _, alpha, checks in ranked
-                if (gaps := near_pass_polish_summary(alpha, checks))]
+                if (gaps := near_pass_polish_summary(alpha, checks, policy=self.cfg.pyramid))]
         if not near:
             return
         best_expr, best_alpha, best_checks, best_gaps = near[0]

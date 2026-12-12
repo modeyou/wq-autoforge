@@ -11,8 +11,11 @@ from zipfile import BadZipFile
 from ..brain.client import BrainError, BrainHTTPError, CaptchaRequiredError, _BrainTransportError
 from ..gates.checks import parse_alpha_checks
 from ..gates.correlation import ProdCorrCooldownError, compute_local_self_correlation, pnl_to_daily_returns
-from ..gates.fingerprint import simulation_fingerprint
-from ..gates.webdata_prior import diagnose_dataset
+from ..gates.ast_corrector import validate_fields
+from ..gates.field_quality import ranked_field_profiles
+from ..gates.fingerprint import expression_similarity, simulation_fingerprint
+from ..ops.research_memory import research_lessons
+from ..gates.webdata_prior import RegionUnavailable, diagnose_dataset
 from ..llm.router import LLMError
 from ..ops.genius_rank import number, ny_now
 
@@ -55,6 +58,7 @@ def _scorecard(results, *, limit=6):
     for expr, settings, alpha, checks in ranked[:limit]:
         m = _metrics(alpha)
         rows.append({
+            "alpha_id": alpha["id"], "margin": m["margin"],
             "expr": expr[:150],
             "sharpe": m["sharpe"],
             "fitness": m["fitness"],
@@ -114,6 +118,20 @@ def _rank_results(results):
     return sorted(unique.values(), key=_result_rank)
 
 
+def _b_shortlist(eligible):
+    """Keep the strongest signal and give a complementary candidate the other slot."""
+    if not eligible:
+        return []
+    first = max(eligible, key=lambda r: _metrics(r[2])["sharpe"])
+
+    def quality(row):
+        checks, metrics = row[3], _metrics(row[2])
+        scores = (checks.two_year_sharpe, metrics["fitness"], metrics["margin"], metrics["sharpe"])
+        return (len(checks.warning_ra_items), *(float("inf") if v is None else -v for v in scores))
+
+    return [first, *sorted((r for r in eligible if r is not first), key=quality)[:1]]
+
+
 def _settings_rank(result):
     _, _, alpha, checks = result
     metrics = _metrics(alpha)
@@ -167,14 +185,21 @@ def _progress_made(previous, current):
 
 
 def _trim_prompt_payload(payload, keys, *, limit=10000):
+    removed = {}
     while len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > limit:
         for key in keys:
             value = payload.get(key)
-            if isinstance(value, list) and value:
+            floor = 0 if key in ("lessons", "rotation_menu", "target_new_operators") else 1
+            if key == "fields":
+                floor = max(floor, len(payload.get("core_fields", [])))
+            if isinstance(value, list) and len(value) > floor:
                 value.pop()
+                removed[key] = removed.get(key, 0) + 1
                 break
         else:
-            return payload
+            break
+    if removed:
+        payload["_trimmed"] = removed
     return payload
 
 
@@ -214,7 +239,8 @@ def _enqueue_polish_seed(store, parent_seed: dict, *, alpha_id: str, expr: str, 
 
 
 def _regional_lessons(store, region, *, limit=4):
-    return [row["content"][:180] for row in store.list_lessons(region=region, limit=limit)]
+    lessons = research_lessons(store.list_lessons(region=region, limit=30))
+    return [row["content"][:180] for row in lessons[:limit]]
 
 
 class GuardedOSClient:
@@ -236,9 +262,78 @@ class RegularTrackRunner:
         self.plan, self.root = plan, Path(root_dir)
         self.total_budget_limit, self.track_budget_limit = total_budget_limit, track_budget_limit
         self.sim_gate = sim_gate
+        self.core_fields = []
+        self.origins = {}
+        self.generation = {}
+
+    def _profiles(self, field_ids):
+        prototypes = self.seed.get("prototype_expressions_json", [])[:4]
+        anchors = [validate_fields(x, self.field_meta) for x in prototypes]
+        self.core_fields = list(dict.fromkeys(f for check in anchors for f in check.fields_used))
+        ids = dict.fromkeys([*self.core_fields, *field_ids])
+        profiles = ranked_field_profiles(
+            [self.field_meta[f] for f in ids if isinstance(self.field_meta[f].get("type"), str)],
+            prior_by_id={row["field"]: row for row in self.prior.get("fields", [])},
+        )
+        profiles.sort(key=lambda p: p["id"] not in self.core_fields)
+        self._event("SIGNAL_ANCHOR", {"fields": self.core_fields, "invalid_prototypes": sum(not a.ok for a in anchors)})
+        return [{k: v for k, v in p.items() if k != "coverage_raw"} for p in profiles[:16]]
+
+    def _origin(self, raw, corrected):
+        expr = corrected.fixed_expr
+        origin = self.generation.get(raw)
+        if origin:
+            overlap = set(corrected.fields_used).intersection(self.core_fields)
+            self.origins[expr] = {**origin, "anchor_overlap": sorted(overlap)}
+        elif expr not in self.origins:
+            opposite = self.origins.get(_flip_sign(raw))
+            if opposite:
+                self.origins[expr] = {**opposite, "sign_flipped": True}
 
     def _init_seed(self):
         pass
+
+    def _audit_b(self, results, expensive_audited):
+        eligible, seen, skipped = [], set(), []
+        for row in results:
+            aid = row[2]["id"]
+            if aid in seen:
+                continue
+            seen.add(aid)
+            if aid in expensive_audited:
+                skipped.append({"alpha_id": aid, "reason": "strict_audited"})
+                continue
+            args, reasons = self._b_precheck(row)
+            if args is None:
+                skipped.append({"alpha_id": aid, "reason": "precheck", "details": reasons})
+                continue
+            eligible.append(row)
+        shortlist = _b_shortlist(eligible)
+        selected = [row[2]["id"] for row in shortlist]
+        skipped.extend({"alpha_id": row[2]["id"], "reason": "outside_top_two"}
+                       for row in eligible if row[2]["id"] not in selected)
+        self._event("B_TIER_SHORTLIST", {"selected": selected, "skipped": skipped})
+        for row in shortlist:
+            if self.ready:
+                self._b_reject(row[2]["id"], "not_needed_after_ready")
+            elif ready := self._qualify_b_tier(row):
+                self.ready.append(ready)
+
+    def _b_reject(self, aid, gate, **evidence):
+        self._event("B_TIER_SKIPPED", {"alpha_id": aid, "gate": gate, **evidence})
+
+    def _lineage(self, expr):
+        parent = self.seed["stop_criteria_json"].get("polish_of")
+        if not parent:
+            return {}
+        previous = self.store.get_candidate(parent)
+        similarity = None
+        if previous:
+            try:
+                similarity = expression_similarity(expr, previous["expression"])
+            except ValueError:
+                self._event("PARENT_SIMILARITY_UNAVAILABLE", {"parent": parent}, "WARNING")
+        return {"polish_of": parent, "parent_expression_similarity": similarity}
 
     def _after_batch(self, sim_mode):
         pass
@@ -247,9 +342,19 @@ class RegularTrackRunner:
         archive = self.root / self.cfg.webdata_zip_path
         if archive.is_file():
             try:
-                return diagnose_dataset(archive, region, delay, dataset, universe=universe)
+                prior = diagnose_dataset(archive, region, delay, dataset, universe=universe, allow_partial=True)
+                profile = prior["profile"]
+                self._event("WEBDATA_SOURCE", {
+                    "dataset_id": dataset, "field_profile": profile["match"],
+                    "source_universe": profile["universe"], "community": prior["community"],
+                    "window": prior["window"],
+                })
+                return prior
             except (OSError, BadZipFile, KeyError, ValueError) as exc:
-                self._event("WEBDATA_PROFILE_UNAVAILABLE", {"error": type(exc).__name__}, "WARNING")
+                reason = "region_unavailable" if isinstance(exc, RegionUnavailable) else "archive_read_error"
+                self._event("WEBDATA_PROFILE_UNAVAILABLE", {
+                    "dataset_id": dataset, "reason": reason, "error": type(exc).__name__,
+                }, "WARNING")
         else:
             self._event("WEBDATA_PROFILE_UNAVAILABLE", {"reason": "archive_missing"}, "WARNING")
         return {}
@@ -344,12 +449,34 @@ class RegularTrackRunner:
         return released
 
     def _call(self, role, instruction, payload):
+        trimmed = payload.pop("_trimmed", {})
+        if role == "expand_variants":
+            instruction += (" Preserve core_fields and signal direction in the first variants. Change one axis "
+                            "per control. Place exploratory field substitutions last.")
         message = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         if len(message.encode("utf-8")) + len(instruction.encode("utf-8")) >= 14000:
             raise ValueError(f"{self.track} prompt exceeds the 14 KB limit")
         self._wait_ready()
         result = self.router.call_json(role, instruction, message)
+        call_id = uuid4().hex
+        self.generation = {}
+        if role in ("expand_variants", "repair_candidate"):
+            variants = self._variants(result.data)
+            for i, raw in enumerate(variants, 1):
+                kind = "expand" if role == "expand_variants" else "pivot"
+                if payload.get("round"):
+                    kind = "targeted" if i <= 5 else "structural" if i > len(variants) - 5 else "unspecified"
+                self.generation.setdefault(raw, {"call_id": call_id, "model": result.model,
+                                                 "position": i, "requested_strategy": kind})
+            if role == "expand_variants":
+                for i, raw in enumerate(self.seed["prototype_expressions_json"][:4], 1):
+                    self.generation[raw] = {"requested_strategy": "prototype", "position": i,
+                                            "source": self.seed.get("created_by")}
         self._event("LLM_USAGE", {"role": role, "model": result.model, "provider": result.provider,
+                                  "call_id": call_id, "prompt_version": "p2", "trimmed": trimmed,
+                                  "input_bytes": len(message.encode("utf-8")), "round": payload.get("round"),
+                                  "reference_ids": [r["alpha_id"] for r in payload.get("top_performers", [])
+                                                    if "alpha_id" in r],
                                   "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
                                   "fallbacks": result.fallbacks_used})
         return result.data
@@ -490,6 +617,7 @@ class RegularTrackRunner:
                     matches_themes=int(any(r["name"] == "MATCHES_THEMES" and r.get("result") == "PASS" for r in check_rows)),
                     risk_neut_json=checks.risk_neutralized,
                     raw_summary_json={"checks_available": checks.checks_available,
+                                      "origin": self.origins.get(job["expression"]),
                                       **({"error_message": str(message)[:300]} if message else {})}), evidence)
                 if alpha_id and status not in _FAILURE:
                     results.append((job["expression"], job_settings, {**alpha, "id": alpha_id}, checks))
@@ -572,6 +700,7 @@ class RegularTrackRunner:
         self.seed, self.run_id, self.sleep = seed, uuid4().hex, sleep_fn
         self.ready, self.batches, self.max_batches, self.os_pool = [], 0, max_batches, None
         self.recent_errors, self._local_pnl = [], {}
+        self.origins, self.generation = {}, {}
         self._init_seed()
         self.activity = {"seed_id": seed["seed_id"], "run_id": self.run_id, "phase": "PROFILE", "track": self.track}
         self.store.upsert_run(run_id=self.run_id, seed_id=seed["seed_id"], track=self.track,

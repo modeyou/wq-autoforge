@@ -18,7 +18,7 @@ import msgpack
 
 from .checks import _number
 
-_STEM = re.compile(r"([^_]+)_([A-Z]{2,4})_(.+)_Delay(\d+)")
+_STEM = re.compile(r"(.+?)_([A-Z]{2,4})_(.+)_Delay(\d+)")
 _RISK_NEUTS = {"SLOW", "FAST", "CROWDING", "STATISTICAL", "REVERSION_AND_MOMENTUM"}
 _CADENCE_WINDOWS = {
     "daily": (5, 20), "weekly": (21, 21), "monthly": (21, 63),
@@ -100,10 +100,14 @@ def inventory(zip_path: str | Path) -> dict:
     }
 
 
+class RegionUnavailable(ValueError):
+    pass
+
+
 def _region(info: dict, region: str, delay: int) -> tuple[str, dict]:
     key = f"{region.upper()}_{delay}"
     if key not in info:
-        raise ValueError(f"{key} is not covered by WebData; available: {', '.join(sorted(info))}")
+        raise RegionUnavailable(f"{key} is not covered by WebData; available: {', '.join(sorted(info))}")
     return key, info[key]
 
 
@@ -266,19 +270,24 @@ def _field_profile(field: str, record: dict, years: list[int]) -> dict:
     }
 
 
+@lru_cache(maxsize=1)
+def _cached_catalog(path, mtime_ns, size):
+    with ZipFile(path) as archive:
+        return _catalog(archive)[:2]
+
+
 def _diagnose_dataset(
     zip_path: str | Path, region: str, delay: int, dataset_id: str, *, universe: str = "TOP3000",
 ) -> dict:
+    stat = Path(zip_path).stat()
+    info, profiles = _cached_catalog(zip_path, stat.st_mtime_ns, stat.st_size)
     with ZipFile(zip_path) as archive:
-        info, profiles, _ = _catalog(archive)
         key, record = _region(info, region, delay)
         choices = {uni: stem for (ds, reg, uni, d), stem in profiles.items()
                    if ds == dataset_id and reg == region.upper() and d == delay}
-        if not choices:
-            raise ValueError(f"No field profile for {dataset_id} in {key}")
-        selected_universe = universe if universe in choices else min(choices)
-        stem = choices[selected_universe]
-        profile = _read_bin(archive, f"data/{stem}.bin")
+        selected_universe = universe if universe in choices else min(choices, default=None)
+        stem = choices.get(selected_universe)
+        profile = _read_bin(archive, f"data/{stem}.bin") if stem else {}
     years = _years(record)
     stats, neuts = record["isos"], record["neutralization"]
     fields = []
@@ -294,7 +303,7 @@ def _diagnose_dataset(
     ds_neuts = _neutralizations(neuts["dataset"].get(dataset_id, {}), 20)
     return {
         "dataset": dataset_id, "region_delay": key, "window": _window(record), "year_labels": years,
-        "profile": {"match": "exact" if selected_universe == universe else "other_universe",
+        "profile": {"match": "unavailable" if not stem else "exact" if selected_universe == universe else "other_universe",
                     "requested_universe": universe, "universe": selected_universe, "stem": stem},
         "community": _community(stats["dataset"].get(dataset_id, {})),
         "best_neuts": sorted(ds_neuts, key=lambda row: (-row["sharpe"], row["neut"]))[:5],
@@ -314,13 +323,18 @@ def _diagnose_dataset_cached(
 
 def diagnose_dataset(
     zip_path: str | Path, region: str, delay: int, dataset_id: str, *, universe: str = "TOP3000",
+    allow_partial: bool = False,
 ) -> dict:
     path = Path(zip_path).resolve()
     stat = path.stat()
-    return deepcopy(_diagnose_dataset_cached(
+    result = _diagnose_dataset_cached(
         str(path), stat.st_mtime_ns, stat.st_size, region, delay, dataset_id, universe,
-    ))
+    )
+    if result["profile"]["match"] == "unavailable" and not allow_partial:
+        raise ValueError(f"No field profile for {dataset_id} in {result['region_delay']}")
+    return deepcopy(result)
 
 
 def clear_diagnose_cache() -> None:
+    _cached_catalog.cache_clear()
     _diagnose_dataset_cached.cache_clear()
