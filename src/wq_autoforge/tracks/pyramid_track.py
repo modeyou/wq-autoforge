@@ -415,7 +415,7 @@ class PyramidTrackRunner(RegularTrackRunner):
                 "repair_candidate",
                 "Return 10-12 variants: the first 5 must perform single-axis targeted repairs from "
                 "top_performers/failures, including redundant-operator pruning and same-dataset high-coverage auxiliary "
-                "field replacement; the last 5 must attempt bold structural transitions or target_new_operators. "
+                "field replacement; all remaining variants must attempt bold structural transitions or target_new_operators. "
                 "Use recent_errors and the repair_playbook to lift Fitness / 2Y Sharpe / margin / riskNeutralized "
                 "and lower ProdCorr.",
                 return_diagnosis=True, round=rnd, top_performers=_scorecard(results, limit=3),

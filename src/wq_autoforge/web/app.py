@@ -1,19 +1,38 @@
 """Offline local dashboard; remote BRAIN reads require an explicit refresh."""
 
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from pydantic import ValidationError
+from pydantic import Field, FiniteFloat, ValidationError
 
 from ..brain.client import BrainError, CaptchaRequiredError
 from ..config import Config, RefillBackend
+from ..ops import candidate_pool
+from ..ops.season_inventory import refresh_baseline
 from ..ops.control import (CandidateStatusChange, ControlService, PlanPatch, SeedInput, SeedStatusChange, StatusChange)
 
 _HOST = "127.0.0.1"
+
+
+class PoolQuery(Config):
+    view: str = "all"
+    text: str = Field("", max_length=500)
+    filters: dict[str, str] = {}
+    ranges: dict[str, tuple[FiniteFloat | None, FiniteFloat | None]] = {}
+    start: date | None = None
+    end: date | None = None
+    page: int = Field(1, ge=1)
+    sort: str = "created_at"
+    desc: bool = True
+
+
+class Basket(Config):
+    ids: list[str] = Field(min_length=1, max_length=100)
 
 
 class GeniusRefresh(Config):
@@ -78,6 +97,10 @@ def create_app(root_dir=Path("."), *, service=None):
     def index():
         return FileResponse(Path(__file__).parent / "static/index.html", media_type="text/html")
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon():
+        return Response(status_code=204)
+
     @app.get("/api/overview")
     def overview():
         return svc.overview()
@@ -118,6 +141,26 @@ def create_app(root_dir=Path("."), *, service=None):
     @app.get("/api/candidates")
     def candidates(track: str | None = None, status: str | None = None, limit: int = Query(200, ge=1, le=500)):
         return db.list_candidates(track, status, limit)
+
+    @app.get("/pool.js", include_in_schema=False)
+    def pool_script():
+        return FileResponse(Path(__file__).parent / "static/pool.js", media_type="text/javascript")
+
+    @app.post("/api/pool/search")
+    def search_pool(query: PoolQuery):
+        return candidate_pool.search(svc, query)
+
+    @app.get("/api/pool/detail/{alpha_id}")
+    def pool_detail(alpha_id: str, history: bool = False):
+        return candidate_pool.detail(svc, alpha_id, history)
+
+    @app.post("/api/pool/basket")
+    def project_basket(request: Basket):
+        return candidate_pool.basket(svc, request.ids)
+
+    @app.post("/api/pool/refresh")
+    def sync_inventory():
+        return refresh_baseline(svc)
 
     @app.post("/api/candidates/{alpha_id}/status")
     def candidate_status(alpha_id: str, change: CandidateStatusChange):

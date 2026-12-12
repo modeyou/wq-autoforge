@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 REPAIR_PLAYBOOK: dict[str, str] = {
+    "RN_MISSING": (
+        "Risk-neutralized evidence is missing, not a measured failure. Preserve the signal and flag "
+        "the missing metrics for verification under an eligible setting; do not infer style exposure."
+    ),
     "PROD_CORRELATION": (
         "Lower ProdCorr: orthogonalize via ts_regression(main, log(aux_or_size), 126..252, rettype=0), "
         "switch to bucket(rank(aux), range='0,1,0.2') grouping, or apply ts_quantile/signed_power nonlinear transforms."
@@ -51,6 +55,7 @@ REPAIR_PLAYBOOK: dict[str, str] = {
 }
 
 _KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("RN_MISSING", ("rn_missing", "risk-neutralized evidence missing", "risk-neutralized sharpe is missing")),
     ("PROD_CORRELATION", ("prod_corr", "prodcorr", "prod_correlation")),
     ("SELF_CORRELATION", ("self_corr", "selfcorr", "self_correlation", "mutual_corr")),
     ("LOW_FITNESS", ("low_fitness", "fitness")),
@@ -76,6 +81,8 @@ def failure_recipes(failures: list[dict], *, max_recipes: int = 3) -> list[str]:
                 targets[label] = REPAIR_PLAYBOOK[label]
             elif label and label.startswith(("LOW_ROBUST_UNIVERSE", "LOW_ASI_JPN", "LOW_GLB_")):
                 targets["LOW_SUB_UNIVERSE_SHARPE"] = REPAIR_PLAYBOOK["LOW_SUB_UNIVERSE_SHARPE"]
+    if not targets:
+        return ["Insufficient diagnostic evidence: keep the prototype as control and isolate one change."][:max_recipes]
     return list(targets.values())[:max_recipes]
 
 

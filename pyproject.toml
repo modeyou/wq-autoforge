@@ -17,7 +17,7 @@ test = ["pytest"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-wq_autoforge = ["web/static/*.html"]
+wq_autoforge = ["web/static/*.html", "web/static/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

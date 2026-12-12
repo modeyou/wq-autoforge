@@ -29,6 +29,8 @@ def test_web_overview_status_and_plan(web):
     page = client.get("/")
     assert page.status_code == 200 and "Autoforge 指挥台" in page.text
     assert "MultiSim 槽位" in page.text and "activity-list" in page.text
+    assert client.get("/pool.js").headers["content-type"].startswith("text/javascript")
+    assert client.get("/favicon.ico").status_code == 204
     assert 'name="max_daily_refills" min="1" max="24"' not in page.text
     assert 'name="target_seeds_per_refill" min="2" max="30"' not in page.text
     for key in ("overview", "seeds", "candidates", "runs", "events", "genius", "reports"):

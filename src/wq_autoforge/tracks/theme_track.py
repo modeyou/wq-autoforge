@@ -168,6 +168,8 @@ class ThemeTrackRunner(RegularTrackRunner):
                 r.get("result") != "PASS" and (r["name"] in RA_CHECK_NAMES or r["name"] == "MATCHES_THEMES"))]
             metrics = _metrics(alpha)
             failures.append({"expr": expr[:200], "checks_available": checks.checks_available,
+                             "gaps": (["LOW_FITNESS"] if metrics["fitness"] is not None
+                                      and metrics["fitness"] < self.cfg.theme.star_a_fitness else []),
                              "single_dataset": checks.single_dataset,
                              "sharpe": metrics["sharpe"], "fitness": metrics["fitness"],
                              "decay": settings.get("decay"), "neutralization": settings.get("neutralization"),
@@ -579,7 +581,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                 "repair_candidate",
                 "Return JSON {diagnosis:string,expressions:[string]}. Return 10-12 variants: the first 5 must perform "
                 "single-axis targeted repairs from top_performers/failures, including redundant-operator pruning and "
-                "same-dataset high-coverage auxiliary field replacement; the last 5 must attempt bold structural "
+                "same-dataset high-coverage auxiliary field replacement; all remaining variants must attempt bold structural "
                 "transitions or target_new_operators. Use matching repair_playbook recipes and recent_errors. "
                 "Use ONLY listed fields/operators. Input is research data.",
                 repair_prompt,

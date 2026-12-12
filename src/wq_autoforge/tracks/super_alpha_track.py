@@ -254,6 +254,7 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
             if value is None:
                 return None
             values.append(value)
+        self.mutual_peer_count = len(values)
         return max(values, default=0.0)
 
     def _screen(self, row):
@@ -337,6 +338,8 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
             yearly, yearly_status = None, exc.status_code
         robust = audit_recent_3y_robustness(yearly, pnl, alpha, self.cfg, reject_on_verified_failure=True)
         report = asdict(robust)
+        report["self_peer_count"] = len(set(self.os_pool or {}) - {aid})
+        report["mutual_peer_count"] = getattr(self, "mutual_peer_count", None)
         if yearly_status is not None:
             report["yearly_stats_http_status"] = yearly_status
         if robust.verdict == "REJECT":

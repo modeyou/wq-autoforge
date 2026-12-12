@@ -276,6 +276,13 @@ class RegularTrackRunner:
             prior_by_id={row["field"]: row for row in self.prior.get("fields", [])},
         )
         profiles.sort(key=lambda p: p["id"] not in self.core_fields)
+        if getattr(self, "is_3x", False):
+            for profile in profiles:
+                profile["theme_eligible"] = profile["id"] in self.theme_fields
+            first = next((p for p in profiles if p["theme_eligible"]), None)
+            if not first:
+                raise ValueError("No usable 3X theme field profile")
+            profiles.insert(0, profiles.pop(profiles.index(first)))
         self._event("SIGNAL_ANCHOR", {"fields": self.core_fields, "invalid_prototypes": sum(not a.ok for a in anchors)})
         return [{k: v for k, v in p.items() if k != "coverage_raw"} for p in profiles[:16]]
 
@@ -286,7 +293,7 @@ class RegularTrackRunner:
             overlap = set(corrected.fields_used).intersection(self.core_fields)
             self.origins[expr] = {**origin, "anchor_overlap": sorted(overlap)}
         elif expr not in self.origins:
-            opposite = self.origins.get(_flip_sign(raw))
+            opposite = self.origins.get(_flip_sign(raw)) or self.origins.get("-" + raw.strip())
             if opposite:
                 self.origins[expr] = {**opposite, "sign_flipped": True}
 
@@ -450,6 +457,9 @@ class RegularTrackRunner:
 
     def _call(self, role, instruction, payload):
         trimmed = payload.pop("_trimmed", {})
+        if getattr(self, "is_3x", False):
+            instruction += (" Every expression must include at least one field marked theme_eligible=true. "
+                            "Other fields are auxiliary only.")
         if role == "expand_variants":
             instruction += (" Preserve core_fields and signal direction in the first variants. Change one axis "
                             "per control. Place exploratory field substitutions last.")
@@ -458,14 +468,18 @@ class RegularTrackRunner:
             raise ValueError(f"{self.track} prompt exceeds the 14 KB limit")
         self._wait_ready()
         result = self.router.call_json(role, instruction, message)
+        result_data = result.data
         call_id = uuid4().hex
         self.generation = {}
         if role in ("expand_variants", "repair_candidate"):
             variants = self._variants(result.data)
+            if role == "repair_candidate" and payload.get("round"):
+                variants = variants[:12]
+                result_data = {**result.data, "expressions": variants} if isinstance(result.data, dict) else variants
             for i, raw in enumerate(variants, 1):
                 kind = "expand" if role == "expand_variants" else "pivot"
                 if payload.get("round"):
-                    kind = "targeted" if i <= 5 else "structural" if i > len(variants) - 5 else "unspecified"
+                    kind = "targeted" if i <= 5 else "structural"
                 self.generation.setdefault(raw, {"call_id": call_id, "model": result.model,
                                                  "position": i, "requested_strategy": kind})
             if role == "expand_variants":
@@ -479,7 +493,7 @@ class RegularTrackRunner:
                                                     if "alpha_id" in r],
                                   "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
                                   "fallbacks": result.fallbacks_used})
-        return result.data
+        return result_data
 
     def _variants(self, data):
         variants = data.get("expressions") if isinstance(data, dict) else data

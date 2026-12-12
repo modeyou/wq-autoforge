@@ -9,6 +9,21 @@
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif}main,header>div{width:min(1320px,100%);margin:auto;padding:0 28px}header{border-bottom:1px solid var(--line);background:#191e24}header>div,.row,.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.brand{display:flex;align-items:center;gap:14px;padding:19px 0;margin-right:auto}.mark{width:34px;height:34px;display:grid;place-items:center;border:1px solid #4f8c87;border-radius:5px;color:var(--cyan);font:700 16px ui-monospace,monospace}h1,h2,h3,p{margin:0}h1{font-size:19px}h2{font-size:21px}h3{font-size:15px}.muted,small{color:var(--muted)}.mono,code{font-family:ui-monospace,Consolas,monospace}.pill{display:inline-block;border:1px solid var(--line);border-radius:4px;padding:2px 8px;font-size:12px;font-weight:700;white-space:nowrap}.ok{color:var(--green);background:#20342a}.warn{color:var(--amber);background:#372e21}.bad{color:var(--red);background:#3b252b}.info{color:var(--blue);background:#253449}nav{display:flex;gap:20px;border-bottom:1px solid var(--line);overflow:auto}button,input,select,textarea{font:inherit;color:inherit;border:1px solid var(--line);border-radius:5px;background:var(--panel);padding:7px 10px}button{cursor:pointer;min-height:35px}button:hover{border-color:var(--cyan)}button:disabled{opacity:.5;cursor:wait}.primary{background:#20403f;border-color:#4f8c87;color:#d2fff7}.danger{color:var(--red)}:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}nav button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;white-space:nowrap;color:var(--muted);padding:14px 0}nav button[aria-selected=true]{border-color:var(--cyan);color:var(--text)}.section{padding:22px 0;border-bottom:1px solid var(--line)}.section-title{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px}.metrics{display:grid;grid-template-columns:minmax(240px,1.4fr) repeat(3,minmax(175px,1fr));gap:18px}.metric{min-width:0}.value{font-size:23px;font-weight:650;line-height:1.35;overflow-wrap:anywhere}.meta{margin-top:6px;color:var(--muted);overflow-wrap:anywhere}.activity-list{margin-top:8px;max-height:132px;overflow:auto;border-top:1px solid var(--line);padding-top:6px}.activity-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;padding:5px 0;border-bottom:1px dotted #2e3742;font-size:12px}.activity-row:last-child{border-bottom:0}.activity-row .scope{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.activity-row .phase{color:var(--cyan);white-space:nowrap}.activity-row .tech{color:var(--muted);white-space:nowrap}.activity-list .empty{padding:7px 0}progress{display:block;width:100%;height:9px;margin:9px 0;accent-color:var(--cyan)}.fields{display:flex;gap:12px;align-items:end;flex-wrap:wrap}label{display:grid;gap:4px;color:var(--muted);font-size:13px}input,textarea,select{width:100%;min-width:0}.compact input{width:105px}.wide{min-width:min(100%,285px);flex:1}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:5px}table{border-collapse:collapse;width:100%;text-align:left}th,td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{background:var(--panel);color:var(--muted);font-weight:600;white-space:nowrap}td{overflow-wrap:anywhere}tbody tr:last-child td{border-bottom:0}td.expr{min-width:190px;max-width:340px}.events{max-height:310px;overflow:auto}.events td:first-child{white-space:nowrap}.empty{color:var(--muted);padding:16px}dialog{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:7px;width:min(630px,calc(100% - 24px));padding:20px}dialog::backdrop{background:#000a}.form-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.span{grid-column:1/-1}textarea{resize:vertical;min-height:65px}pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 0;font:13px/1.55 ui-monospace,monospace}.genius h3{margin:12px 0 6px}.rankbar{width:clamp(80px,14vw,180px);height:7px;background:var(--line);margin-top:4px;border-radius:3px;overflow:hidden}.rankbar i{display:block;height:100%;background:var(--amber)}#message{min-height:35px;padding-top:8px;color:var(--cyan)}#message.error{color:var(--red)}[hidden]{display:none!important}
 @media(max-width:1100px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.metrics .metric:first-child{grid-column:1/-1}}
 @media(max-width:720px){main,header>div{padding:0 14px}.metrics{grid-template-columns:1fr 1fr;gap:14px}.metric:first-child{grid-column:1/-1}.section{padding:16px 0}nav{gap:14px}.form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.value{font-size:20px}.actions{gap:6px}.activity-row{grid-template-columns:minmax(0,1fr) auto}.activity-row .tech{grid-column:1/-1;white-space:normal}}
+#pool-views,.pool-line{margin:12px 0}#pool-views button{font-size:13px}
+#pool-form details{margin:12px 0}summary{cursor:pointer;color:var(--cyan)}
+.pool-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px;margin:10px 0}
+.pool-range{display:flex;gap:4px}#candidate-table td{white-space:nowrap;font-variant-numeric:tabular-nums}
+#candidate-table th button{padding:0;border:none;color:inherit;min-height:25px}
+#candidate-table input{width:16px;height:16px;accent-color:var(--cyan)}
+#candidate-table td:nth-child(2){position:sticky;left:0;background:var(--bg)}
+#pool-detail{width:min(780px,100%);height:100%;max-height:100%;margin:0 0 0 auto;overflow-wrap:anywhere}
+#pool-detail h3,#projection h3{margin:16px 0 6px;color:var(--cyan)}
+#pool-detail .section-title{position:sticky;top:-20px;padding:12px 0;background:var(--bg)}
+#pool-detail .table-wrap{max-height:390px}#pool-detail td:first-child{min-width:125px}
+#pool-detail td code{display:block;min-width:210px;white-space:pre-wrap}
+#pool-form label{max-width:100%}#pool-form .wide{min-width:min(230px,100%)}
+#projection{margin:10px 0;overflow-wrap:anywhere}#pool-baseline{flex:1;min-width:170px}
+#pool-bar{border-top:1px solid var(--line);padding-top:12px}
 </style>
 </head>
 <body>
@@ -74,7 +89,21 @@
 <div id="seed-table" class="table-wrap"></div></div>
 </section>
 <section id="candidates" role="tabpanel" aria-labelledby="tab-candidates" hidden>
-<div class="section"><div class="section-title"><h2>精选候选池</h2><div class="actions"><div class="actions" role="group" aria-label="候选赛道" data-track-group="candidates"></div><label>状态<select id="candidate-filter"><option value="">全部</option><option value="READY">READY</option><option value="SUBMITTED">SUBMITTED</option><option value="DISCARDED">DISCARDED</option></select></label></div></div><div id="candidate-table" class="table-wrap"></div></div>
+<div class="section">
+<div class="section-title"><h2>精选候选池</h2><div class="actions"><span id="pool-baseline" class="muted"></span><button id="pool-sync">同步当季明细与榜单</button></div></div>
+<div class="actions" id="pool-views"></div>
+<form id="pool-form">
+<div id="pool-fields" class="fields"><label class="wide">搜索<input name="text" type="search" placeholder="Alpha ID、表达式、字段、算子" maxlength="500"></label></div>
+<details><summary>高级筛选</summary><div class="pool-grid" id="pool-advanced"><label>起始日期 UTC<input name="start" type="date"></label><label>结束日期 UTC<input name="end" type="date"></label></div></details>
+<div class="fields pool-line"><button class="primary">应用筛选</button><button type="button" id="pool-reset">重置</button><label>保存的筛选<select id="pool-saved"></select></label><button type="button" id="pool-save">保存方案</button><button type="button" id="pool-delete">删除方案</button>
+<label>排序<select id="pool-sort"></select></label><button type="button" id="pool-dir">降序 ↓</button></div>
+</form>
+<div id="pool-bar" class="actions"><strong>模拟提交篮子</strong><span id="pool-picked" class="actions"></span><button id="pool-preview" class="primary">试算六维与排名</button><button id="pool-clear">清空</button></div>
+<div id="projection" aria-live="polite"></div>
+<div class="section-title"><span id="pool-count" class="muted"></span><div id="pool-pages" class="actions"></div></div>
+<div id="candidate-table" class="table-wrap"></div>
+</div>
+<dialog id="pool-detail" aria-labelledby="detail-id"><div class="section-title"><h2 id="detail-id"></h2><button id="detail-close">关闭</button></div><div id="detail-body"></div></dialog>
 </section>
 <section id="diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
 <div class="section"><div class="section-title"><h2>金字塔缺口</h2><button id="fetch-pyramids">拉取金字塔缺口</button></div><div id="pyramid-targets"></div></div>
@@ -273,24 +302,6 @@ function seeds(rows) {
     return [r.priority,[trackNames[r.track]||r.track,r.region,r.universe,r.dataset_id||'POOL'].join(' / '),r.pyramid_key||'—',r.hypothesis,sPill,change];
   }), '当前没有研究种子');
 }
-function candidates(rows) {
-  table('candidate-table',['等级 / Alpha','范围','金字塔键','表达式','Sharpe / Fit','换手 / 收益','回撤 / Margin','3Y CV','Self / Prod','MutualCorr','状态 / 操作'],rows.map(r=>{
-    const mx=r.metrics_json, rb=r.robustness_json, id=encodeURIComponent(r.alpha_id);
-    const ops=el('div',null,'actions');
-    const [cLabel,cCls]=candStatusMeta[r.status]||[r.status,'info'];
-    ops.append(badge(cLabel+' '+r.status,cCls));
-    if(r.status!=='SUBMITTED')ops.append(action('标记已提交',async()=>{
-      if(confirm('确认该 Alpha 已由人工在 BRAIN 提交？')) {await api('candidates/'+id+'/status',{status:'SUBMITTED'}); await load();}
-    }));
-    if(r.status!=='DISCARDED')ops.append(action('丢弃',async()=>{await api('candidates/'+id+'/status',{status:'DISCARDED'});await load();},'danger'));
-    if(r.track!=='super_alpha'&&r.status==='READY')ops.append(action('🔧 精修冲 S/A',async()=>{await api('candidates/'+id+'/polish',{});await load();message('已加入精修队列：'+r.alpha_id);},'primary','跳过初筛直接 FULL 多轮诊断精修'));
-    const expr=el('div',null,'expr');expr.style.minWidth='190px';expr.append(el('code',r.expression),el('br'),action('⧉ 复制',async()=>{await navigator.clipboard.writeText(r.expression);message('已复制表达式');},'','复制完整表达式'));
-    const tier=el('div');tier.append(badge(r.tier,r.tier==='B'?'warn':r.tier==='A'?'info':'ok'),el('br'),el('code',r.alpha_id),el('br'),el('small',r.props_tagged?'已标记':'未标记'));
-    const corr=fmt(r.self_corr,3)+' / '+fmt(r.prod_corr,3);
-    const gaps=(rb&&Array.isArray(rb.shortfalls)&&rb.shortfalls.length)?(' · 缺口: '+rb.shortfalls.slice(0,2).join('; ')):'';
-    return [tier,[r.track,r.region,r.universe,r.dataset_id].join(' / '),r.pyramid_key||'—',expr,fmt(mx.sharpe)+' / '+fmt(mx.fitness),pct(mx.turnover)+' / '+pct(mx.returns),pct(mx.drawdown)+' / '+fmt(typeof mx.margin==='number'?mx.margin*10000:null)+' bp',fmt(rb.recent_3y_cv,3)+' '+r.robustness_verdict+gaps,corr,fmt(r.mutual_corr,3),ops];
-  }),'当前没有符合筛选条件的候选');
-}
 function genius(data) {
   const host=$('genius');host.replaceChildren(el('p',data.season+' · '+data.disclaimer,'meta'));
   if(data.status!=='ok'){host.append(el('p',data.status==='cache_missing'?'尚无排名缓存。':'排名中没有本账号的数据。','empty'));return;}
@@ -318,14 +329,12 @@ async function report() {
 async function load(includeDiagnostics=true) {
   if(current==='overview'){
     const [o,e]=await Promise.all([api('overview'),api('events?limit=80')]);overview(o);events(e);
-  } else if(current==='seeds' || current==='candidates'){
-    const view=current, track=trackFilters[view], status=view==='candidates'?$('candidate-filter').value:'';
-    const query=new URLSearchParams();
-    if(track)query.set('track',track);
-    if(status)query.set('status',status);
-    const rows=await api(view+'?'+query);
-    if(current===view && trackFilters[view]===track && (view==='seeds'||$('candidate-filter').value===status))
-      (view==='seeds'?seeds:candidates)(rows);
+  } else if(current==='candidates'){
+    await pool.load();
+  } else if(current==='seeds'){
+    const track=trackFilters.seeds;
+    const rows=await api('seeds?'+new URLSearchParams(track?{track}:{}));
+    if(current==='seeds' && trackFilters.seeds===track)seeds(rows);
   }
   else if(includeDiagnostics) {const [rank]=await Promise.all([api('genius?what_if='+encodeURIComponent(whatIf)),reports()]);genius(rank);}
 }
@@ -376,7 +385,6 @@ $('seed-form').addEventListener('submit',e=>{e.preventDefault();perform(e.submit
     await api('seeds',body);e.target.reset();$('seed-dialog').close();await load();message('种子已添加');
   }catch(err){$('seed-message').textContent=err.message;}
 });});
-$('candidate-filter').onchange=()=>load().catch(e=>message(e.message,true));
 for(const group of document.querySelectorAll('[data-track-group]')){
   const view=group.dataset.trackGroup;
   for(const [track,label] of [['','全部'],['theme','Theme'],['pyramid','Pyramid'],['super_alpha','SuperAlpha']]){
@@ -423,10 +431,11 @@ $('what-if').addEventListener('submit',e=>{e.preventDefault();perform(e.submitte
 $('what-if').addEventListener('reset',()=>{whatIf='';api('genius').then(genius).catch(e=>message(e.message,true));});
 $('refresh-genius').onclick=()=>perform($('refresh-genius'),async()=>{message('正在刷新排名…');await api('genius/refresh',{});await load();message('排名已刷新');});
 async function tick(){
-  if(loading || current==='diagnostics' || $('seed-dialog').open)return;
+  if(loading || current==='diagnostics' || current==='candidates' || $('seed-dialog').open)return;
   loading=true;try{await load(false);}catch(e){message(e.message,true);}finally{loading=false;}
 }
 tick();setInterval(tick,5000);
 </script>
+<script src="/pool.js"></script>
 </body>
 </html>

@@ -52,7 +52,7 @@ class ValidationResult:
         return len(self.datasets_used)
 
 
-def _parse_expression(text: str) -> ast.Expression:
+def _parse_expression(text: str, *, program=False):
     if not isinstance(text, str) or not text.strip():
         raise ValueError("expression must be non-empty")
     tokens = list(tokenize.generate_tokens(io.StringIO(text.strip()).readline))
@@ -71,7 +71,7 @@ def _parse_expression(text: str) -> ast.Expression:
                     tokens[i] = item._replace(string=_KEYWORD_PREFIX + item.string)
         if item.type != tokenize.NL:
             previous = item
-    return ast.parse(tokenize.untokenize(tokens), mode="eval")
+    return ast.parse(tokenize.untokenize(tokens), mode="exec" if program else "eval")
 
 
 def _operator_name(node: ast.Name) -> str:
@@ -207,7 +207,7 @@ class _ExpressionChecker(ast.NodeTransformer):
         raise ValueError(f"forbidden expression construct: {type(node).__name__}")
 
 
-def _field_info(node: ast.AST, meta: dict[str, dict], catalog: OperatorCatalog | None = None) -> tuple[list[str], list[str], list[str]]:
+def _field_info(node: ast.AST, meta: dict[str, dict] | None, catalog: OperatorCatalog | None = None) -> tuple[list[str], list[str], list[str]]:
     fields: set[str] = set()
     datasets: set[str] = set()
     errors: list[str] = []
@@ -216,7 +216,10 @@ def _field_info(node: ast.AST, meta: dict[str, dict], catalog: OperatorCatalog |
              group: bool = False, enum: bool = False) -> None:
         if isinstance(item, ast.Name):
             name = item.id
-            if name in {"true", "false"} or group and name in _GROUP_FIELDS or enum and name not in meta:
+            if name in {"true", "false"} or group and name in _GROUP_FIELDS or enum and name not in (meta or {}):
+                return
+            if meta is None:
+                fields.add(name)
                 return
             row = meta.get(name)
             if not isinstance(row, dict):
@@ -295,3 +298,27 @@ def validate_fields(expr: str, field_meta: dict[str, dict]) -> ValidationResult:
 def inspect_expression(expr: str) -> ValidationResult:
     """Extract written operators, including infix forms, without a catalog."""
     return _validate(expr, _ExpressionChecker(None), None)
+
+
+def expression_inventory(expr: str) -> ValidationResult:
+    """Local estimate for submitted FastExpr programs, excluding assignment targets."""
+    checker = _ExpressionChecker(None)
+    fields, locals_used = set(), set()
+    try:
+        statements = _parse_expression(expr, program=True).body
+        if not statements or not isinstance(statements[-1], ast.Expr):
+            raise ValueError("missing result expression")
+        for stmt in statements:
+            if not isinstance(stmt, ast.Expr) and not (
+                isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+            ):
+                raise ValueError("unsupported statement")
+            node = checker.visit(stmt.value)
+            names, _, _ = _field_info(node, None)
+            fields.update(set(names) - locals_used)
+            if isinstance(stmt, ast.Assign):
+                locals_used.add(stmt.targets[0].id)
+    except (ValueError, SyntaxError, tokenize.TokenError, RecursionError) as exc:
+        return ValidationResult(False, errors=[str(exc)])
+    return ValidationResult(True, operators_used=sorted(set(checker.operators)),
+                            fields_used=sorted(fields), operator_count=len(checker.operators))

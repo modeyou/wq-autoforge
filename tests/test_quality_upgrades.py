@@ -299,10 +299,12 @@ def test_unknown_anchor_outranks_unrelated_fields(tmp_path, setup):
 
 
 def test_recipe_uses_actual_gaps_not_keys():
-    from wq_autoforge.gates.repair_playbook import REPAIR_PLAYBOOK, failure_recipes
+    from wq_autoforge.gates.repair_playbook import REPAIR_PLAYBOOK, failure_recipes, select_repair_recipes
     failures = [{"fitness": 2, "turnover": .15, "2Y_Sharpe": 2, "failed_RA": ["CONCENTRATED_WEIGHT"],
                  "gaps": {"RN_MISSING": "missing"}}]
-    assert failure_recipes(failures) == [REPAIR_PLAYBOOK["CONCENTRATED_WEIGHT"]]
+    assert failure_recipes(failures) == [REPAIR_PLAYBOOK["RN_MISSING"], REPAIR_PLAYBOOK["CONCENTRATED_WEIGHT"]]
+    assert REPAIR_PLAYBOOK["LOW_SHARPE"] not in failure_recipes([{"checks": []}])
+    assert select_repair_recipes("risk-neutralized evidence missing") == [REPAIR_PLAYBOOK["RN_MISSING"]]
 
 
 @pytest.mark.parametrize("track", ["theme", "pyramid"])
