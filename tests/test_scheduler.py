@@ -48,6 +48,22 @@ def test_snapshot_honors_plan_cap_reserve_and_active_focus():
         "automatic_total_limit"] == 0
 
 
+def test_worker_platform_stop_expires_on_ny_rollover(root, monkeypatch):
+    from datetime import timedelta
+    start = ny_now()
+    brain = Mock()
+    worker = AutoforgeWorker(root, brain_factory=brain, notifier_factory=lambda _: None)
+    worker.store.set_runtime_kv("budget_exhausted_marker", [start.date().isoformat(), "platform"])
+    monkeypatch.setattr("wq_autoforge.engine.worker.ny_now", lambda: start)
+    worker.refiller.maybe_refill = Mock()
+    assert worker.run_once()["status"] == "BUDGET_EXHAUSTED"
+    worker.refiller.maybe_refill.assert_not_called()
+    monkeypatch.setattr("wq_autoforge.engine.worker.ny_now", lambda: start + timedelta(days=1))
+    assert worker.run_once()["status"] == "IDLE"
+    worker.refiller.maybe_refill.assert_called_once()
+    brain.assert_not_called()
+
+
 def test_atomic_track_and_global_caps_and_ny_reset(tmp_path):
     store = AutoforgeStore(tmp_path / "test.sqlite")
     day = "2026-12-10"

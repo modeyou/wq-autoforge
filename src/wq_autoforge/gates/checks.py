@@ -43,6 +43,41 @@ class ParsedChecks:
     checks_available: bool
     hard_fail_ra_count: int = 0
     warning_ra_items: list[dict[str, Any]] = field(default_factory=list)
+    unmatched_themes: list[dict[str, Any]] = field(default_factory=list)
+    atom_status: str = "UNKNOWN"
+    regular_status: str = "UNKNOWN"
+    powerpool_status: str = "UNKNOWN"
+    ra_pending: bool = False
+    ra_available: bool = False
+
+    @property
+    def matched_themes(self):
+        return self.themes
+
+    @property
+    def pure_ppa(self):
+        return self.powerpool_status == "PASS" and self.regular_status == self.atom_status == "FAIL"
+
+    def qualification(self, alpha, theme_id=None, *, default_type="REGULAR"):
+        multipliers = [_number(t.get("multiplier")) for t in self.themes
+                       if not theme_id or t.get("id") == theme_id]
+        return dict(alpha_type=alpha.get("type", default_type), atom_status=self.atom_status,
+                    regular_status=self.regular_status, powerpool_status=self.powerpool_status,
+                    theme_multiplier=max((m for m in multipliers if m is not None), default=None))
+
+
+def check_evidence(alpha_id, rows):
+    return [dict(alpha_id=alpha_id, check_name=r["name"], result=r.get("result") or "MISSING",
+                 limit_val=_number(r.get("limit")), actual_val=_number(r.get("value")),
+                 raw_json=r if r["name"] == "MATCHES_THEMES" else None) for r in rows]
+
+
+def _status(rows, names):
+    states = {r.get("result") for r in rows if r["name"] in names}
+    for state in ("FAIL", "PENDING"):
+        if state in states:
+            return state
+    return "PASS" if states == {"PASS"} else "UNKNOWN"
 
 
 def _number(value: Any) -> float | None:
@@ -63,6 +98,7 @@ def parse_alpha_checks(alpha_details: dict[str, Any]) -> ParsedChecks:
     warning_ra_items = []
     warning_traps = []
     theme_matches = []
+    unmatched = []
     confirmed_match = False
     two_year_sharpes = []
     for row in checks or []:
@@ -89,17 +125,32 @@ def parse_alpha_checks(alpha_details: dict[str, Any]) -> ParsedChecks:
             themes = row.get("themes") or []
             if not isinstance(themes, list) or any(not isinstance(theme, dict) for theme in themes):
                 raise ValueError("MATCHES_THEMES.themes must be a list of theme objects")
-            theme_matches.extend(themes)
-            confirmed_match |= state == "PASS" or bool(themes)
+            if state == "PASS":
+                theme_matches.extend(themes)
+                confirmed_match = True
+            else:
+                unmatched.extend(themes)
 
     classifications = alpha_details.get("classifications") or []
-    single_dataset = any(
-        isinstance(value, str)
-        and re.sub(r"[^A-Z0-9]", "", value.rsplit(":", 1)[-1].upper()) == "SINGLEDATASET"
+    labels = {
+        re.sub(r"[^A-Z0-9]", "", value.rsplit(":", 1)[-1].upper())
         for classification in classifications
         for value in ((classification.get("id"), classification.get("name"))
                       if isinstance(classification, dict) else (classification,))
-    )
+        if isinstance(value, str)
+    }
+    single_dataset = bool(labels & {"ATOM", "SINGLEDATASET"})
+    atom = _status(checks or [], {"ATOM", "ATOM_SUBMISSION"})
+    if labels & {"MULTIDATASET", "MULTIPLEDATASETS", "MULTIDATASETS"}:
+        atom = "FAIL"
+    elif single_dataset and atom == "UNKNOWN":
+        atom = "PASS"
+    powerpool = _status(checks or [], {"POWER_POOL_CORRELATION", "POWER_POOL_SUBMISSION"})
+    if ppa_count and powerpool != "PENDING":
+        powerpool = "FAIL"
+    elif powerpool == "PASS" and any(r["name"] in PPA_CHECK_NAMES and r.get("result") == "PENDING"
+                                     for r in checks or []):
+        powerpool = "PENDING"
     operators = (alpha_details.get("regular") or {}).get("operatorCount")
     risk_neutralized = is_metrics.get("riskNeutralized")
     return ParsedChecks(
@@ -109,8 +160,60 @@ def parse_alpha_checks(alpha_details: dict[str, Any]) -> ParsedChecks:
         two_year_sharpe=min(two_year_sharpes) if two_year_sharpes else None,
         risk_neutralized=risk_neutralized if isinstance(risk_neutralized, dict) else None,
         themes=theme_matches, checks_available=bool(checks),
+        unmatched_themes=unmatched, atom_status=atom if atom != "PENDING" else "UNKNOWN",
+        regular_status=_status(checks or [], {"REGULAR_SUBMISSION"}), powerpool_status=powerpool,
+        ra_available=any(r["name"] in RA_CHECK_NAMES for r in checks or []),
+        ra_pending=any(r["name"] in RA_CHECK_NAMES and r.get("result") == "PENDING" for r in checks or []),
         hard_fail_ra_count=hard_fail_ra, warning_ra_items=warning_ra_items,
     )
+
+
+def max_reachable_fitness(sharpe, returns) -> float | None:
+    if _number(sharpe) is None or _number(returns) is None:
+        return None
+    return abs(sharpe) * math.sqrt(abs(returns) / 0.125)
+
+
+def signal_anomalies(metrics: dict, two_year_sharpe, *, quick=False) -> list[str]:
+    """Apply the same veto to fresh IS summaries and historical simulation evidence."""
+    reasons = []
+    concentration = {row.get("result") for row in metrics.get("checks") or []
+                     if row.get("name") == "CONCENTRATED_WEIGHT"}
+    if "FAIL" in concentration:
+        reasons.append("CONCENTRATED_WEIGHT")
+    long, short = _number(metrics.get("longCount")), _number(metrics.get("shortCount"))
+    sparse = long is not None and short is not None and long + short < 50
+    if sparse:
+        reasons.append("HOLDINGS_BELOW_50")
+    yearly = metrics.get("yearlyStats") or metrics.get("yearly") or []
+    if isinstance(yearly, dict):
+        yearly = yearly.get("records")
+    if isinstance(yearly, list):
+        years = [row for row in yearly if isinstance(row, dict) and row.get("stage", "IS") == "IS"]
+        recent = sorted(years, key=lambda row: str(row.get("year", "")))[-3:]
+        if recent and all(_number(row.get("longCount")) == _number(row.get("shortCount")) == 0
+                          and _number(row.get("returns")) == 0 for row in recent):
+            reasons.append("RECENT_YEARS_FLAT")
+    turnover = _number(metrics.get("turnover"))
+    if quick:
+        if two_year_sharpe == 0 and turnover is not None and turnover >= 0.90:
+            reasons.append("QUICK_ZERO_2Y_HIGH_TURNOVER")
+    elif two_year_sharpe is not None and two_year_sharpe <= 0:
+        reasons.append("NONPOSITIVE_2Y_SHARPE")
+    if turnover is not None and turnover >= 0.95 and (sparse or concentration & {"FAIL", "WARNING"}):
+        reasons.append("HIGH_TURNOVER_CONCENTRATION")
+    return reasons
+
+
+def signal_evidence(alpha, parsed, *, quick=False):
+    metrics = alpha.get("is") or {}
+    return {
+        "checks_available": parsed.checks_available,
+        "signal_anomalies": signal_anomalies(metrics, parsed.two_year_sharpe, quick=quick),
+        "longCount": _number(metrics.get("longCount")),
+        "shortCount": _number(metrics.get("shortCount")),
+        "max_reachable_fitness": None if quick else max_reachable_fitness(metrics.get("sharpe"), metrics.get("returns")),
+    }
 
 
 def compute_expected_fitness(sharpe: float, returns: float, turnover: float) -> float:
@@ -134,8 +237,12 @@ def _check_bounds(reasons, name, value, *, lo=None, hi=None, strict_lo=False) ->
 
 
 def _check_ra(reasons, checks: ParsedChecks, require_zero: bool) -> None:
-    if require_zero and not checks.checks_available:
+    if require_zero and not checks.ra_available:
         reasons.append("RA checks are missing")
+    if require_zero and checks.ra_pending:
+        reasons.append("RA checks are pending")
+    if checks.atom_status != "PASS" and checks.regular_status != "PASS":
+        reasons.append("Regular or Atom eligibility unconfirmed")
     if require_zero and checks.failed_ra_count:
         reasons.append(f"Failed RA: {checks.failed_ra_count}")
     if checks.warning_traps:
@@ -204,10 +311,6 @@ def evaluate_pyramid_candidate(
     if not isinstance(region, str) or not region:
         reasons.append("Region is missing")
     is_chn = isinstance(region, str) and region.upper() == "CHN"
-    if policy.require_failed_ra_zero and any(
-        row["name"] in RA_CHECK_NAMES and row.get("result") == "PENDING" for row in metrics.get("checks") or []
-    ):
-        reasons.append("RA checks are pending")
     _check_bounds(reasons, "Sharpe", metrics.get("sharpe"),
                   lo=policy.chn_min_sharpe if is_chn else policy.min_sharpe, strict_lo=not is_chn)
     if is_chn:
@@ -217,7 +320,10 @@ def evaluate_pyramid_candidate(
     _check_bounds(reasons, "margin (bp)", _margin_bp(metrics), lo=policy.min_margin_bp, strict_lo=True)
     turnover_lo, turnover_hi = policy.turnover_range
     _check_bounds(reasons, "turnover", metrics.get("turnover"), lo=turnover_lo, hi=turnover_hi)
-    if policy.require_risk_neutralized:
+    warnings = []
+    if policy.require_risk_neutralized and metrics.get("riskNeutralized") is None:
+        warnings.append("RN_UNAVAILABLE")
+    elif policy.require_risk_neutralized:
         risk = parsed.risk_neutralized or {}
         _check_bounds(reasons, "risk-neutralized Sharpe", risk.get("sharpe"), lo=policy.risk_neut_min_sharpe)
         _check_bounds(reasons, "risk-neutralized fitness", risk.get("fitness"), lo=policy.risk_neut_min_fitness)
@@ -254,8 +360,8 @@ def evaluate_pyramid_candidate(
     if reasons:
         return False, "REJECT", reasons
     if fallback and parsed.operator_count > policy.max_operators:
-        return True, "A", ["PPA HTTP 403: extended operator allowance"]
-    return True, "S", []
+        return True, "A", [*warnings, "PPA HTTP 403: extended operator allowance"]
+    return True, "S", warnings
 
 
 def is_platform_submittable_ra(
@@ -265,9 +371,9 @@ def is_platform_submittable_ra(
     metrics = alpha_details.get("is") or {}
     checks = metrics.get("checks") or []
     reasons: list[str] = []
-    if not parsed.checks_available:
+    if not parsed.ra_available:
         reasons.append("RA checks are missing")
-    if parsed.hard_fail_ra_count:
+    if parsed.hard_fail_ra_count and not parsed.pure_ppa:
         reasons.append(f"Hard Failed RA: {parsed.hard_fail_ra_count}")
     if any(row["name"] in RA_CHECK_NAMES and row.get("result") == "PENDING" for row in checks):
         reasons.append("RA checks are pending")
@@ -289,7 +395,7 @@ def evaluate_theme_b_tier(
     matches = any(not _ppa_theme(theme) or policy.ppa_theme_weight > 0 for theme in themes)
     if theme_id is None and not parsed.themes:
         matches = parsed.matches_themes
-    if policy.require_matches_themes and not matches:
+    if policy.require_matches_themes and not matches and not (parsed.pure_ppa and themes):
         reasons.append("No eligible MATCHES_THEMES match")
     _check_bounds(reasons, "ProdCorr", prod_corr, lo=-1, hi=policy.max_prod_corr)
     _check_bounds(reasons, "SelfCorr", self_corr, lo=-1, hi=policy.max_self_corr)
@@ -324,7 +430,7 @@ def evaluate_pyramid_b_tier(
     field_lo, field_hi = policy.field_count_range
     _check_bounds(reasons, "distinct field count", field_count if type(field_count) is int else None,
                   lo=field_lo, hi=field_hi)
-    if policy.require_single_dataset and not parsed.single_dataset:
+    if policy.require_single_dataset and not parsed.single_dataset and not parsed.pure_ppa:
         reasons.append("Single-dataset classification is required")
     if settings.get("maxTrade") != policy.max_trade:
         reasons.append(f"maxTrade must be {policy.max_trade}")
@@ -353,7 +459,7 @@ def pyramid_repair_gaps(metrics, parsed, policy):
     turnover = _number(metrics.get("turnover"))
     if turnover is not None and not lo <= turnover <= hi:
         gaps["LOW_TURNOVER" if turnover < lo else "HIGH_TURNOVER"] = f"turnover={turnover:.2%} outside {lo:.1%}-{hi:.1%}"
-    if policy.require_risk_neutralized:
+    if policy.require_risk_neutralized and metrics.get("riskNeutralized") is not None:
         risk = parsed.risk_neutralized or {}
         targets = {"sharpe": policy.risk_neut_min_sharpe, "fitness": policy.risk_neut_min_fitness,
                    "margin": policy.risk_neut_min_margin_bp / 10000}
@@ -374,7 +480,7 @@ def pyramid_repair_gaps(metrics, parsed, policy):
 
 def near_pass_polish_summary(alpha_details: dict[str, Any], parsed: ParsedChecks, *, policy=None) -> str | None:
     """Return concise polish target gaps when an alpha is 0-hard-FAIL (>=1.50) or 1-2 hard FAIL (>=1.58)."""
-    if not parsed.checks_available:
+    if not parsed.checks_available or signal_anomalies(alpha_details.get("is") or {}, parsed.two_year_sharpe):
         return None
     metrics = alpha_details.get("is") or {}
     sharpe = _number(metrics.get("sharpe"))
@@ -416,8 +522,8 @@ def evaluate_super_alpha_candidate(
     if reasons:
         return False, "REJECT", reasons
     for tier, thresholds in (("36", policy.tier_36), ("35", policy.tier_35)):
-        if (metrics["sharpe"] >= thresholds.min_sharpe and metrics["fitness"] >= thresholds.min_fitness
-                and prod_corr <= thresholds.max_prod_corr):
+        if (metrics["sharpe"] > thresholds.min_sharpe and metrics["fitness"] > thresholds.min_fitness
+                and prod_corr < thresholds.max_prod_corr):
             return True, tier, []
     _check_bounds(reasons, "ProdCorr", prod_corr, lo=-1, hi=policy.tier_a.max_prod_corr)
     _check_bounds(reasons, "MutualCorr", mutual_corr, lo=-1, hi=policy.tier_a.max_mutual_corr)

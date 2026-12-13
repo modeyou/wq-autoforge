@@ -40,7 +40,7 @@
 <div class="section"><div class="section-title"><h2>Worker 运行状态</h2><div class="actions">
 <button data-status="PAUSED">Ⅱ 暂停</button><button class="primary" data-status="RUNNING">▶ 恢复</button><button class="danger" data-status="STOPPED">■ 停止</button>
 </div></div><div class="metrics">
-<div class="metric"><small>纽约日配额</small><div class="value mono" id="quota">—</div><progress id="quota-bar" aria-label="每日配额使用" max="5000" value="0"></progress><div class="meta" id="quota-note"></div></div>
+<div class="metric"><small>纽约日配额</small><div class="value mono" id="quota">—</div><progress id="quota-bar" aria-label="每日配额使用" max="6000" value="0"></progress><div class="meta" id="quota-note"></div></div>
 <div class="metric"><small>MultiSim 并发 / 吞吐</small><div class="value mono" id="sim-capacity">—</div><progress id="slot-bar" aria-label="MultiSim 槽位使用" max="1" value="0"></progress><div class="meta" id="throughput">—</div></div>
 <div class="metric"><small>活跃种子 / 批次</small><div class="value" id="activity">—</div><div class="activity-list" id="activity-list" aria-live="polite"></div><div class="meta mono" id="activity-id"></div><div class="meta" id="waiting-note"></div><div class="actions" id="waiting-actions" style="margin-top:8px"></div><div class="meta" id="shelved-result" style="color:var(--cyan)"></div><div class="meta" id="heartbeat"></div></div>
 <div class="metric"><small>ProdCorr 冷却</small><div class="value mono" id="cooldown">—</div><div class="meta" id="counts"></div></div>
@@ -53,7 +53,7 @@
 <p class="meta" id="diversity"></p>
 <p class="meta" id="replenishment"></p></div>
 <div class="section"><div class="section-title"><h3>执行计划</h3><small class="mono" id="plan-version"></small></div>
-<form id="plan" class="fields compact"><label>每日上限<input required type="number" name="daily_sim_limit" min="1" max="5000"></label>
+<form id="plan" class="fields compact"><label>每日上限<input required type="number" name="daily_sim_limit" min="1" max="6000"></label>
 <label>Theme %<input required type="number" name="theme" min="0" max="100" step="any"></label>
 <label>Pyramid %<input required type="number" name="pyramid" min="0" max="100" step="any"></label>
 <label>Super Alpha %<input required type="number" name="super_alpha" min="0" max="100" step="any"></label>
@@ -182,7 +182,7 @@ function overview(o) {
   runtime=o.status; $('state').textContent=runtime; $('state').className='pill '+(runtime==='RUNNING'?'ok':runtime==='PAUSED_CAPTCHA'?'bad':'warn');
   $('quota').textContent=o.daily_sim_count.toLocaleString()+' / '+o.daily_sim_limit.toLocaleString();
   $('quota-bar').max=o.daily_sim_limit; $('quota-bar').value=o.daily_sim_count;
-  $('quota-note').textContent='NY '+o.ny_date+' · 自动上限 '+o.automatic_total_limit;
+  $('quota-note').textContent='NY '+o.ny_date+' · '+(o.platform_budget_exhausted?'平台日额度已用尽，次日恢复':'自动上限 '+o.automatic_total_limit);
   $('reserve').textContent='Reserve '+o.reserve_sim_buffer.toLocaleString();
   table('track-budget',['赛道','已用','基础配额'],Object.entries(trackNames).map(([t,name])=>
     [name,o.track_sim_counts[t],o.track_base_limits[t]]),'暂无配额');

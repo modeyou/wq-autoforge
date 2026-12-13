@@ -8,14 +8,16 @@ from uuid import uuid4
 
 from ..brain.client import BrainError, BrainHTTPError, CaptchaRequiredError
 from ..brain.pnl_cache import paginated
+from ..db.store import DuplicateSimulation
 from ..engine.scheduler import compute_budget_snapshot
-from ..gates.checks import RA_CHECK_NAMES, evaluate_super_alpha_candidate, parse_alpha_checks
+from ..gates.checks import RA_CHECK_NAMES, check_evidence, evaluate_super_alpha_candidate, parse_alpha_checks
 from ..gates.correlation import compute_local_self_correlation, pnl_to_daily_returns, self_correlation_evidence
 from ..gates.fingerprint import canonical_settings_dict, simulation_fingerprint
 from ..gates.robustness import audit_recent_3y_robustness
 from ..notify.feishu import FeishuError
 from ..ops.genius_rank import number, ny_now
-from ._common import BudgetExhausted, GuardedOSClient, RegularTrackRunner, RunInterrupted, _FAILURE, _live_choices, _metrics
+from ._common import (BudgetExhausted, GuardedOSClient, PlatformBudgetExhausted, RegularTrackRunner,
+                      RunInterrupted, _FAILURE, _live_choices, _metrics)
 
 _SELECTIONS = ("1 - self_correlation", "(1 - self_correlation) * decay",
                "(1 - self_correlation) * short_count", "(1 - self_correlation) / (1 + turnover)")
@@ -158,7 +160,6 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
     def _simulate(self, item):
         self._wait_ready()
         batch_id, fp = uuid4().hex, item.fingerprint
-        day = ny_now().date().isoformat()
         batch = dict(batch_id=batch_id, run_id=self.run_id, phase="SUPER", sim_mode="FULL", status="RESERVED",
                      settings_json=item.settings)
         job = dict(run_id=self.run_id, batch_id=batch_id, fingerprint=fp, expression=item.expression,
@@ -167,10 +168,12 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
         try:
             with self._simulation_slot():
                 self._wait_ready()
+                day = ny_now().date().isoformat()
                 if not self.store.reserve_simulations(
                     day, 1, self.total_budget_limit(), batch=batch, jobs=[job],
                     track=self.track, track_limit=self.track_budget_limit(),
                 ):
+                    self._ensure_platform_quota(day)
                     raise BudgetExhausted()
                 reserved = True
                 self.batches += 1
@@ -178,6 +181,7 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
                 self._activity(batch_id=batch_id, phase="SUPER", location=None)
                 for attempt in range(4):
                     self._wait_ready()
+                    self._ensure_platform_quota(day)
                     uncertain = True
                     try:
                         location = self.brain.submit_single_simulation(
@@ -186,6 +190,8 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
                         break
                     except BrainHTTPError as exc:
                         uncertain = exc.status_code >= 500
+                        if exc.daily_sim_limit_reached:
+                            raise PlatformBudgetExhausted() from exc
                         if exc.status_code != 429 or attempt == 3:
                             raise
                         wait = exc.retry_after or 45
@@ -212,6 +218,9 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
                     self._wait(wait)
                     remaining -= max(wait, time.monotonic() - started)
                 raise BrainError("BRAIN SUPER simulation polling timed out")
+        except DuplicateSimulation:
+            self._event("DUPLICATE_SIMULATION_SKIPPED", {"phase": "SUPER", "fingerprint": fp})
+            return None
         except BudgetExhausted:
             raise
         except Exception as exc:
@@ -219,7 +228,8 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
                       "NOT_SENT" if isinstance(exc, (RunInterrupted, CaptchaRequiredError)) else "ERROR")
             if reserved and not location and not uncertain:
                 self._release_undelivered_batch(
-                    day, batch_id, type(exc).__name__, http_status=getattr(exc, "status_code", None),
+                    day, batch_id, type(exc).__name__, http_status=getattr(exc.__cause__ or exc, "status_code", None),
+                    platform_limit=isinstance(exc, PlatformBudgetExhausted),
                 )
             elif reserved:
                 self.store.update_batch(batch_id, status)
@@ -283,8 +293,7 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
                 "operator_count": checks.operator_count, "failed_ra_count": checks.failed_ra_count
                 if checks.checks_available else None, "failed_ppa_count": checks.failed_ppa_count
                 if checks.checks_available else None, "raw_summary_json": evidence,
-            }, [dict(alpha_id=aid, check_name=c["name"], result=c.get("result") or "MISSING",
-                     limit_val=number(c.get("limit")), actual_val=number(c.get("value"))) for c in check_rows])
+            }, check_evidence(aid, check_rows))
         if existing := self.store.get_candidate(aid):
             conclude("READY" if existing["status"] == "READY" else "REVIEWED")
             if existing["track"] == self.track and existing["status"] == "READY":
@@ -298,7 +307,7 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
         policy = self.cfg.super_alpha
         sharpe, fitness = metrics["sharpe"], metrics["fitness"]
         top_tier_possible = sharpe is not None and fitness is not None and any(
-            sharpe >= t.min_sharpe and fitness >= t.min_fitness for t in (policy.tier_36, policy.tier_35))
+            sharpe > t.min_sharpe and fitness > t.min_fitness for t in (policy.tier_36, policy.tier_35))
         eligible_a = sharpe is not None and fitness is not None and sharpe >= 2.0 and fitness >= 1.5
         if not (top_tier_possible or eligible_a):
             return reject("is_metrics")
@@ -372,16 +381,18 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
         selection_desc = f"Select up to {settings['selectionLimit']} components by {selection[:350]}."
         combo_desc = ("Combine selected components with equal weights." if combo == "1"
                       else f"Weight selected components using {combo[:350]}.")
+        status = "REVIEW_B" if tier == "B" else "READY"
         self.store.upsert_candidate(
+            **checks.qualification(alpha, default_type="SUPER"),
             alpha_id=aid, run_id=self.run_id, seed_id=self.seed["seed_id"], track=self.track, tier=tier,
             **{k: settings[k] for k in ("region", "universe", "delay")}, dataset_id=self.seed.get("dataset_id"),
             expression=row["expression"], settings_json=settings, metrics_json=metrics,
             robustness_verdict=report["verdict"], robustness_json=report, self_corr=own, mutual_corr=mutual,
-            prod_corr=production, status="READY", description=f"{selection_desc}\n\n{combo_desc}")
-        self.ready.append(aid)
+            prod_corr=production, status=status, description=f"{selection_desc}\n\n{combo_desc}")
+        (self.ready if status == "READY" else self.reviewed).append(aid)
         self.basket_pnl[aid] = daily
-        conclude("READY")
-        self._event("CANDIDATE_READY", {"alpha_id": aid, "tier": tier, "prod_corr": production, "mutual_corr": mutual})
+        conclude(status)
+        self._event(f"CANDIDATE_{status}", {"alpha_id": aid, "tier": tier, "prod_corr": production, "mutual_corr": mutual})
         if tier in {"36", "35"}:
             self._notify(f"SuperAlpha {tier} 候选", f"`{aid}` · {settings['region']} · ProdCorr {production:.3f}",
                          "green", "candidate")
@@ -427,4 +438,6 @@ class SuperAlphaTrackRunner(RegularTrackRunner):
                 self._screen(row)
         if not self.ready and self.crowded:
             self._emit_replenishment_ticket(**scope, reason="pool_crowded")
-        return ("DONE", "qualified candidates") if self.ready else ("EXHAUSTED", "no candidate cleared SUPER screening")
+        if self.ready or self.reviewed:
+            return "DONE", "qualified candidates" if self.ready else "review candidates"
+        return "EXHAUSTED", "no candidate cleared SUPER screening"

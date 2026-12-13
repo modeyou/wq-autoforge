@@ -53,7 +53,14 @@ def test_research_memory_classifies_promising_dead_and_lessons(tmp_path):
         fingerprint="fp_prom", run_id="run_prom", expression="rank(b)",
         settings_json={}, status="COMPLETE",
         alpha_id="a_prom", sharpe=1.45, fitness=0.72, turnover=0.35, margin=0.002, raw_summary_json={},
+        returns=0.1, two_year_sharpe=1.2, failed_ra_count=1,
     )
+
+    for aid, gaps, ret in [("trap", 0, .5), ("weak_returns", 0, .00001), ("too_many_fails", 4, .5)]:
+        store.record_simulation(fingerprint=aid, run_id="run_prom", expression="rank(x)",
+                                settings_json={}, status="COMPLETE", alpha_id=aid, sharpe=10,
+                                returns=ret, two_year_sharpe=2.5, failed_ra_count=gaps)
+    store.record_check(alpha_id="trap", check_name="CONCENTRATED_WEIGHT", result="FAIL")
 
     # 3. Record persistent lesson via store
     store.record_lesson_with_promotion(

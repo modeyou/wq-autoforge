@@ -20,7 +20,7 @@ _HOST = "127.0.0.1"
 
 
 class PoolQuery(Config):
-    view: str = "all"
+    view: str = Field("all", json_schema_extra={"enum": list(candidate_pool.VIEWS)})
     text: str = Field("", max_length=500)
     filters: dict[str, str] = {}
     ranges: dict[str, tuple[FiniteFloat | None, FiniteFloat | None]] = {}

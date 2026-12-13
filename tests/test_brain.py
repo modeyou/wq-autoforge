@@ -242,6 +242,21 @@ def test_get_retries_are_bounded_and_long_retry_after_is_respected(tmp_path, mon
     assert waits == [0] * 4
 
 
+@pytest.mark.parametrize("body, exhausted", [
+    ({"error": {"code": "DAILY_SIMULATION_LIMIT_EXCEEDED"}}, True),
+    ({"detail": "You have reached your simulation quota for today."}, True),
+    ({"detail": "CONCURRENT_SIMULATION_LIMIT_EXCEEDED"}, False),
+    ({"detail": "Rate limit exceeded"}, False),
+    ({"detail": "Daily quota not reached"}, False),
+])
+def test_explicit_platform_daily_limit_only(tmp_path, body, exhausted):
+    probe = client(tmp_path, auth(), ("POST", "/simulations", response(429, body)))
+    with pytest.raises(BrainHTTPError) as error:
+        probe.submit_single_simulation("rank(close)", {})
+    assert error.value.daily_sim_limit_reached is exhausted
+    assert str(error.value) == "BRAIN POST returned HTTP 429"
+
+
 @pytest.mark.parametrize("status", [401, 429, 502])
 def test_post_simulation_is_never_replayed(tmp_path, status):
     probe = client(tmp_path, auth(), ("POST", "/simulations", response(status, **{"Retry-After": "0"})))

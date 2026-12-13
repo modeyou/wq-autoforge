@@ -13,10 +13,10 @@ from ..brain.pnl_cache import LocalOSPoolCache
 from ..config import load_models_config, load_notify_config, load_plan, load_tracks_config
 from ..db.store import AutoforgeStore
 from ..filelock import file_lock
-from ..gates.checks import near_pass_polish_summary, parse_alpha_checks
+from ..gates.checks import check_evidence, near_pass_polish_summary, parse_alpha_checks, signal_evidence
 from ..llm.router import LLMRouter
 from ..notify.feishu import FeishuError, FeishuNotifier
-from ..ops.genius_rank import number, ny_now
+from ..ops.genius_rank import ny_now
 from ..tracks._common import _enqueue_polish_seed, _fingerprint, _metrics
 from ..tracks.pyramid_track import PyramidTrackRunner
 from ..tracks.super_alpha_track import SuperAlphaTrackRunner
@@ -87,9 +87,7 @@ class AutoforgeWorker:
             self.store.log_event("FEISHU_FAILED", {"kind": "low_ammo", "error": str(exc)}, level="WARNING")
 
     def _mark_budget_exhausted(self, day, count, limit):
-        marker = [day, limit]
-        if self.store.get_runtime_kv("budget_exhausted_marker") != marker:
-            self.store.set_runtime_kv("budget_exhausted_marker", marker)
+        if self.store.mark_local_budget_exhausted(day, limit):
             self.store.log_event("DAILY_BUDGET_EXHAUSTED", {"ny_date": day, "count": count, "limit": limit})
 
     def _unresolved_batches(self, notifier):
@@ -192,19 +190,16 @@ class AutoforgeWorker:
                 continue
             fp = _fingerprint(expr, settings, "FULL")
             checks = parse_alpha_checks(alpha)
+            summary = signal_evidence(alpha, checks)
             metrics = _metrics(alpha)
-            check_rows = [
-                dict(alpha_id=aid, check_name=c["name"], result=c.get("result") or "MISSING",
-                     limit_val=number(c.get("limit")), actual_val=number(c.get("value")))
-                for c in ((alpha.get("is") or {}).get("checks") or []) if isinstance(c, dict) and c.get("name")
-            ]
+            check_rows = check_evidence(aid, (alpha.get("is") or {}).get("checks") or [])
             payload = dict(
                 alpha_id=aid, status="COMPLETE", **metrics, two_year_sharpe=checks.two_year_sharpe,
                 operator_count=checks.operator_count, single_dataset=int(checks.single_dataset),
                 failed_ra_count=checks.failed_ra_count if checks.checks_available else None,
                 failed_ppa_count=checks.failed_ppa_count if checks.checks_available else None,
                 matches_themes=int(checks.matches_themes), risk_neut_json=checks.risk_neutralized,
-                raw_summary_json={"recovered": True, "checks_available": checks.checks_available},
+                raw_summary_json={"recovered": True, **summary},
             )
             existing = self.store.get_simulation(fp)
             if existing is None:
@@ -216,6 +211,11 @@ class AutoforgeWorker:
                     self.store.record_check(**row)
             elif existing["status"] != "COMPLETE":
                 self.store.finish_simulation(fp, payload, check_rows)
+            if summary["signal_anomalies"]:
+                self.store.log_event("ANOMALOUS_SIGNAL_VETOED", {
+                    "alpha_id": aid, "phase": "RECOVERY", "triggers": summary["signal_anomalies"],
+                }, level="WARNING", run_id=batch["run_id"])
+                continue
             recovered.append((aid, expr, alpha, checks))
         if not recovered:
             return
@@ -289,6 +289,8 @@ class AutoforgeWorker:
         track_used = self.store.get_all_track_daily_sim_counts(day)
         snapshot = compute_budget_snapshot(tracks, plan, count, track_used)
         limit = snapshot["automatic_total_limit"]
+        if self.store.platform_budget_exhausted(day):
+            return {"status": "BUDGET_EXHAUSTED", "ny_date": day, "count": count, "source": "platform"}
         if count >= limit:
             self._mark_budget_exhausted(day, count, limit)
             return {"status": "BUDGET_EXHAUSTED", "ny_date": day, "count": count, "limit": limit}
@@ -473,10 +475,11 @@ class AutoforgeWorker:
                     snapshot = compute_budget_snapshot(
                         tracks_cfg, plan, total_used, self.store.get_all_track_daily_sim_counts(day),
                     )
-                    budget_exhausted = snapshot["total_remaining"] == 0
-                    if budget_exhausted:
+                    budget_exhausted = self.store.platform_budget_exhausted(day)
+                    if not budget_exhausted and not snapshot["total_remaining"]:
+                        budget_exhausted = True
                         self._mark_budget_exhausted(day, total_used, snapshot["automatic_total_limit"])
-                    if refill_future is None and now_m >= refill_retry_at:
+                    if not budget_exhausted and refill_future is None and now_m >= refill_retry_at:
                         try:
                             skip = self.refiller.skip_reason(
                                 plan, total_used=total_used,

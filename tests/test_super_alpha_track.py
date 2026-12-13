@@ -170,6 +170,28 @@ def _seed(store, seed_id="sa-1", *, region="EUR", universe="TOP2500", delay=1, c
     return store.claim_next_pending_seed(("super_alpha",), seed_id=seed_id)
 
 
+def test_competing_super_grids_charge_and_send_once(tmp_path):
+    store = AutoforgeStore(tmp_path / "race.sqlite")
+    brain = FakeSuperBrain(region="EUR", pool_count=22)
+    runners = []
+    for rid in ("first", "second"):
+        seed = _seed(store, rid)
+        store.upsert_run(run_id=rid, seed_id=rid, track="super_alpha", objective="grid",
+                         status="RUNNING", budget_total=5)
+        runner = SuperAlphaTrackRunner(store, brain, Mock(), load_tracks_config(), Mock(), Mock())
+        runner.seed, runner.run_id, runner.sleep = seed, rid, lambda _: None
+        runner.activity, runner.batches = {"run_id": rid, "seed_id": rid, "track": "super_alpha"}, 0
+        runner._init_seed()
+        runners.append((runner, next(runner._grid("EUR", 1, 22, 10))))
+    first, second = runners
+    assert first[1].fingerprint == second[1].fingerprint
+    assert first[0]._simulate(first[1])
+    assert second[0]._simulate(second[1]) is None
+    assert len(brain.submissions) == len(store.list_batches()) == len(store.list_simulations()) == 1
+    assert store.get_run("second")["budget_used"] == 0
+    assert store.list_events(event_type="DUPLICATE_SIMULATION_SKIPPED")
+
+
 def test_super_alpha_rejects_region_all(tmp_path):
     store = AutoforgeStore(tmp_path / "test.sqlite")
     runner = SuperAlphaTrackRunner(
@@ -227,6 +249,19 @@ def test_super_interruption_while_waiting_for_sim_gate_leaves_no_reservation(tmp
     assert store.list_batches("super-queued") == []
     assert store.list_simulations("super-queued") == []
     assert runner.sim_gate.active == 0
+
+
+def test_super_daily_rejection_releases_charge_without_retry(tmp_path):
+    store = AutoforgeStore(tmp_path / "test.sqlite")
+    brain = FakeSuperBrain(region="EUR", pool_count=22)
+    brain.submit_single_simulation = Mock(side_effect=BrainHTTPError("POST", 403, None, daily_sim_limit_reached=True))
+    runner = SuperAlphaTrackRunner(store, brain, Mock(), load_tracks_config(), Mock(), LocalOSPoolCache(tmp_path / "pnl"))
+    result = runner.run_seed(_seed(store), sleep_fn=lambda _: None)
+    assert result["status"] == "PENDING"
+    assert store.get_run(result["run_id"])["budget_used"] == 0
+    assert store.list_batches()[0]["status"] == "NOT_SENT"
+    assert store.get_runtime_kv("budget_exhausted_marker")[1] == "platform"
+    brain.submit_single_simulation.assert_called_once()
 
 
 def test_super_alpha_pool_below_min_emits_replenishment_ticket(tmp_path):
@@ -309,7 +344,7 @@ def test_super_alpha_below_35_36_is_downgraded_to_b_tier_yellow(tmp_path):
     result = runner.run_seed(seed, sleep_fn=lambda _: None)
     assert result["status"] == "DONE" and result["candidates"] == ["SA1"]
     cand = store.get_candidate("SA1")
-    assert cand["tier"] == "B"
+    assert cand["tier"] == "B" and cand["status"] == "REVIEW_B"
     assert cand["robustness_json"]["shortfalls"]
     assert brain.tagged[0][1]["color"] == "YELLOW"
     assert notifier.send_card.call_count == 0

@@ -35,7 +35,7 @@ def test_web_overview_status_and_plan(web):
     assert 'name="target_seeds_per_refill" min="2" max="30"' not in page.text
     for key in ("overview", "seeds", "candidates", "runs", "events", "genius", "reports"):
         assert client.get(f"/api/{key}").status_code == 200
-    assert client.get("/api/overview").json()["daily_sim_limit"] == 5000
+    assert client.get("/api/overview").json()["daily_sim_limit"] == 6000
     svc.store.update_worker_activity("run-a", {"run_id": "run-a", "seed_id": "seed-a", "phase": "FULL"})
     svc.store.update_worker_activity("run-b", {"run_id": "run-b", "seed_id": "seed-b", "phase": "REPAIR"})
     svc.store.upsert_run(run_id="throughput-run", track="theme", objective="overview",
@@ -47,7 +47,7 @@ def test_web_overview_status_and_plan(web):
     overview = client.get("/api/overview").json()
     assert {row["run_id"] for row in overview["worker_activities"]} == {"run-a", "run-b"}
     assert overview["worker_activity"]["active_runs"] == 2
-    assert overview["max_concurrent_multisim"] > 0
+    assert overview["max_concurrent_multisim"] == 8
     assert overview["running_multisim_count"] == 1
     assert overview["throughput_2h"] == {
         "window_hours": 2, "batch_count": 1, "avg_batch_size": 10.0,
@@ -59,7 +59,8 @@ def test_web_overview_status_and_plan(web):
                  {"status": "RUNNING", "confirm_captcha_resolved": "true"}):
         assert client.post("/api/control/status", json=body).status_code == 422
     assert client.post("/api/control/status", json={"status": "RUNNING", "confirm_captcha_resolved": True}).is_success
-    assert client.post("/api/control/plan", json={"daily_sim_limit": 5001}).status_code == 422
+    assert client.post("/api/control/plan", json={"daily_sim_limit": 6001}).status_code == 422
+    assert client.post("/api/control/plan", json={"daily_sim_limit": 6000}).is_success
     assert client.post("/api/control/plan", json={"track_weights": {"theme": 1}}).status_code == 422
     updated = client.post("/api/control/plan", json={"daily_sim_limit": 3500, "notes": "tune"}).json()
     assert updated["daily_sim_limit"] == 3500
@@ -101,7 +102,7 @@ def test_refill_plan_hot_reload_and_same_origin_control(web, monkeypatch):
     assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
     assert invoke.call_args.args[0].commander_refill.antigravity_model == "flash"
     assert invoke.call_args.kwargs == {"backend_override": "llm_router_gpt", "force": True,
-                                       "total_used": 0, "automatic_limit": 4990}
+                                       "total_used": 0, "automatic_limit": 6000}
     invoke.side_effect = CaptchaRequiredError()
     assert client.post(path, json={}).status_code == 409
     assert svc.store.get_runtime_status() == "PAUSED_CAPTCHA"
@@ -121,7 +122,7 @@ def test_web_seed_candidate_and_report_endpoints(web):
     assert client.post(f"/api/seeds/{sid}/status", json={"status": "CANCELLED"}).json()["status"] == "CANCELLED"
     assert client.post("/api/seeds/missing/status", json={"status": "PENDING"}).status_code == 404
     svc.store.upsert_candidate(alpha_id="fixture", track="theme", tier="S", region="USA", universe="TOP3000",
-                               delay=1, expression="rank(signal)", settings_json={}, metrics_json={},
+                               delay=1, expression="rank(signal)", settings_json={}, metrics_json={}, atom_status="PASS",
                                robustness_verdict="PASS", robustness_json={})
     assert len(client.get("/api/candidates?status=READY").json()) == 1
     assert client.post("/api/candidates/fixture/status", json={"status": "SUBMITTED"}).json()["status"] == "SUBMITTED"
@@ -151,7 +152,7 @@ def test_pyramid_overview_seed_filter_candidates_and_explicit_targets(web):
     store.set_runtime_kv("pyramid_batch_counter", 10)
     store.log_event("PYRAMID_DIVERSITY_REVIEW", {"batch_counter": 10}, track="pyramid")
     status = client.get("/api/overview").json()
-    assert status["automatic_total_limit"] == 4990 and status["reserve_sim_buffer"] == 10
+    assert status["automatic_total_limit"] == 6000 and status["reserve_sim_buffer"] == 0
     expected = {k: int(status["automatic_total_limit"] * v) for k, v in status["track_weights"].items()}
     assert status["track_base_limits"] == expected
     assert status["track_sim_counts"] == {"theme": 0, "pyramid": 0, "super_alpha": 0}
@@ -162,7 +163,7 @@ def test_pyramid_overview_seed_filter_candidates_and_explicit_targets(web):
     pyramid = client.post("/api/seeds", json=body | {"track": "pyramid", "pyramid_key": "USA:1:model"}).json()
     assert client.get("/api/seeds?track=pyramid").json() == [pyramid]
     store.upsert_candidate(**fields, alpha_id="p", track="pyramid", tier="S", expression="rank(signal)",
-                           pyramid_key="USA:1:model", mutual_corr=0.25, settings_json={}, metrics_json={},
+                           pyramid_key="USA:1:model", mutual_corr=0.25, settings_json={}, metrics_json={}, atom_status="PASS",
                            robustness_verdict="PASS", robustness_json={})
     [candidate] = client.get("/api/candidates?track=pyramid").json()
     assert candidate["pyramid_key"] == "USA:1:model" and candidate["mutual_corr"] == 0.25

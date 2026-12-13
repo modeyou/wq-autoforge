@@ -8,7 +8,7 @@ from ..brain.pnl_cache import paginated
 from ..engine.scheduler import compute_budget_snapshot
 from ..gates.ast_corrector import correct_expression
 from ..gates.checks import (
-    RA_CHECK_NAMES, evaluate_theme_b_tier, evaluate_theme_candidate, near_pass_polish_summary,
+    RA_CHECK_NAMES, evaluate_theme_b_tier, evaluate_theme_candidate, max_reachable_fitness, near_pass_polish_summary,
 )
 from ..gates.correlation import compute_local_self_correlation, pnl_to_daily_returns
 from ..gates.diversity import check_batch_diversity, theme_diversity_axes
@@ -22,7 +22,7 @@ from ..ops.genius_rank import number
 from ._common import (
     BudgetExhausted, GuardedOSClient, RegularTrackRunner, RunInterrupted as RunInterrupted,
     _ROTATIONS, _enqueue_polish_seed, _fingerprint, _flip_sign, _live_choices, _metrics,
-    _progress_made, _rank_results, _regional_lessons, _scorecard, _stage2_progress, _trim_prompt_payload,
+    _progress_delta, _progress_made, _rank_results, _regional_lessons, _scorecard, _stage2_progress, _trim_prompt_payload,
 )
 
 
@@ -68,6 +68,7 @@ def _sweep(alpha, settings, neuts, sweet_spot):
 
 class ThemeTrackRunner(RegularTrackRunner):
     track = "theme"
+    ceiling_stopped = False
 
     def __init__(self, store, brain, router, tracks_cfg, notifier, pnl_cache, *,
                  plan=None, root_dir=Path("."), budget_limit=None, track_budget_limit=None, sim_gate=None):
@@ -79,6 +80,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                          total_budget_limit=total, track_budget_limit=track_budget_limit, sim_gate=sim_gate)
 
     def _init_seed(self):
+        self.ceiling_stopped = False
         self.is_3x = self.cfg.theme.prefer_3x and self.seed["stop_criteria_json"].get("three_x", True) is not False
 
     def _profile(self):
@@ -243,7 +245,7 @@ class ThemeTrackRunner(RegularTrackRunner):
                       expression=expr, settings_json=settings, metrics_json=metrics,
                       robustness_verdict=robust.verdict, robustness_json={**asdict(robust), **self._lineage(expr)},
                       self_corr=own, prod_corr=production, props_tagged=0, status="READY", description=desc)
-        self.store.upsert_candidate(**record)
+        self.store.upsert_candidate(**record, **result[3].qualification(alpha, self.seed.get("theme_id")))
         if policy.auto_set_properties:
             try:
                 self._brain("set_alpha_properties", aid, color="BLUE" if tier in {"S+", "S"} else "GREEN",
@@ -287,6 +289,8 @@ class ThemeTrackRunner(RegularTrackRunner):
                 raise
             return self._b_reject(aid, "robustness_unavailable", http_status=exc.status_code)
         robust = audit_recent_3y_robustness(year, pnl, alpha, self.cfg)
+        if robust.verdict == "REJECT":
+            return self._b_reject(aid, "robustness", report=asdict(robust))
         policy = self.cfg.theme
         if self.os_pool is None:
             self._wait_ready()
@@ -310,12 +314,14 @@ class ThemeTrackRunner(RegularTrackRunner):
         metrics = _metrics(alpha)
         desc = self._description(expr, aid, metrics, "B")
         rob_json = {**asdict(robust), **self._lineage(expr), "shortfalls": shortfalls[:8]}
+        status = "PURE_PPA" if result[3].pure_ppa else "REVIEW_B"
         self.store.upsert_candidate(
+            **result[3].qualification(alpha, theme_id),
             alpha_id=aid, run_id=self.run_id, seed_id=self.seed["seed_id"], track="theme", tier="B",
             **{k: settings[k] for k in ("region", "universe", "delay")}, dataset_id=self.seed["dataset_id"],
             theme_id=theme_id, expression=expr, settings_json=settings, metrics_json=metrics,
             robustness_verdict=robust.verdict, robustness_json=rob_json, self_corr=own, prod_corr=production,
-            props_tagged=0, status="READY", description=desc,
+            props_tagged=0, status=status, description=desc,
         )
         if policy.auto_set_properties:
             try:
@@ -325,10 +331,13 @@ class ThemeTrackRunner(RegularTrackRunner):
                 if isinstance(exc, CaptchaRequiredError):
                     raise
                 self._event("CANDIDATE_TAG_FAILED", {"alpha_id": aid, "error": str(exc)}, "WARNING")
-        self._event("CANDIDATE_READY", {"alpha_id": aid, "tier": "B", "prod_corr": production, "robustness": robust.verdict, "shortfalls": shortfalls[:5]})
+        self._event(f"CANDIDATE_{status}", {"alpha_id": aid, "tier": "B", "prod_corr": production,
+                                          "robustness": robust.verdict, "shortfalls": shortfalls[:5]})
         return aid
 
     def _maybe_auto_polish(self, results):
+        if self.ceiling_stopped:
+            return
         ranked = sorted(
             results,
             key=lambda r: (r[3].hard_fail_ra_count == 0, abs(_metrics(r[2])["sharpe"] or 0)),
@@ -467,6 +476,8 @@ class ThemeTrackRunner(RegularTrackRunner):
         if not strict_ready:
             self._audit_b(results, expensive_audited)
             self._maybe_auto_polish(results)
+        if self.reviewed:
+            return "DONE", "review candidates"
         return ("DONE", "qualified candidates") if self.ready else ("STUCK", "no candidate cleared qualification")
 
     def _flip_negative_expressions(self, batch_results, seen, active_settings):
@@ -488,6 +499,13 @@ class ThemeTrackRunner(RegularTrackRunner):
 
     def _fit_candidates(self, results, *, limit):
         fit_exprs, fit_settings = [], []
+        ceilings = [max_reachable_fitness(m.get("sharpe"), m.get("returns"))
+                    for m in (alpha.get("is") or {} for _, _, alpha, _ in results)]
+        if ceilings and None not in ceilings and max(ceilings) < 1.5:
+            self.ceiling_stopped = True
+            self._event("FITNESS_CEILING_STOP", {"max_reachable_fitness": max(ceilings),
+                                                  "threshold": 1.5, "count": len(ceilings)})
+            return [], []
         if limit <= 0:
             return fit_exprs, fit_settings
         for expr, settings, alpha, checks in sorted(results, key=lambda r: -(_metrics(r[2])["sharpe"] or 0)):
@@ -534,11 +552,15 @@ class ThemeTrackRunner(RegularTrackRunner):
         return [item[0] for item in packed], [item[1] for item in packed]
 
     def _improve(self, exprs, results):
+        if not results:
+            return
         seen = list(exprs)
         active_settings = dict(self.settings)
         self._sync_active_settings(results, active_settings)
         flipped = self._flip_negative_expressions(results, seen, active_settings)
         fit_exprs, fit_settings = self._fit_candidates(results, limit=10 - len(flipped))
+        if self.ceiling_stopped:
+            return
         packed_exprs = [*flipped, *fit_exprs]
         packed_settings = [active_settings] * len(flipped) + fit_settings
         phase = "FLIP_FIT" if flipped and fit_exprs else "FLIP" if flipped else "FIT"
@@ -592,18 +614,22 @@ class ThemeTrackRunner(RegularTrackRunner):
                 self._variants(raw), "FULL", pool=seen, settings=active_settings, allow_tuning=True,
             )
             seen.extend(repaired)
+            start = len(results)
             batch_res = self._execute_batch(self.run_id, f"REPAIR_{rnd}", repaired, active_settings, "FULL")
             results.extend(batch_res)
             self._sync_active_settings(results, active_settings)
             flipped = self._flip_negative_expressions(batch_res, seen, active_settings)
             fit_exprs, fit_settings = self._fit_candidates(batch_res, limit=10 - len(flipped))
+            if self.ceiling_stopped:
+                return
             packed_exprs = [*flipped, *fit_exprs]
             packed_settings = [active_settings] * len(flipped) + fit_settings
             phase = "FLIP_FIT" if flipped and fit_exprs else "FLIP" if flipped else "FIT"
             if packed_exprs and self.batches < self.max_batches:
                 results.extend(self._execute_batch(self.run_id, phase, packed_exprs, packed_settings, "FULL"))
                 self._sync_active_settings(results, active_settings)
-            new_progress = _stage2_progress(results)
+            new_progress = _stage2_progress(results[start:])
+            self._event("REPAIR_PROGRESS", {"round": rnd, **_progress_delta(progress, new_progress)})
             if _progress_made(progress, new_progress):
                 progress, stale_rounds = new_progress, 0
                 if progress["best_abs_sharpe"] >= 1.3 or progress["best_2y_sharpe"] >= 1.2:

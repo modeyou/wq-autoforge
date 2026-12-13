@@ -10,11 +10,12 @@ from .season_inventory import baseline, project
 
 METRICS = ("sharpe", "fitness", "turnover", "returns", "margin", "drawdown")
 CATEGORIES = ("track", "status", "tier", "region", "universe", "delay", "dataset_id", "theme_id",
-              "pyramid_key", "robustness_verdict", "neutralization", "reason")
+              "pyramid_key", "robustness_verdict", "neutralization", "reason", "alpha_type",
+              "atom_status", "regular_status", "powerpool_status", "research_status")
 NUMBERS = (*METRICS, "two_year", "sub", "cv", "self_corr", "prod_corr", "mutual_corr",
            "operator_count", "operator_types", "field_count", "dataset_count", "decay", "truncation",
-           "new_operators", "new_fields")
-VIEWS = ("all", "premium", "super", "manual", "stable", "risk", "history")
+           "new_operators", "new_fields", "theme_multiplier")
+VIEWS = ("all", "READY", "REVIEW_B", "PURE_PPA", "premium", "super", "manual", "stable", "risk", "history")
 
 
 def _historical(db):
@@ -91,6 +92,7 @@ def _enrich(row, base):
     for key in ("neutralization", "decay", "truncation"):
         row[key] = row["settings_json"].get(key)
     warnings = row.setdefault("warnings", [])
+    warnings.extend((row.get("raw_summary_json") or {}).get("warnings", []))
     if row["robustness_verdict"] == "REJECT":
         warnings.append("3Y 拒绝")
     if row["two_year"] is not None and row["two_year"] <= 0:
@@ -127,7 +129,9 @@ def _views(row):
         tags.append("premium")
     if row["tier"] in ("36", "35"):
         tags.append("super")
-    if row["tier"] == "B" and row["status"] == "READY":
+    if row["status"] in {"READY", "REVIEW_B", "PURE_PPA"}:
+        tags.append(row["status"])
+    if row["status"] == "REVIEW_B":
         tags.append("manual")
     if row["robustness_verdict"] == "PASS":
         tags.append("stable")
@@ -195,7 +199,7 @@ def detail(svc, aid, history):
     row["prototypes"] = (seed or {}).get("prototype_expressions_json", [])
     with store._connection() as db:
         row["checks"] = [dict(c) for c in db.execute(
-            "SELECT check_name,result,actual_val,limit_val FROM checks WHERE alpha_id=? ORDER BY id", (aid,))]
+            "SELECT check_name,result,actual_val,limit_val,raw_json FROM checks WHERE alpha_id=? ORDER BY id", (aid,))]
         row["trajectory"] = [dict(s) for s in db.execute("""
             SELECT b.phase,s.alpha_id,s.expression,s.sharpe,s.fitness,s.two_year_sharpe,s.status,
                    json_extract(s.raw_summary_json,'$.origin.requested_strategy') strategy

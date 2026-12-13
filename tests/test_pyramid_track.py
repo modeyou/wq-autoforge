@@ -71,7 +71,7 @@ def run(runner, seed, max_batches=1):
 def peer(store, *, region="USA", delay=1):
     store.upsert_candidate(alpha_id="peer", track="pyramid", tier="S", region=region, universe="TOP3000", delay=delay,
                            expression="rank(signal)", settings_json={}, metrics_json={}, robustness_verdict="PASS",
-                           robustness_json={})
+                           robustness_json={}, atom_status="PASS")
 
 
 def test_quick_full_persistence_and_description(tmp_path):
@@ -156,7 +156,6 @@ def test_cheap_gate_rejects_before_platform_audits(tmp_path, mutate, gate):
     lambda a: a["is"].update(margin=0.0005),
     lambda a: a["is"].update(turnover=0.301),
     lambda a: a["is"]["checks"][-1].update(value=1.6),
-    lambda a: a["is"].pop("riskNeutralized"),
     lambda a: a["is"]["riskNeutralized"].update(fitness=0.69),
 ])
 def test_soft_shortfalls_capture_as_b_tier_and_enqueue_polish(tmp_path, mutate):
@@ -168,6 +167,39 @@ def test_soft_shortfalls_capture_as_b_tier_and_enqueue_polish(tmp_path, mutate):
     assert cand["tier"] == "B" and cand["robustness_json"]["shortfalls"]
     assert brain.tagging[0][1]["color"] == "YELLOW"
     assert store.list_events(event_type="AUTO_POLISH_ENQUEUED")
+
+
+def test_zero_2y_vetoes_high_scoring_full_before_tuning(tmp_path):
+    runner, seed, store, brain, _, _ = setup(tmp_path)
+    brain.change = lambda alpha: alpha["is"]["checks"][-1].update(value=0)
+    out = run(runner, seed, max_batches=5)
+    assert not out["candidates"] and not store.list_idea_seeds("PENDING")
+    assert [row["phase"] for row in store.list_batches()] == ["FULL"]
+    assert "NONPOSITIVE_2Y_SHARPE" in store.list_events(event_type="ANOMALOUS_SIGNAL_VETOED")[0]["payload_json"]["triggers"]
+
+
+def test_pure_ppa_has_separate_status_and_zero_ready_count(tmp_path):
+    runner, seed, store, brain, _, _ = setup(tmp_path)
+    def pure(alpha):
+        alpha["classifications"] = [{"id": "DATA_USAGE:MULTIPLE_DATASETS"}]
+        alpha["is"]["checks"].extend([
+            {"name": "POWER_POOL_CORRELATION", "result": "PASS"},
+            {"name": "REGULAR_SUBMISSION", "result": "FAIL"},
+            {"name": "LOW_FITNESS", "result": "FAIL"},
+        ])
+    brain.change = pure
+    run(runner, seed, max_batches=1)
+    assert store.get_candidate("a1_0")["status"] == "PURE_PPA"
+    assert store.list_events(event_type="PYRAMID_RUN_FINISHED")[0]["payload_json"]["ready_count"] == 0
+    assert not store.list_events(event_type="CANDIDATE_READY")
+
+
+def test_absent_risk_neutralized_warns_without_downgrading(tmp_path):
+    runner, seed, store, brain, _, _ = setup(tmp_path)
+    brain.change = lambda alpha: alpha["is"].pop("riskNeutralized")
+    run(runner, seed)
+    assert store.get_candidate("a1_0")["status"] == "READY"
+    assert store.list_events(event_type="RN_UNAVAILABLE")
 
 
 def test_qualification_revalidates_platform_expression(tmp_path):

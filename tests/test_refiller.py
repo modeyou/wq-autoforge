@@ -160,10 +160,14 @@ def _fake_scout(data):
     cell = {"region": "USA", "category": "model", "delay": 1}
     brain.get_pyramid_alphas.return_value = {"pyramids": [cell | {"alphaCount": 1}]}
     brain.get_pyramid_multipliers.return_value = {"pyramids": [cell | {"multiplier": 2}]}
-    brain.get_datasets.return_value = {"results": [{"id": "pyramid_fresh", "alphaCount": 2}]}
+    brain.get_datasets.side_effect = lambda **kw: {"count": 1, "results": [
+        {"id": "fresh" if kw.get("theme") else "pyramid_fresh", "alphaCount": 2}]}
+    brain.get_user_alphas.return_value = {"count": 1, "results": [
+        {"id": "used", "type": "REGULAR", "dateSubmitted": refiller.current_ny_season()+"T12:00:00Z",
+         "regular": {"code": "rank(x)"}}]}
     brain.get_operators.return_value = [
         {"name": name, "scope": ["REGULAR"], "level": "ALL", "definition": f"{name}(x)"}
-        for name in ("rank", "reverse")
+        for name in ("rank", "reverse", "abs")
     ]
     router.call_json.return_value = Mock(data=data, model="mock-scout")
     return brain, router
@@ -205,6 +209,7 @@ def test_gpt_fallback_scouting_preflight_and_evidence(root, setup, monkeypatch):
     assert "rank" in packet["operators"] and "reverse" not in packet["operators"]
     first, second = [store.get_idea_seed(sid) for sid in result["seed_ids"]]
     assert first["prototype_expressions_json"] == ["rank(signal)"] and second["track"] == "pyramid"
+    assert second["stop_criteria_json"]["target_new_operators"] == ["abs"]
     assert first["priority"] == 65 and first["created_by"] == "refiller:mock-scout"
     assert store.get_lesson("lesson")["stage"] == "hypothesis"
     assert store.get_lesson("lesson")["evidence_runs_json"] == []
@@ -370,6 +375,22 @@ def test_scout_repair_loop_stops_after_two_zero_added_rounds(root, setup, monkey
     assert result["status"] == "REPLENISHED"
     assert result["added"] == 1 and result["attempts"] == 3
     assert router.call_json.call_count == 3
+
+
+def test_theme_enumerates_past_first_hundred_before_fetching_profiles():
+    brain = Mock()
+    options = [{"id": f"a{i}", "coverage": .2} for i in range(100)] + [
+        {"id": "recent", "dateCreated": "2026-10-30"}, {"id": "z"}, {"id": "dead"},
+        {"id": "covered", "coverage": .9}]
+    brain.get_datasets.side_effect = lambda offset, limit, **kw: {
+        "count": len(options), "results": options[offset:offset+limit]}
+    brain.get_datafields.side_effect = lambda dataset_id, **kw: {"results": [
+        {"dataset": {"id": dataset_id}, "id": "signal", "type": "MATRIX", "alphaCount": 1}]}
+    themes = [{"id": "t", "name": "USA/D1 TOP1000", "recommended_datasets": [{"id":"z"}, {"id":"dead"}]}]
+    result = refiller._theme_datasets(brain, themes, {("USA", "dead")})
+    assert [c.kwargs["offset"] for c in brain.get_datasets.call_args_list] == [0, 50, 100]
+    assert [r["dataset_id"] for r in result[:3]] == ["z", "recent", "covered"]
+    assert all(c.kwargs["dataset_id"] != "dead" for c in brain.get_datafields.call_args_list)
 
 
 def test_pyramid_datasets_filters_inactive_regions_before_remote_reads():
@@ -661,19 +682,15 @@ def test_theme_datasets_respects_brain_50_limit_and_paginates():
     calls = []
     brain = Mock()
 
-    def fake_get_datafields(**kwargs):
+    def fake_get_datasets(**kwargs):
         calls.append(kwargs)
         assert kwargs["limit"] <= 50
         if kwargs["offset"] == 0:
-            return {"results": [
-                {"dataset": {"id": f"ds_{i % 5}"}, "id": f"f_{i}", "type": "MATRIX", "alphaCount": i}
-                for i in range(50)
-            ]}
-        return {"results": [
-            {"dataset": {"id": "ds_page2"}, "id": "f_p2", "type": "MATRIX", "alphaCount": 0}
-        ]}
+            return {"count": 51, "results": [{"id": f"ds_{i}"} for i in range(50)]}
+        return {"count": 51, "results": [{"id": "ds_page2", "coverage": .99}]}
 
-    brain.get_datafields.side_effect = fake_get_datafields
+    brain.get_datasets.side_effect = fake_get_datasets
+    brain.get_datafields.return_value = {"results": [{"id": "f_p2", "type": "MATRIX", "alphaCount": 0}]}
     out = refiller._theme_datasets(brain, [{"id": "t1", "name": "USA/D1 TOP1000 Theme"}], set())
     assert [c["offset"] for c in calls] == [0, 50]
     assert any(row["dataset_id"] == "ds_page2" for row in out)
@@ -691,7 +708,7 @@ def test_refiller_field_profiles_sort_tiers_and_include_cov_and_description():
     assert fields[0]["cov"] == 0.4 and fields[0]["desc"] == "blue ocean meaning"
 
 
-def test_scout_field_meta_preflight_rejects_unwrapped_vector(root, setup, monkeypatch):
+def test_scout_field_meta_preflight_repairs_unwrapped_vector(root, setup, monkeypatch):
     store, plan, tracks, models = setup
     plan.commander_refill.backends = ["llm_router_gpt"]
     plan.commander_refill.target_seeds_per_refill = 1
@@ -718,7 +735,7 @@ def test_scout_field_meta_preflight_rejects_unwrapped_vector(root, setup, monkey
         router_factory=lambda *_, **__: nullcontext(router),
     )
     result = _run(instance, setup)
-    assert result["status"] == "REPLENISHED" and result["added"] == 1 and result["rejected"] == 1
+    assert result["status"] == "REPLENISHED" and result["added"] == 1 and result["rejected"] == 0
     saved = store.get_idea_seed(result["seed_ids"][0])
     assert saved["prototype_expressions_json"] == ["rank(vec_avg(vector_field))"]
 

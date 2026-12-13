@@ -27,7 +27,7 @@ def regular():
             "checks": [
                 {"name": "LOW_SHARPE", "result": "PASS", "value": 2.0},
                 {"name": "LOW_2Y_SHARPE", "result": "PASS", "value": 1.6},
-                {"name": "MATCHES_THEMES", "result": "WARNING", "themes": [{"id": "example", "multiplier": 3.0}]},
+                {"name": "MATCHES_THEMES", "result": "PASS", "themes": [{"id": "example", "multiplier": 3.0}]},
             ],
         },
     }
@@ -71,12 +71,30 @@ def test_theme_tiers_and_weighted_ppa(regular, cfg):
     assert evaluate(regular, cfg, prod_corr=0.31, self_corr=0.45)[:2] == (True, "A")
     regular["classifications"] = [{"id": "OTHER", "description": "not a single dataset"}]
     result = evaluate(regular, cfg, prod_corr=0.30, self_corr=0.50)
-    assert result[:2] == (False, "REJECT") and "single-dataset" in result[2][0]
+    assert result[:2] == (False, "REJECT") and any("single-dataset" in gap for gap in result[2])
     theme = regular["is"]["checks"][2]["themes"][0]
     theme["multiplier"] = 2.0
+    regular["is"]["checks"].append({"name": "REGULAR_SUBMISSION", "result": "PASS"})
     assert evaluate(regular, cfg, prod_corr=0.30, self_corr=0.50)[:2] == (True, "S")
     theme["name"] = "Example Power Pool"
     assert evaluate(regular, cfg, prod_corr=0.30, self_corr=0.50)[:2] == (False, "REJECT")
+
+
+def test_mixed_theme_evidence_and_pending_eligibility(regular, cfg):
+    rows = regular["is"]["checks"]
+    rows.extend([
+        {"name": "MATCHES_THEMES", "result": "WARNING", "themes": [{"id": "other", "multiplier": 9}]},
+        {"name": "POWER_POOL_CORRELATION", "result": "PENDING"},
+        {"name": "REGULAR_SUBMISSION", "result": "PENDING"},
+    ])
+    parsed = parse_alpha_checks(regular)
+    assert parsed.matched_themes == rows[2]["themes"] and parsed.unmatched_themes == rows[3]["themes"]
+    assert parsed.regular_status == parsed.powerpool_status == "PENDING"
+    assert parsed.qualification(regular)["theme_multiplier"] == 3
+    assert not evaluate_theme_candidate(regular, cfg, theme_id="other", prod_corr=.1, self_corr=.1)[0]
+    rows.pop(2)
+    assert not parse_alpha_checks(regular).matches_themes
+    assert not evaluate_theme_candidate(regular, cfg, prod_corr=.1, self_corr=.1)[0]
 
 
 def test_theme_rejects_absent_platform_checks(regular, cfg):
@@ -116,7 +134,11 @@ def test_pyramid_evaluates_risk_trade_fields_and_403_budget(regular, cfg):
 
 
 @pytest.mark.parametrize("sharpe,fitness,prod,mutual,expected", [
-    (6, 6, 0.60, None, "36"), (5, 5, 0.50, None, "35"),
+    (6, 6, 0.60, None, "REJECT"), (5, 5, 0.50, None, "REJECT"),
+    (6.1, 6.1, 0.60, 0.1, "B"), (5.1, 5.1, 0.50, 0.1, "B"),
+    (6, 6.1, 0.55, 0.1, "B"), (6.1, 6, 0.55, 0.1, "B"),
+    (5, 5.1, 0.45, 0.1, "B"), (5.1, 5, 0.45, 0.1, "B"),
+    (6.1, 6.1, 0.59, None, "36"), (5.1, 5.1, 0.49, None, "35"),
     (5, 5, 0.51, 0.50, "B"), (5, 5, 0.51, 0.501, "REJECT"),
     (6, 6, 0.66, 0.2, "REJECT"), (6, None, 0.40, 0.2, "REJECT"),
 ])

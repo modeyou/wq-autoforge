@@ -4,7 +4,30 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from wq_autoforge.db.store import AutoforgeStore, SCHEMA_VERSION
+from wq_autoforge.db.store import AutoforgeStore, SCHEMA_VERSION, _SCHEMA
+
+
+def test_upgrade_legacy_b_candidates_once(tmp_path):
+    path = tmp_path / "legacy.sqlite"
+    with sqlite3.connect(path) as db:
+        db.executescript(_SCHEMA)
+        db.execute("INSERT INTO schema_meta VALUES ('schema_version','1')")
+        db.executemany("""INSERT INTO candidates(alpha_id,track,tier,region,universe,delay,expression,
+                       settings_json,metrics_json,robustness_verdict,robustness_json,status,created_at,updated_at)
+                       VALUES (?,'theme','B','USA','T',1,'x','{}','{}',?,'{}',?,'created','updated')""",
+                       [("a","PASS","READY"), ("b","REJECT","READY"), ("c","PASS","SUBMITTED")])
+        db.execute("""INSERT INTO checks(alpha_id,check_name,result,created_at)
+                      VALUES ('a','REGULAR_SUBMISSION','PENDING','created')""")
+    store = AutoforgeStore(path)
+    assert store.get_candidate("a")["regular_status"] == "PENDING"
+    assert store.get_candidate("a")["theme_multiplier"] is None
+    assert store.get_candidate("b")["research_status"] == "REJECTED"
+    assert store.get_candidate("c")["status"] == "SUBMITTED"
+    assert len(store.list_candidates(status="REVIEW_B")) == 2
+    assert store.get_candidate("a")["updated_at"] == "updated"
+    assert AutoforgeStore(path).list_candidates() == store.list_candidates()
+    with pytest.raises(ValueError):
+        store.update_candidate_status("b", "READY")
 
 
 def test_plan_reopens_in_wal_and_does_not_replace_commander_plan(tmp_path):
@@ -144,7 +167,7 @@ def test_candidate_updates_preserve_creation_and_runtime_pause(tmp_path):
     path = tmp_path / "truth.sqlite"
     store = AutoforgeStore(path)
     item = dict(alpha_id="a", track="theme", tier="S", region="USA", universe="TOP3000", delay=1,
-                expression="rank(close)", settings_json={}, metrics_json={"sharpe": 3},
+                expression="rank(close)", settings_json={}, metrics_json={"sharpe": 3}, atom_status="PASS",
                 robustness_verdict="PASS", robustness_json={})
     store.upsert_candidate(**item)
     original = store.get_candidate("a")

@@ -34,7 +34,7 @@ def test_pyramid_captures_n1l75mee_as_b_tier_and_enqueues_single_gen_polish(tmp_
     out = run_pyramid(runner, seed, max_batches=1)
     assert out["status"] == "DONE" and out["candidates"] == ["a1_0"]
     cand = store.get_candidate("a1_0")
-    assert cand["tier"] == "B" and cand["status"] == "READY"
+    assert cand["tier"] == "B" and cand["status"] == "REVIEW_B"
     assert cand["robustness_json"]["shortfalls"]
     assert brain.tagging[0][1]["color"] == "YELLOW"
     # Auto-polish child enqueued with quick=False and polish_of=a1_0
@@ -71,12 +71,31 @@ def test_pyramid_near_pass_with_one_hard_fail_enqueues_polish_without_b_tier(tmp
     assert len(pending) == 1 and pending[0]["stop_criteria_json"]["polish_of"] == "a1_0"
 
 
+def test_robustness_reject_never_enters_b_pool(tmp_path, monkeypatch):
+    from wq_autoforge.gates.robustness import RobustnessReport
+    for track, setup, brain in (("theme", setup_theme, ThemeBrain(quick=False, fitness=1.2)),
+                                ("pyramid", setup_pyramid, PyramidBrain())):
+        brain.change = lambda a: a["is"].update(fitness=.8)
+        monkeypatch.setattr(f"wq_autoforge.tracks.{track}_track.audit_recent_3y_robustness",
+                            lambda *args: RobustnessReport(verdict="REJECT"))
+        runner, seed, store, *_ = setup(tmp_path / track, brain=brain)
+        runner.run_seed(seed, max_batches=1, sleep_fn=lambda _: None)
+        assert not store.list_candidates() and not brain.tagging
+        assert any(e["payload_json"]["gate"] == "robustness"
+                   for e in store.list_events(event_type="B_TIER_SKIPPED"))
+
+
 def test_theme_b_tier_captures_low_fitness_submittable_alpha_and_polishes(tmp_path):
     runner, seed, store, brain, _, _ = setup_theme(tmp_path, brain=ThemeBrain(quick=False, fitness=1.2))
     out = runner.run_seed(seed, max_batches=1, sleep_fn=lambda _: None)
     assert out["status"] == "DONE" and out["candidates"] == ["a1_0"]
     cand = store.get_candidate("a1_0")
-    assert cand["tier"] == "B" and brain.tagging[0][1]["color"] == "YELLOW"
+    assert cand["tier"] == "B" and cand["status"] == "REVIEW_B" and brain.tagging[0][1]["color"] == "YELLOW"
+    assert cand["theme_multiplier"] == 3 and cand["atom_status"] == "PASS"
+    with store._connection() as db:
+        assert db.execute("""SELECT json_extract(raw_json, '$.themes[0].multiplier') FROM checks
+                             WHERE check_name='MATCHES_THEMES'""").fetchone()[0] == 3
+
     assert any((s["stop_criteria_json"] or {}).get("polish_of") == "a1_0" for s in store.list_idea_seeds("PENDING"))
 
 
@@ -164,7 +183,7 @@ def test_full_strong_negative_sharpe_triggers_auto_sign_flip_batch(tmp_path):
             alpha["is"].update(sharpe=-3.89, fitness=-1.71, margin=-0.000385)
             alpha["is"]["checks"] = [
                 {"name": "LOW_SHARPE", "result": "FAIL", "value": -3.89, "limit": 1.58},
-                {"name": "LOW_2Y_SHARPE", "result": "FAIL", "value": -3.25, "limit": 1.58},
+                {"name": "LOW_2Y_SHARPE", "result": "FAIL", "value": 0.25, "limit": 1.58},
             ]
         else:
             alpha["is"].update(sharpe=3.89, fitness=1.71, margin=0.0007)

@@ -2,6 +2,33 @@
 
 from collections import Counter, defaultdict
 
+from ..gates.checks import max_reachable_fitness, signal_anomalies
+
+
+def _normal_simulations(store, sims):
+    concentration = store.concentration_warnings(
+        sim["alpha_id"] for sim in sims if sim.get("alpha_id")
+    )
+    for sim in sims:
+        summary = sim.get("raw_summary_json") or {}
+        if summary.get("signal_anomalies"):
+            continue
+        metrics = {**summary, "turnover": sim.get("turnover")}
+        if state := concentration.get(sim.get("alpha_id")):
+            metrics["checks"] = [{"name": "CONCENTRATED_WEIGHT", "result": state}]
+        if not signal_anomalies(metrics, sim.get("two_year_sharpe"), quick=sim["fingerprint"].startswith("QUICK:")):
+            yield sim
+
+
+def _iteration_score(sim, track, ceiling):
+    two_y, gaps = sim.get("two_year_sharpe"), sim.get("failed_ra_count")
+    if (sim["fingerprint"].startswith("QUICK:") or sim["status"] != "COMPLETE"
+            or not sim.get("alpha_id") or sim["sharpe"] < 0.55
+            or two_y is None or two_y <= 0 or gaps is None or gaps > 2
+            or ceiling is None or ceiling < (1.5 if track == "theme" else 1.0)):
+        return None
+    return round(two_y + ceiling + sim["sharpe"] - gaps, 6)
+
 
 def research_lessons(rows):
     """Keep operational notes in storage, out of research prompts."""
@@ -46,9 +73,9 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
     ready_by_scope: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     review = []
     for cand in candidates:
-        if cand["status"] in {"READY", "SUBMITTED"}:
+        if cand["status"] in {"READY", "SUBMITTED", "REVIEW_B"}:
             key = (cand["track"], cand["region"], cand.get("dataset_id") or "POOL")
-            if cand["tier"] == "B":
+            if cand["tier"] == "B" or cand["status"] == "REVIEW_B":
                 evidence = cand.get("robustness_json") or {}
                 review.append({"alpha_id": cand["alpha_id"], "track": key[0], "region": key[1],
                                "dataset_id": key[2], "status": cand["status"],
@@ -80,6 +107,7 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
             "error_sims": 0,
             "best_abs_sharpe": None,
             "best_sim": None,
+            "iteration_score": None,
             "rejection_gates": Counter(),
             "diagnoses": [],
             "comparisons": [],
@@ -91,16 +119,21 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
         if pyramid_key and not bucket["pyramid_key"]:
             bucket["pyramid_key"] = pyramid_key
 
-        sims = store.list_simulations(run_id=run["run_id"], limit=100)
+        sims = list(_normal_simulations(store, store.list_simulations(run_id=run["run_id"], limit=100)))
         if len(bucket["comparisons"]) < 3:
             bucket["comparisons"].extend(list(_paired_settings(sims))[:3 - len(bucket["comparisons"])])
         for sim in sims:
             if sim.get("sharpe") is not None:
                 bucket["ok_sims"] += 1
-                score = abs(sim["sharpe"])
-                if bucket["best_abs_sharpe"] is None or score > bucket["best_abs_sharpe"]:
-                    bucket["best_abs_sharpe"] = round(score, 4)
+                ceiling = max_reachable_fitness(sim["sharpe"], sim.get("returns"))
+                score = _iteration_score(sim, run["track"], ceiling)
+                best = bucket["iteration_score"]
+                if ((score is not None and (best is None or score > best))
+                        or (best is None and abs(sim["sharpe"]) > (bucket["best_abs_sharpe"] or -1))):
+                    bucket["iteration_score"] = score
+                    bucket["best_abs_sharpe"] = round(abs(sim["sharpe"]), 4)
                     bucket["best_sim"] = {
+                        "max_reachable_fitness": ceiling,
                         "alpha_id": sim.get("alpha_id"),
                         "sharpe": sim.get("sharpe"),
                         "fitness": sim.get("fitness"),
@@ -144,7 +177,8 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
         if ready_by_scope.get(key):
             item["candidates"] = ready_by_scope[key]
             winners.append(item)
-        elif row["best_abs_sharpe"] is not None and row["best_abs_sharpe"] >= 0.55:
+        elif row["iteration_score"] is not None:
+            item["iteration_score"] = row["iteration_score"]
             promising.append(item)
         elif (row["runs"] >= 2 and row["ok_sims"] >= 8
               and (row["best_abs_sharpe"] is None or row["best_abs_sharpe"] < 0.50)) or (
@@ -153,7 +187,7 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
         elif row["runs"] <= 1:
             second_angle.append(item)
 
-    promising.sort(key=lambda r: -(r["best_abs_sharpe"] or 0))
+    promising.sort(key=lambda r: -r["iteration_score"])
     dead.sort(key=lambda r: (r["best_abs_sharpe"] is None, r["best_abs_sharpe"] or 0))
     return {
         "total_runs_analyzed": len(runs),

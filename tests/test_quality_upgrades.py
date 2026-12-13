@@ -2,7 +2,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from wq_autoforge.gates.checks import parse_alpha_checks
+from wq_autoforge.gates.checks import parse_alpha_checks, signal_anomalies
 from wq_autoforge.gates.field_quality import ranked_field_profiles
 from wq_autoforge.gates.fingerprint import canonical_settings_dict
 from wq_autoforge.gates.operators import OperatorCatalog, _PROMPT_PRIORITY
@@ -10,6 +10,7 @@ from wq_autoforge.tracks._common import (
     BudgetExhausted,
     _fingerprint,
     _progress_made,
+    _progress_delta,
     _stage2_progress,
     _trim_prompt_payload,
 )
@@ -34,6 +35,31 @@ def _alpha(alpha_id, *, sharpe, fitness, hard_fail=False, risk=None):
         },
         "classifications": [{"id": "DATA_USAGE:SINGLE_DATA_SET"}],
     }
+
+
+def test_signal_boundaries_and_progress_on_one_candidate(tmp_path):
+    assert signal_anomalies({"turnover": .9}, 0, quick=True)
+    assert not signal_anomalies({"turnover": .89}, 0, quick=True)
+    assert signal_anomalies({}, -1)
+    assert signal_anomalies({"longCount": 25, "shortCount": 24}, 1)
+    assert signal_anomalies({"turnover": .95, "checks": [
+        {"name": "CONCENTRATED_WEIGHT", "result": "WARNING"}]}, 1)
+    assert signal_anomalies({"yearlyStats": [{"returns": 0, "longCount": 0, "shortCount": 0}]}, 1)
+    rows = []
+    for aid, sh, fit in [("a", 3, 1), ("b", 2, 2.5), ("trap", 20, 20)]:
+        alpha = _alpha(aid, sharpe=sh, fitness=fit)
+        if aid == "trap":
+            alpha["is"]["checks"].append({"name": "CONCENTRATED_WEIGHT", "result": "FAIL"})
+        rows.append(("rank(signal)", {}, alpha, parse_alpha_checks(alpha)))
+    parent, best = _stage2_progress(rows[:1]), _stage2_progress(rows)
+    assert best["alpha_id"] == "b" and best["best_abs_sharpe"] == 2
+    assert _progress_delta(parent, best)["delta"]["sharpe"] == -1
+    assert _progress_made(parent, best)
+    runner, *_ = setup_theme(tmp_path)
+    runner._event = Mock()
+    rows[0][2]["is"]["returns"] = -.01
+    assert runner._fit_candidates(rows[:1], limit=5) == ([], [])
+    assert runner._event.call_args.args[0] == "FITNESS_CEILING_STOP"
 
 
 def test_field_quality_tiers_low_alpha_count_description_and_sparse_last():
@@ -270,6 +296,7 @@ def test_b_review_keeps_warning_and_admits_second_balanced_choice(tmp_path):
     runner, seed, _, *_ = setup_theme(tmp_path)
     runner.seed = {**seed, "theme_id": ""}
     runner.ready = []
+    runner.reviewed = []
     runner._event = Mock()
     runner._qualify_b_tier = Mock(side_effect=[None, "balanced"])
     rows = []
@@ -277,11 +304,11 @@ def test_b_review_keeps_warning_and_admits_second_balanced_choice(tmp_path):
                                ("weak", 2.9, .7, True), ("balanced", 2, 1.3, False)]:
         alpha = _alpha(aid, sharpe=sh, fitness=fit)
         if warn:
-            alpha["is"]["checks"][1].update(result="WARNING", value=0)
+            alpha["is"]["checks"][1].update(result="WARNING", value=.3)
         rows.append(("rank(signal)", {}, alpha, parse_alpha_checks(alpha)))
     runner._audit_b(rows, set())
     assert [c.args[0][2]["id"] for c in runner._qualify_b_tier.call_args_list] == ["first", "balanced"]
-    assert runner.ready == ["balanced"]
+    assert not runner.ready and runner.reviewed == ["balanced"]
     assert {v["alpha_id"] for v in runner._event.call_args.args[1]["skipped"]} == {"low", "weak"}
 
 

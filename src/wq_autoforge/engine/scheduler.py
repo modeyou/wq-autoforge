@@ -3,13 +3,14 @@
 from ..config import PlanConfig, Track, TracksConfig
 
 TRACK_PRIORITY: tuple[Track, ...] = ("theme", "pyramid", "super_alpha")
+MAX_DAILY_SIMULATIONS = 6000
 SUPPORTED_WORKER_TRACKS: tuple[Track, ...] = TRACK_PRIORITY
 
 
 def compute_budget_snapshot(tracks_cfg: TracksConfig, plan: PlanConfig | None,
                             total_used: int, track_used: dict[str, int]) -> dict:
     weights = (plan or tracks_cfg).track_weights
-    daily = min(5000, tracks_cfg.daily_sim_limit, (plan or tracks_cfg).daily_sim_limit)
+    daily = min(MAX_DAILY_SIMULATIONS, tracks_cfg.daily_sim_limit, (plan or tracks_cfg).daily_sim_limit)
     reserve = tracks_cfg.reserve_sim_buffer
     automatic = max(0, daily - reserve)
     return {"effective_daily_limit": daily, "automatic_total_limit": automatic,

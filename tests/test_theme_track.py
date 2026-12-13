@@ -290,6 +290,53 @@ def test_submit_http_failure_preserves_quota_only_when_outcome_is_unknown(
         assert event["payload_json"]["http_status"] == status
 
 
+def test_daily_rejection_preserves_completed_charges_and_requeues_seed(tmp_path):
+    runner, seed, store, brain, _, _ = setup(tmp_path)
+    submit = brain.submit_multi_simulation
+
+    def reject_full(*args, **kwargs):
+        if brain.submissions:
+            raise BrainHTTPError("POST", 429, None, daily_sim_limit_reached=True)
+        return submit(*args, **kwargs)
+
+    brain.submit_multi_simulation = Mock(side_effect=reject_full)
+    out = runner.run_seed(seed, sleep_fn=lambda _: None)
+    day = ny_now().date().isoformat()
+    assert out["status"] == store.get_idea_seed(seed["seed_id"])["status"] == "PENDING"
+    assert brain.submit_multi_simulation.call_count == 2
+    assert store.get_all_track_daily_sim_counts(day)["theme"] == store.get_daily_sim_count(day) == 2
+    assert store.get_run(out["run_id"])["budget_used"] == 2
+    assert {b["status"] for b in store.list_batches()} == {"COMPLETE", "NOT_SENT"}
+    assert store.get_runtime_kv("budget_exhausted_marker") == [day, "platform"]
+    assert not store.mark_local_budget_exhausted(day, 6000)
+    assert store.reserve_simulations(day, 1, 6000, track="pyramid") == 0
+    assert len(store.list_events(event_type="DAILY_BUDGET_EXHAUSTED")) == 1
+
+
+def test_platform_stop_from_another_slot_during_429_backoff_cancels_retry(tmp_path):
+    runner, seed, store, brain, _, _ = setup(tmp_path)
+    day = ny_now().date().isoformat()
+    brain.submit_multi_simulation = Mock(side_effect=BrainHTTPError("POST", 429, 1.0))
+    out = runner.run_seed(seed, sleep_fn=lambda _: store.set_runtime_kv(
+        "budget_exhausted_marker", [day, "platform"],
+    ))
+    brain.submit_multi_simulation.assert_called_once()
+    assert out["status"] == store.get_idea_seed(seed["seed_id"])["status"] == "PENDING"
+    assert store.get_daily_sim_count(day) == store.get_track_daily_sim_count(day, "theme") == 0
+    assert store.list_batches(out["run_id"])[0]["status"] == "NOT_SENT"
+
+
+def test_another_slot_hits_daily_limit_during_backoff(tmp_path):
+    runner, seed, store, brain, _, _ = setup(tmp_path, brain=Brain(quick=False))
+    brain.submit_multi_simulation = Mock(side_effect=BrainHTTPError("POST", 429, 1))
+    day = ny_now().date().isoformat()
+    out = runner.run_seed(seed, sleep_fn=lambda _: store.set_runtime_kv("budget_exhausted_marker", [day, "platform"]))
+    assert out["status"] == "PENDING"
+    assert store.get_daily_sim_count(day) == store.get_run(out["run_id"])["budget_used"] == 0
+    assert store.list_batches()[0]["status"] == "NOT_SENT"
+    brain.submit_multi_simulation.assert_called_once()
+
+
 def test_multisim_429_retries_then_completes(tmp_path):
     runner, seed, store, brain, _, _ = setup(
         tmp_path, brain=Brain(quick=False), router=Router(["rank(signal)"]),
@@ -483,11 +530,15 @@ def test_two_repair_rounds_then_stuck_without_expensive_gates(tmp_path, gate):
     assert len(brain.submissions) == 3 and store.get_idea_seed("s")["status"] == "STUCK"
 
 
-def test_warning_only_theme_runs_repairs_then_captures_b_tier(tmp_path):
+def test_warning_only_theme_keeps_evidence_without_capturing_b_tier(tmp_path):
     runner, seed, store, brain, router, notify = setup(tmp_path, brain=Brain(quick=False, gate="WARNING"))
     out = runner.run_seed(seed, sleep_fn=lambda _: None)
-    assert out["status"] == "DONE" and store.get_candidate(out["candidates"][0])["tier"] == "B"
-    assert router.roles == ["expand_variants", "repair_candidate", "repair_candidate", "describe_and_summarize"]
+    assert out["status"] == "STUCK" and not out["candidates"] and not store.list_candidates()
+    assert router.roles == ["expand_variants", "repair_candidate", "repair_candidate"]
+    assert all(s["matches_themes"] == 0 for s in store.list_simulations())
+    with store._connection() as db:
+        assert db.execute("""SELECT json_extract(raw_json, '$.result') FROM checks
+                             WHERE check_name='MATCHES_THEMES'""").fetchone()[0] == "WARNING"
     assert len(brain.submissions) == 3
 
 

@@ -10,11 +10,11 @@ from typing import Any, Literal, get_args
 
 from ..config import Track
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _TRACKS = get_args(Track)
 RuntimeStatus = Literal["RUNNING", "PAUSED", "PAUSED_CAPTCHA", "STOPPED"]
 SEED_STATUSES = {"PENDING", "RUNNING", "DONE", "STUCK", "EXHAUSTED", "CANCELLED"}
-CANDIDATE_STATUSES = {"READY", "SUBMITTED", "DISCARDED"}
+CANDIDATE_STATUSES = {"READY", "REVIEW_B", "PURE_PPA", "SUBMITTED", "DISCARDED", "REJECTED"}
 _WORKER_ACTIVITY_KEY = "worker_activity"
 _WORKER_ACTIVITIES_KEY = "worker_activities"
 
@@ -190,6 +190,59 @@ def _ny_date_key(ny_date: str) -> str:
     return f"daily_sim_count:{ny_date}"
 
 
+def _upgrade_candidates(db):
+    from ..gates.checks import parse_alpha_checks
+
+    for column in (
+        "alpha_type TEXT NOT NULL DEFAULT 'REGULAR' CHECK(alpha_type IN ('REGULAR','SUPER','REGION_AGNOSTIC'))",
+        "atom_status TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK(atom_status IN ('PASS','FAIL','UNKNOWN'))",
+        "regular_status TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK(regular_status IN ('PASS','FAIL','PENDING','UNKNOWN'))",
+        "powerpool_status TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK(powerpool_status IN ('PASS','FAIL','PENDING','UNKNOWN'))",
+        "theme_multiplier REAL",
+        "research_status TEXT NOT NULL DEFAULT 'UNKNOWN'",
+    ):
+        db.execute(f"ALTER TABLE candidates ADD COLUMN {column}")
+    for row in db.execute("SELECT * FROM candidates").fetchall():
+        aid = row["alpha_id"]
+        sim = db.execute("SELECT single_dataset FROM simulations WHERE alpha_id=? ORDER BY sim_id DESC LIMIT 1",
+                         (aid,)).fetchone()
+        checks = []
+        for c in db.execute("SELECT * FROM checks WHERE alpha_id=? ORDER BY id", (aid,)):
+            checks.append(json.loads(c["raw_json"]) if c["raw_json"] and c["check_name"] == "MATCHES_THEMES"
+                          else dict(name=c["check_name"], result=c["result"], value=c["actual_val"]))
+        alpha = {"is": {"checks": checks}, "classifications": ["SINGLE_DATASET"] if sim and sim[0] else [],
+                 "type": "SUPER" if row["track"] == "super_alpha" else "REGULAR"}
+        parsed = parse_alpha_checks(alpha)
+        evidence = parsed.qualification(alpha, row["theme_id"])
+        status = row["status"]
+        research = status
+        if status == "READY":
+            if row["tier"] == "B":
+                status = "REVIEW_B"
+            elif parsed.pure_ppa:
+                status = "PURE_PPA"
+            elif row["robustness_verdict"] == "REJECT" or not parsed.ra_available or parsed.ra_pending or (
+                parsed.failed_ra_count or not _eligible_tier(dict(row), evidence)
+            ):
+                status = "REJECTED"
+            research = "REJECTED" if row["robustness_verdict"] == "REJECT" else status
+        db.execute("""UPDATE candidates SET alpha_type=:alpha_type, atom_status=:atom_status,
+                      regular_status=:regular_status, powerpool_status=:powerpool_status,
+                      theme_multiplier=:theme_multiplier, research_status=:research, status=:status
+                      WHERE alpha_id=:aid""", dict(evidence, aid=aid, research=research, status=status))
+
+
+def _eligible_tier(row, evidence):
+    if row["track"] == "super_alpha":
+        return row["tier"] in {"35", "36"} and evidence.get("alpha_type") == "SUPER"
+    return row["tier"] in {"S+", "S", "A"} and "PASS" in (
+        evidence.get("atom_status"), evidence.get("regular_status"))
+
+
+class DuplicateSimulation(Exception):
+    """Another run claimed this fingerprint while the caller waited for a slot."""
+
+
 class AutoforgeStore:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
@@ -204,13 +257,13 @@ class AutoforgeStore:
                 for statement in _SCHEMA.strip().split(";"):
                     if statement.strip():
                         db.execute(statement)
-                db.execute(
-                    "INSERT INTO schema_meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),)
-                )
+            db.execute("CREATE INDEX IF NOT EXISTS checks_by_alpha ON checks(alpha_id)")
+            if version is None or version[0] == "1":
+                _upgrade_candidates(db)
+                db.execute("INSERT OR REPLACE INTO schema_meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
             elif version[0] != str(SCHEMA_VERSION):
                 raise RuntimeError(f"Unsupported SQLite schema version: {version[0]}")
             db.execute("CREATE INDEX IF NOT EXISTS seed_queue ON idea_seeds(status, track, priority DESC, created_at)")
-            db.execute("CREATE INDEX IF NOT EXISTS checks_by_alpha ON checks(alpha_id)")
 
     @contextmanager
     def _connection(self):
@@ -283,6 +336,24 @@ class AutoforgeStore:
         return self._record("checks", fields)
 
     def upsert_candidate(self, **fields) -> None:
+        fields.setdefault("alpha_type", "SUPER" if fields["track"] == "super_alpha" else "REGULAR")
+        status = fields.get("status", "READY")
+        if status not in CANDIDATE_STATUSES:
+            raise ValueError(f"Invalid candidate status: {status}")
+        if status in {"READY", "REVIEW_B", "PURE_PPA"}:
+            if fields["robustness_verdict"] == "REJECT":
+                raise ValueError("Robustness REJECT cannot enter the candidate pool")
+            pure = (fields.get("powerpool_status") == "PASS" and fields.get("regular_status") == "FAIL"
+                    and fields.get("atom_status") == "FAIL")
+            if pure:
+                status = "PURE_PPA"
+            elif status == "PURE_PPA":
+                raise ValueError("Missing PURE_PPA evidence")
+            elif fields["tier"] == "B":
+                status = "REVIEW_B"
+            elif status == "READY" and not _eligible_tier(fields, fields):
+                raise ValueError("Missing READY qualification")
+        fields.update(status=status, research_status=status)
         self._record("candidates", fields, upsert="alpha_id", updated=True)
 
     def mark_candidate_tagged(self, alpha_id: str) -> None:
@@ -406,6 +477,10 @@ class AutoforgeStore:
             self._set_state(db, "seed_transient_retries", counts)
 
     def update_candidate_status(self, alpha_id: str, status: str) -> None:
+        if status not in {"SUBMITTED", "DISCARDED"}:
+            candidate = self.get_candidate(alpha_id)
+            if candidate and status != candidate["research_status"]:
+                raise ValueError("Candidate cannot be promoted by changing its workflow status")
         self._update_status("candidates", "alpha_id", alpha_id, status, CANDIDATE_STATUSES)
 
     def list_runs(self, track=None, status=None, limit=50, *, since=None) -> list[dict]:
@@ -439,6 +514,19 @@ class AutoforgeStore:
 
     def list_simulations(self, run_id=None, limit=200, *, since=None) -> list[dict]:
         return self._list("simulations", "sim_id DESC", limit, since=since, run_id=run_id)
+
+    def concentration_warnings(self, alpha_ids) -> dict[str, str]:
+        """Historical summaries omit concentration; FAIL takes precedence across repeated checks."""
+        ids = list(dict.fromkeys(alpha_ids))
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        with self._connection() as db:
+            return dict(db.execute(f"""
+                SELECT alpha_id, MIN(result) FROM checks
+                WHERE alpha_id IN ({placeholders}) AND check_name='CONCENTRATED_WEIGHT'
+                  AND result IN ('FAIL', 'WARNING') GROUP BY alpha_id
+            """, ids))
 
     def list_track_simulations(self, track: str, *, limit: int = 100) -> list[dict]:
         with self._connection() as db:
@@ -667,6 +755,22 @@ class AutoforgeStore:
     def get_daily_sim_count(self, ny_date: str) -> int:
         return self.get_runtime_state(_ny_date_key(ny_date), 0)
 
+    def platform_budget_exhausted(self, ny_date: str) -> bool:
+        return self.get_runtime_kv("budget_exhausted_marker") == [ny_date, "platform"]
+
+    @staticmethod
+    def _budget_marker(db):
+        row = db.execute("SELECT value_json FROM runtime_state WHERE key='budget_exhausted_marker'").fetchone()
+        return json.loads(row[0]) if row else None
+
+    def mark_local_budget_exhausted(self, ny_date: str, limit: int) -> bool:
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._budget_marker(db) in ([ny_date, "platform"], [ny_date, limit]):
+                return False
+            self._set_state(db, "budget_exhausted_marker", [ny_date, limit])
+            return True
+
     @staticmethod
     def _track_sim_key(key: str, track: str) -> str:
         if track not in _TRACKS:
@@ -694,7 +798,7 @@ class AutoforgeStore:
         track_key = self._track_sim_key(key, track) if track is not None else None
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            if self._status(db) != "RUNNING":
+            if self._status(db) != "RUNNING" or self._budget_marker(db) == [ny_date, "platform"]:
                 return 0
             used = self._sim_count(db, key)
             remaining = max(0, limit - used)
@@ -705,6 +809,10 @@ class AutoforgeStore:
             if count > 0:
                 stamp = _now()
                 if batch is not None:
+                    for job in jobs[:count]:
+                        if db.execute("SELECT 1 FROM simulations WHERE fingerprint=? AND status!='CANCELLED'",
+                                      (job["fingerprint"],)).fetchone():
+                            raise DuplicateSimulation(job["fingerprint"])
                     self._insert(db, "batches", {**batch, "expression_count": count,
                                                 "created_at": stamp, "updated_at": stamp})
                     for job in jobs[:count]:
@@ -717,7 +825,7 @@ class AutoforgeStore:
                     self._set_state(db, track_key, track_used + count)
             return count
 
-    def rollback_undelivered_batch(self, ny_date: str, batch_id: str) -> int:
+    def rollback_undelivered_batch(self, ny_date: str, batch_id: str, *, platform_limit=False) -> int:
         """Rollback an explicitly rejected submission in one quota/evidence transaction."""
         day_key = _ny_date_key(ny_date)
         with self._connection() as db:
@@ -750,6 +858,14 @@ class AutoforgeStore:
                     (count, _now(), batch["run_id"]),
                 )
             db.execute("UPDATE batches SET status='NOT_SENT', updated_at=? WHERE batch_id=?", (_now(), batch_id))
+            if platform_limit and self._budget_marker(db) != [ny_date, "platform"]:
+                self._set_state(db, "budget_exhausted_marker", [ny_date, "platform"])
+                self._insert(db, "events", dict(
+                    event_type="DAILY_BUDGET_EXHAUSTED", level="WARNING", track=batch["track"],
+                    run_id=batch["run_id"], created_at=_now(),
+                    payload_json={"ny_date": ny_date, "source": "platform", "batch_id": batch_id,
+                                  "count": self._sim_count(db, day_key)},
+                ))
             return count
 
     def update_batch(self, batch_id: str, status: str, *, location: str | None = None) -> None:

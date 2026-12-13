@@ -14,7 +14,7 @@ from ..brain.pnl_cache import paginated
 from ..config import CommanderRefillConfig, Config, PlanConfig, Track, load_models_config, load_plan, load_tracks_config
 from ..db.store import AutoforgeStore
 from ..engine.refiller import CommanderRefiller
-from ..engine.scheduler import compute_budget_snapshot
+from ..engine.scheduler import MAX_DAILY_SIMULATIONS, compute_budget_snapshot
 from ..engine.worker import _SCHEDULER_RUN_ID, notifier_for, pause_for_captcha
 from ..filelock import atomic_write_json, file_lock
 from ..gates.ast_corrector import inspect_expression
@@ -35,7 +35,7 @@ _RESEARCH_FAILURE_MARKERS = (
 )
 
 class PlanPatch(Config):
-    daily_sim_limit: Annotated[int, Field(ge=1, le=5000)] | None = None
+    daily_sim_limit: Annotated[int, Field(ge=1, le=MAX_DAILY_SIMULATIONS)] | None = None
     track_weights: dict | None = None
     active_focus: list[Track] | None = None
     notes: Annotated[str, Field(max_length=4000)] | None = None
@@ -134,6 +134,7 @@ class ControlService:
                     for key in ("window_hours", "batch_count", "avg_batch_size", "total_simulations", "sims_per_hour")
                 },
                 "daily_sim_count": budget["total_used"], "daily_sim_limit": budget["effective_daily_limit"],
+                "platform_budget_exhausted": self.store.platform_budget_exhausted(day),
                 "automatic_theme_limit": budget["track_base_limits"]["theme"],
                 "automatic_total_limit": budget["automatic_total_limit"],
                 "reserve_sim_buffer": budget["reserve_sim_buffer"], "track_sim_counts": budget["track_used"],

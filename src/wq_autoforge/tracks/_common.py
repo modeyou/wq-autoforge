@@ -9,7 +9,8 @@ from uuid import uuid4
 from zipfile import BadZipFile
 
 from ..brain.client import BrainError, BrainHTTPError, CaptchaRequiredError, _BrainTransportError
-from ..gates.checks import parse_alpha_checks
+from ..db.store import DuplicateSimulation
+from ..gates.checks import check_evidence, parse_alpha_checks, signal_anomalies, signal_evidence
 from ..gates.correlation import ProdCorrCooldownError, compute_local_self_correlation, pnl_to_daily_returns
 from ..gates.ast_corrector import validate_fields
 from ..gates.field_quality import ranked_field_profiles
@@ -33,6 +34,10 @@ class RunInterrupted(RuntimeError):
 
 class BudgetExhausted(RuntimeError):
     pass
+
+
+class PlatformBudgetExhausted(RuntimeError):
+    """Unlike a local stage cap, a platform stop must unwind the entire seed."""
 
 
 def _fingerprint(expr, settings, mode):
@@ -91,12 +96,6 @@ def _flip_sign(expr: str) -> str:
     return f"-({text})"
 
 
-def _stage2_best(results):
-    sharpes = [abs(m["sharpe"]) for _, _, alpha, _ in results if (m := _metrics(alpha))["sharpe"] is not None]
-    two_ys = [checks.two_year_sharpe for _, _, _, checks in results if checks.two_year_sharpe is not None]
-    return (max(sharpes, default=0.0), max(two_ys, default=0.0))
-
-
 def _result_rank(result):
     _, _, alpha, checks = result
     metrics = _metrics(alpha)
@@ -144,44 +143,46 @@ def _settings_rank(result):
 
 
 def _stage2_progress(results):
-    ranked = _rank_results(results)
-    sharpes = [abs(m["sharpe"]) for _, _, alpha, _ in results if (m := _metrics(alpha))["sharpe"] is not None]
-    two_ys = [checks.two_year_sharpe for _, _, _, checks in results if checks.two_year_sharpe is not None]
-    fitness = [
-        metrics["fitness"] for _, _, alpha, _ in results
-        if (metrics := _metrics(alpha))["fitness"] is not None and (metrics["sharpe"] or 0) >= 1.2
-    ]
-    risk_gaps = []
-    for _, _, _, checks in results:
+    best = {"alpha_id": None, "score": None, "best_abs_sharpe": 0.0, "best_2y_sharpe": 0.0}
+    for _, _, alpha, checks in results:
+        m = _metrics(alpha)
+        sharpe = m["sharpe"]
+        if sharpe is None or signal_anomalies(alpha.get("is") or {}, checks.two_year_sharpe):
+            continue
         risk = checks.risk_neutralized or {}
         gaps = []
         for key, target in (("sharpe", 1.0), ("fitness", 0.7), ("margin", 0.0005)):
             value = number(risk.get(key))
             if value is not None:
                 gaps.append(max(0.0, (target - value) / target))
-        if gaps:
-            risk_gaps.append(max(gaps))
-    return {
-        "best_abs_sharpe": max(sharpes, default=0.0),
-        "best_2y_sharpe": max(two_ys, default=0.0),
-        "min_hard_fail_ra": ranked[0][3].hard_fail_ra_count if ranked else None,
-        "best_fitness": max(fitness, default=0.0),
-        "best_risk_neut_gap": min(risk_gaps) if risk_gaps else None,
-    }
+        risk_gap = max(gaps, default=None)
+        # Bound margin's contribution at +/-10bp; missing RA evidence cannot earn a clean score.
+        hard_fails = checks.hard_fail_ra_count if checks.checks_available else None
+        score = (sharpe + (m["fitness"] or 0) + (checks.two_year_sharpe or 0)
+                 + max(-1, min(1, (m["margin"] or 0) * 1000))
+                 - (hard_fails if hard_fails is not None else 1) - (risk_gap or 0))
+        if best["score"] is None or score > best["score"]:
+            best = {
+                "alpha_id": alpha["id"], "score": score, "sharpe": sharpe, "margin": m["margin"],
+                "best_abs_sharpe": abs(sharpe), "best_2y_sharpe": checks.two_year_sharpe or 0.0,
+                "two_year_sharpe": checks.two_year_sharpe, "min_hard_fail_ra": hard_fails,
+                "best_fitness": m["fitness"], "best_risk_neut_gap": risk_gap,
+            }
+    return best
 
 
 def _progress_made(previous, current):
-    if current["best_abs_sharpe"] >= previous["best_abs_sharpe"] + 0.03:
-        return True
-    if current["best_2y_sharpe"] >= previous["best_2y_sharpe"] + 0.03:
-        return True
-    if (previous["min_hard_fail_ra"] is not None and current["min_hard_fail_ra"] is not None
-            and current["min_hard_fail_ra"] <= previous["min_hard_fail_ra"] - 1):
-        return True
-    if current["best_fitness"] >= previous["best_fitness"] + 0.05:
-        return True
-    return (previous["best_risk_neut_gap"] is not None and current["best_risk_neut_gap"] is not None
-            and current["best_risk_neut_gap"] <= previous["best_risk_neut_gap"] - 0.05)
+    return current["score"] is not None and (
+        previous["score"] is None or current["score"] >= previous["score"] + 0.03
+    )
+
+
+def _progress_delta(parent, current):
+    keys = ("score", "sharpe", "best_fitness", "two_year_sharpe", "margin",
+            "min_hard_fail_ra", "best_risk_neut_gap")
+    return {"parent_alpha_id": parent["alpha_id"], "alpha_id": current["alpha_id"],
+            "delta": {key: round(current[key] - parent[key], 8) for key in keys
+                      if current.get(key) is not None and parent.get(key) is not None}}
 
 
 def _trim_prompt_payload(payload, keys, *, limit=10000):
@@ -323,8 +324,9 @@ class RegularTrackRunner:
         for row in shortlist:
             if self.ready:
                 self._b_reject(row[2]["id"], "not_needed_after_ready")
-            elif ready := self._qualify_b_tier(row):
-                self.ready.append(ready)
+            elif reviewed := self._qualify_b_tier(row):
+                self.reviewed.append(reviewed)
+                break
 
     def _b_reject(self, aid, gate, **evidence):
         self._event("B_TIER_SKIPPED", {"alpha_id": aid, "gate": gate, **evidence})
@@ -447,8 +449,12 @@ class RegularTrackRunner:
             return None
         return own if own is not None and own > 0.60 else None
 
-    def _release_undelivered_batch(self, ny_date, batch_id, reason, *, http_status=None):
-        released = self.store.rollback_undelivered_batch(ny_date, batch_id)
+    def _ensure_platform_quota(self, day):
+        if self.store.platform_budget_exhausted(day):
+            raise PlatformBudgetExhausted()
+
+    def _release_undelivered_batch(self, ny_date, batch_id, reason, *, http_status=None, platform_limit=False):
+        released = self.store.rollback_undelivered_batch(ny_date, batch_id, platform_limit=platform_limit)
         payload = {"batch_id": batch_id, "reason": reason, "released": released}
         if http_status is not None:
             payload["http_status"] = http_status
@@ -523,7 +529,6 @@ class RegularTrackRunner:
         if not unique:
             return []
         jobs = list(unique.values())
-        ny_date = ny_now().date().isoformat()
         batch = dict(
             batch_id=batch_id, run_id=run_id, phase=phase, sim_mode=sim_mode, status="RESERVED",
             settings_json=jobs[0]["settings_json"])
@@ -540,11 +545,23 @@ class RegularTrackRunner:
         try:
             with self._simulation_slot():
                 self._wait_ready()
-                count = self.store.reserve_simulations(
-                    ny_date, len(jobs), self.total_budget_limit(), jobs=jobs,
-                    track=self.track, track_limit=self.track_budget_limit(), batch=batch,
-                )
+                ny_date = ny_now().date().isoformat()
+                while jobs:
+                    try:
+                        count = self.store.reserve_simulations(
+                            ny_date, len(jobs), self.total_budget_limit(), jobs=jobs,
+                            track=self.track, track_limit=self.track_budget_limit(), batch=batch,
+                        )
+                        break
+                    except DuplicateSimulation as exc:
+                        jobs = [j for j in jobs if j["fingerprint"] != exc.args[0]]
+                        self._event("DUPLICATE_SIMULATION_SKIPPED", {"phase": phase, "fingerprint": exc.args[0]})
+                        if jobs:
+                            batch["settings_json"] = jobs[0]["settings_json"]
+                else:
+                    return []
                 if not count:
+                    self._ensure_platform_quota(ny_date)
                     raise BudgetExhausted()
                 reserved = True
                 self.batches += 1
@@ -557,6 +574,7 @@ class RegularTrackRunner:
                 submit_settings = job_settings_list[0] if uniform else job_settings_list
                 for attempt in range(4):
                     self._wait_ready()
+                    self._ensure_platform_quota(ny_date)
                     sent = True
                     try:
                         location = self.brain.submit_multi_simulation(
@@ -564,6 +582,8 @@ class RegularTrackRunner:
                         )
                         break
                     except BrainHTTPError as exc:
+                        if exc.daily_sim_limit_reached:
+                            raise PlatformBudgetExhausted() from exc
                         if exc.status_code != 429:
                             raise
                         sent = False
@@ -617,23 +637,32 @@ class RegularTrackRunner:
                 if actual_expr and _fingerprint(actual_expr, job_settings, sim_mode) != job["fingerprint"]:
                     raise BrainError("BRAIN returned a child expression that does not match its batch position")
                 checks = parse_alpha_checks(alpha)
+                summary = signal_evidence(alpha, checks, quick=sim_mode == "QUICK")
                 metrics = _metrics(alpha)
                 check_rows = (alpha.get("is") or {}).get("checks") or []
-                evidence = [dict(alpha_id=alpha_id, check_name=r["name"], result=r.get("result") or "MISSING",
-                                 limit_val=number(r.get("limit")), actual_val=number(r.get("value")))
-                            for r in check_rows] if alpha_id else []
+                evidence = check_evidence(alpha_id, check_rows) if alpha_id else []
+                if (alpha_id and self.track == "pyramid" and sim_mode == "FULL"
+                        and self.cfg.pyramid.require_risk_neutralized
+                        and (alpha.get("is") or {}).get("riskNeutralized") is None):
+                    summary["warnings"] = ["RN_UNAVAILABLE"]
+                    self._event("RN_UNAVAILABLE", {"alpha_id": alpha_id}, "WARNING")
                 self.store.finish_simulation(job["fingerprint"], dict(
                     alpha_id=alpha_id, status=status or ("COMPLETE" if alpha_id else "ERROR"),
                     **metrics, two_year_sharpe=checks.two_year_sharpe, operator_count=checks.operator_count,
                     single_dataset=int(checks.single_dataset),
                     failed_ra_count=checks.failed_ra_count if checks.checks_available else None,
                     failed_ppa_count=checks.failed_ppa_count if checks.checks_available else None,
-                    matches_themes=int(any(r["name"] == "MATCHES_THEMES" and r.get("result") == "PASS" for r in check_rows)),
+                    matches_themes=int(checks.matches_themes),
                     risk_neut_json=checks.risk_neutralized,
-                    raw_summary_json={"checks_available": checks.checks_available,
+                    raw_summary_json={**summary,
                                       "origin": self.origins.get(job["expression"]),
                                       **({"error_message": str(message)[:300]} if message else {})}), evidence)
                 if alpha_id and status not in _FAILURE:
+                    if summary["signal_anomalies"]:
+                        self._event("ANOMALOUS_SIGNAL_VETOED", {
+                            "alpha_id": alpha_id, "phase": phase, "triggers": summary["signal_anomalies"],
+                        }, "WARNING")
+                        continue
                     results.append((job["expression"], job_settings, {**alpha, "id": alpha_id}, checks))
             self.store.update_batch(batch_id, "COMPLETE")
             self.recent_errors = [*batch_errors, *self.recent_errors][:2]
@@ -653,6 +682,12 @@ class RegularTrackRunner:
             elif reserved:
                 self.store.update_batch(batch_id, "INTERRUPTED" if location else
                                         "SUBMIT_UNKNOWN" if sent else "NOT_SENT")
+            raise
+        except PlatformBudgetExhausted as exc:
+            if reserved and location is None:
+                self._release_undelivered_batch(ny_date, batch_id, type(exc).__name__,
+                                                http_status=getattr(exc.__cause__, "status_code", None),
+                                                platform_limit=True)
             raise
         except BudgetExhausted:
             raise
@@ -713,6 +748,7 @@ class RegularTrackRunner:
             raise ValueError("max_batches must be positive")
         self.seed, self.run_id, self.sleep = seed, uuid4().hex, sleep_fn
         self.ready, self.batches, self.max_batches, self.os_pool = [], 0, max_batches, None
+        self.reviewed = []
         self.recent_errors, self._local_pnl = [], {}
         self.origins, self.generation = {}, {}
         self._init_seed()
@@ -736,16 +772,17 @@ class RegularTrackRunner:
             raise
         except RunInterrupted as exc:
             reason, interrupted = str(exc), True
-        except BudgetExhausted:
-            reason = "NY automatic simulation budget exhausted"
-            if self.batches == 0 and not self.ready:
+        except (BudgetExhausted, PlatformBudgetExhausted) as exc:
+            platform = isinstance(exc, PlatformBudgetExhausted)
+            reason = "NY platform simulation budget exhausted" if platform else "NY automatic simulation budget exhausted"
+            if platform or (self.batches == 0 and not self.ready):
                 requeued, _ = self.store.requeue_seed_transient(
                     seed["seed_id"], retry_limit=None, lower_priority=False,
                 )
                 if requeued:
                     final, requeued_transient = "PENDING", True
                     self._event("SEED_REQUEUED_TRANSIENT", {
-                        "reason": "budget_exhausted", "error": "BudgetExhausted",
+                        "reason": "budget_exhausted", "error": type(exc).__name__,
                     })
             if not requeued_transient:
                 final = "DONE" if self.ready else "STUCK"
@@ -770,14 +807,16 @@ class RegularTrackRunner:
             self.store.finish_run(self.run_id, run_status)
             self.store.update_seed_status(seed["seed_id"], final, expected="RUNNING")
             self._event(f"{self.track.upper()}_RUN_FINISHED", {"status": final, "reason": reason,
-                                              "ready_count": len(self.ready), "batches": self.batches},
+                                              "ready_count": len(self.ready), "review_count": len(self.reviewed),
+                                              "batches": self.batches},
                         "WARNING" if final == "STUCK" else "INFO")
             self.store.remove_worker_activity(self.run_id)
         return {"run_id": self.run_id, "seed_id": seed["seed_id"], "status": final,
-                "reason": reason, "batches": self.batches, "candidates": self.ready}
+                "reason": reason, "batches": self.batches, "candidates": self.ready + self.reviewed}
 
     def _ensure_quota(self):
         day = ny_now().date().isoformat()
+        self._ensure_platform_quota(day)
         if (self.store.get_daily_sim_count(day) >= self.total_budget_limit()
                 or self.store.get_track_daily_sim_count(day, self.track) >= self.track_budget_limit()):
             raise BudgetExhausted()

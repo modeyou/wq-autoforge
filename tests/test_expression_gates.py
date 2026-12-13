@@ -26,6 +26,8 @@ def catalog():
         operator("and", "and(input1, input2)"),
         operator("group_rank", "group_rank(x, group)"),
         operator("vec_avg", "vec_avg(x)"),
+        operator("vec_sum", "vec_sum(x)"),
+        operator("divide", "divide(x, y)"),
         operator("hump", "hump(x, hump = 0.01)"),
         operator("bucket", 'bucket(rank(x), range=\u201c0, 1, 0.1\u201d, skipBoth=False)\n'
                  'or bucket(rank(x), buckets=\u201c2,5,6\u201d, skipBoth=False)'),
@@ -34,6 +36,15 @@ def catalog():
         operator("super_only", "super_only(x)", scope=("SUPER",)),
         operator("combo_only", "combo_only(x)", scope=("COMBO",)),
     ]})
+
+
+def test_vector_defences(catalog):
+    for expr in ("divide(vec_sum(sentiment), vec_avg(sentiment))", "rank(vec_sum(sentiment)/vec_avg(sentiment))"):
+        rejected = correct_expression(expr, catalog, field_meta=FIELDS)
+        assert not rejected.ok and "degenerate" in rejected.errors[0]
+    fixed = correct_expression("rank(sentiment)", catalog, field_meta=FIELDS)
+    assert fixed.fixed_expr == "rank(vec_avg(sentiment))" and fixed.operator_count == 2 and fixed.fixes_applied
+    assert not correct_expression("rank(rsk88_mfm_ase1_ind_x)", catalog).ok
 
 
 FIELDS = {

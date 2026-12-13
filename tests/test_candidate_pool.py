@@ -7,8 +7,8 @@ from wq_autoforge.gates.ast_corrector import expression_inventory, validate_fiel
 from wq_autoforge.ops.season_inventory import _season
 
 
-def candidate(store, aid, expr):
-    store.upsert_candidate(alpha_id=aid, track="theme", tier="B", region="USA", universe="TOP3000",
+def candidate(store, aid, expr, tier="A"):
+    store.upsert_candidate(alpha_id=aid, track="theme", tier=tier, region="USA", universe="TOP3000", atom_status="PASS",
                            delay=1, expression=expr, settings_json={}, metrics_json={"margin": .00061},
                            robustness_verdict="PASS", robustness_json={})
 
@@ -55,9 +55,24 @@ def test_inventory_and_projection(web):
     assert "after" not in client.post("/api/pool/basket", json={"ids": ["a"]}).json()
 
 
+def test_qualification_tabs_and_no_manual_promotion(web):
+    client, svc, _, factory = web
+    candidate(svc.store, "a", "rank(x)")
+    candidate(svc.store, "b", "rank(y)", tier="B")
+    svc.store.upsert_candidate(alpha_id="p", track="theme", tier="B", region="USA", universe="TOP3000",
+                               delay=1, expression="rank(z)", settings_json={}, metrics_json={},
+                               robustness_verdict="PASS", robustness_json={}, regular_status="FAIL",
+                               atom_status="FAIL", powerpool_status="PASS")
+    for status, aid in (("READY", "a"), ("REVIEW_B", "b"), ("PURE_PPA", "p")):
+        rows = client.post("/api/pool/search", json={"view": status}).json()["rows"]
+        assert len(rows) == 1 and rows[0]["alpha_id"] == aid and rows[0]["research_status"] == status
+    assert client.post("/api/candidates/b/status", json={"status": "READY"}).status_code == 422
+    factory.assert_not_called()
+
+
 def test_review_filters_and_history(web):
     client, svc, _, factory = web
-    candidate(svc.store, "test", "rank(ts_mean(x,10))")
+    candidate(svc.store, "test", "rank(ts_mean(x,10))", tier="B")
     with svc.store._connection() as db:
         db.execute("""WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<201)
                     INSERT INTO candidates(alpha_id,track,tier,region,universe,delay,expression,settings_json,

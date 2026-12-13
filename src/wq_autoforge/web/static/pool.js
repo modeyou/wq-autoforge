@@ -1,11 +1,13 @@
 const pool = (() => {
-  const views={all:'全部候选',premium:'精品 S/A',super:'Super 36/35',manual:'B 档待挑选',stable:'稳健通过',risk:'风险警告',history:'历史待复核'};
+  const views={all:'全部候选',READY:'READY 成品',REVIEW_B:'REVIEW_B 待复核',PURE_PPA:'PURE_PPA 纯池',
+    premium:'精品 S/A',super:'Super 36/35',stable:'稳健通过',risk:'风险警告',history:'历史待复核'};
   const categories={track:'赛道',status:'状态',tier:'档位',region:'地区',dataset_id:'数据集',robustness_verdict:'稳健性',
+    alpha_type:'Alpha 类型',atom_status:'Atom',regular_status:'Regular',powerpool_status:'Power Pool',research_status:'研究状态',
     universe:'股票池',delay:'Delay',theme_id:'主题',pyramid_key:'金字塔键',neutralization:'中性化',reason:'历史缺口'};
   const numbers={sharpe:'Sharpe',fitness:'Fitness',two_year:'2Y Sharpe',sub:'子池 Sharpe',margin:'Margin bp',
     turnover:'换手 %',returns:'收益 %',drawdown:'回撤 %',cv:'3Y CV',self_corr:'Self',prod_corr:'Prod',mutual_corr:'Mutual',
     operator_count:'算子数',operator_types:'算子种类',field_count:'独立字段',dataset_count:'数据集数',
-    new_operators:'新算子',new_fields:'新字段',decay:'Decay',truncation:'Truncation'};
+    new_operators:'新算子',new_fields:'新字段',decay:'Decay',truncation:'Truncation',theme_multiplier:'主题倍率'};
   const form=$('pool-form'), sort=$('pool-sort'), picked=new Set(), saved=$('pool-saved');
   const storage='autoforge.pool.filters.v1';
   let view='all',page=1,desc=true,request=0,revision=0;
@@ -115,9 +117,10 @@ const pool = (() => {
     const nav=$('pool-pages');nav.replaceChildren();
     if(page>1)nav.append(action('上一页',()=>{page--;return load();}));
     if(page<pages)nav.append(action('下一页',()=>{page++;return load();}));
-    const columns=['','alpha_id','region','sharpe','fitness','two_year','margin','turnover','operator_count',
+    const columns=['','alpha_id','status','region','sharpe','fitness','two_year','margin','turnover','operator_count',
       'operator_types','field_count','new_operators','new_fields','robustness_verdict','prod_corr','self_corr','mutual_corr',
-      'sub','cv','returns','drawdown','dataset_count','decay','neutralization','truncation','status','created_at'];
+      'atom_status','regular_status','powerpool_status','theme_multiplier','sub','cv','returns','drawdown',
+      'dataset_count','decay','neutralization','truncation','created_at'];
     const titles={...numbers,...categories,region:'地区 / 数据集',alpha_id:'档位 / Alpha',created_at:'生成日期'};
     const host=$('candidate-table');
     table(host,columns,data.rows.map(r=>{
@@ -180,10 +183,12 @@ const pool = (() => {
     if(!history){
       if(r.status!=='SUBMITTED')ops.append(action('标记已提交',()=>mark('SUBMITTED')));
       if(r.status!=='DISCARDED')ops.append(action('丢弃',()=>mark('DISCARDED'),'danger'));
-      if(r.track!=='super_alpha'&&r.status==='READY')ops.append(action('精修冲 S/A',async()=>{
+      if(r.track!=='super_alpha'&&['READY','REVIEW_B'].includes(r.status)&&r.research_status!=='REJECTED')ops.append(action('精修冲 S/A',async()=>{
         await api('candidates/'+id+'/polish',{});dialog.close();message('已加入精修队列：'+r.alpha_id);
       },'primary'));
     }
+    if(!history)grid('平台资格',['类型','Atom','Regular','Power Pool','主题倍率','研究状态'],
+      [[r.alpha_type,r.atom_status,r.regular_status,r.powerpool_status,r.theme_multiplier,r.research_status]]);
     block('表达式',r.expression);
     block('档位缺口与风险',[...r.gaps,...r.warnings].join('\n')||'未记录其他缺口');
     block('研究假设',r.hypothesis||r.description);
@@ -192,6 +197,8 @@ const pool = (() => {
       '独立字段 '+r.field_count+' · '+r.fields.join(', '),
       '新算子：'+(r.added_operators?.join(', ')??'未验证'),'新字段：'+(r.added_fields?.join(', ')??'未验证')
     ].join('\n'));
+    const themes=r.checks.filter(c=>c.check_name==='MATCHES_THEMES'&&c.raw_json);
+    if(themes.length)block('主题检查原文',themes.map(c=>c.raw_json).join('\n'));
     grid('全部检查',['Check','状态','实测','门槛'],r.checks.map(c=>[
       c.check_name,badge(c.result,c.result==='PASS'?'ok':c.result==='FAIL'?'bad':'warn'),c.actual_val,c.limit_val]));
     for(const [title,obj] of [['风险中性化',r.risk_neut_json],['稳健性',r.robustness_json],['模拟设置',r.settings_json],

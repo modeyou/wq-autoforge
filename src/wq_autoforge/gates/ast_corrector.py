@@ -95,12 +95,29 @@ def _param_name(name: str, spec: OperatorSpec) -> str:
     raise ValueError(f"{spec.name}: unknown or ambiguous parameter {name}")
 
 
+def _reject_vector_ratio(left, right):
+    if (isinstance(left, ast.Call) and isinstance(right, ast.Call)
+            and _operator_name(left.func) == "vec_sum" and _operator_name(right.func) == "vec_avg"
+            and len(left.args) == len(right.args) == 1
+            and ast.dump(left.args[0]) == ast.dump(right.args[0])):
+        raise ValueError("degenerate vec_sum(X) / vec_avg(X) ratio")
+
+
 class _ExpressionChecker(ast.NodeTransformer):
     def __init__(self, catalog: OperatorCatalog | None, scope: str = "REGULAR",
                  banned: frozenset[str] = frozenset(), fill_defaults: bool = False):
         self.catalog, self.scope, self.banned, self.fill_defaults = catalog, scope, banned, fill_defaults
         self.fixes: list[str] = []
         self.operators: list[str] = []
+        self.vector_fields = set()
+
+    def visit_Name(self, node):
+        if node.id.lower().startswith("rsk88_mfm_ase1_ind_"):
+            raise ValueError(f"{node.id}: blacklisted concentration trap")
+        if node.id not in self.vector_fields:
+            return node
+        self.fixes.append(f"VECTOR: {node.id} -> vec_avg({node.id})")
+        return self.visit_Call(ast.Call(func=ast.Name(id="vec_avg", ctx=ast.Load()), args=[node], keywords=[]))
 
     def _operator(self, name: str) -> OperatorSpec | None:
         self.operators.append(name)
@@ -121,9 +138,17 @@ class _ExpressionChecker(ast.NodeTransformer):
         spec = self._operator(name)
         if spec is not None:
             self._bind(node, spec)
-        node.args = [self.visit(arg) for arg in node.args]
+        def visit_input(arg):
+            if name.startswith("vec_") and isinstance(arg, ast.Name):
+                if arg.id in self.vector_fields:
+                    return arg
+            return self.visit(arg)
+
+        node.args = [visit_input(arg) for arg in node.args]
         for arg in node.keywords:
-            arg.value = self.visit(arg.value)
+            arg.value = visit_input(arg.value)
+        if name == "divide" and len(node.args) >= 2:
+            _reject_vector_ratio(*node.args[:2])
         return node
 
     def _bind(self, node: ast.Call, spec: OperatorSpec) -> None:
@@ -181,7 +206,10 @@ class _ExpressionChecker(ast.NodeTransformer):
         return ast.NodeTransformer.generic_visit(self, node)
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.BinOp:
-        return self._infix(node, [node.op])
+        node = self._infix(node, [node.op])
+        if isinstance(node.op, ast.Div):
+            _reject_vector_ratio(node.left, node.right)
+        return node
 
     def visit_BoolOp(self, node: ast.BoolOp) -> ast.BoolOp:
         return self._infix(node, [node.op] * (len(node.values) - 1))
@@ -273,6 +301,10 @@ def _validate(expr: str, checker: _ExpressionChecker, field_meta: dict[str, dict
     fields: list[str] = []
     datasets: list[str] = []
     try:
+        if checker.catalog and field_meta and checker.catalog.get("vec_avg"):
+            checker.vector_fields = {name for name, row in field_meta.items()
+                                     if isinstance(row, dict) and str(row.get("type")).upper() == "VECTOR"
+                                     and not name.lower().startswith("rsk88_mfm_ase1_ind_")}
         tree = checker.visit(_parse_expression(expr))
         fields, datasets, errors = _field_info(tree, field_meta, checker.catalog) if field_meta is not None else ([], [], [])
         fixed_expr = None if errors else _render(tree)

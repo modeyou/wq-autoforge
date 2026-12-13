@@ -68,11 +68,28 @@ class _BrainTransportError(BrainError):
 
 
 class BrainHTTPError(BrainError):
-    def __init__(self, method: str, status_code: int, retry_after: float | None):
+    def __init__(self, method: str, status_code: int, retry_after: float | None, *,
+                 daily_sim_limit_reached: bool = False):
         self.method = method
         self.status_code = status_code
         self.retry_after = retry_after
+        self.daily_sim_limit_reached = daily_sim_limit_reached
         super().__init__(f"BRAIN {method} returned HTTP {status_code}")
+
+
+def _daily_sim_rejection(value) -> bool:
+    """Only classify explicit day-limit evidence; never retain the response body."""
+    if isinstance(value, dict):
+        return any(_daily_sim_rejection(v) for k, v in value.items() if k.casefold() in _CHALLENGE_KEYS)
+    if isinstance(value, list):
+        return any(_daily_sim_rejection(v) for v in value)
+    if not isinstance(value, str):
+        return False
+    words = set(re.findall(r"[a-z]+", value.casefold()))
+    return bool(words & {"day", "daily", "today"}
+                and words & {"limit", "quota", "cap"}
+                and words & {"exceeded", "reached", "exhausted", "depleted"}
+                and not words & {"concurrent", "concurrency", "rate", "not"})
 
 
 class CaptchaRequiredError(BrainError):
@@ -410,6 +427,13 @@ class BrainClient:
                     retries += 1
                     time.sleep(wait)
                     continue
+            if method == "POST" and path == "/simulations" and 400 <= response.status_code < 500:
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = response.text
+                if _daily_sim_rejection(body):
+                    raise BrainHTTPError(method, response.status_code, wait, daily_sim_limit_reached=True)
             self._ensure_success(method, response)
             return response
 
