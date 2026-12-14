@@ -113,3 +113,24 @@ def test_dead_dataset_requires_two_runs_and_real_repeated_evidence(tmp_path):
     assert {row["dataset_id"] for row in memory["dead_datasets_cooldown"]} == {
         "weak_repeat", "error_repeat",
     }
+
+
+def test_recommendations_ignore_historical_anomalies_and_need_complete_evidence(tmp_path):
+    store = AutoforgeStore(tmp_path / "mem.sqlite")
+    store.upsert_run(run_id="r", track="theme", status="STUCK", objective="test", budget_total=6)
+
+    def record(aid, **metrics):
+        fields = dict(sharpe=5, returns=.125, failed_ra_count=0, two_year_sharpe=2)
+        store.record_simulation(fingerprint=aid, alpha_id=aid, run_id="r", expression="rank(x)",
+                                settings_json={}, status="COMPLETE", **{**fields, **metrics})
+
+    record("bad")
+    store.record_check(alpha_id="bad", check_name="CONCENTRATED_WEIGHT", result="FAIL")
+    record("missing", two_year_sharpe=None)
+    record("flat", two_year_sharpe=0)
+    record("low", returns=.001)
+    record("unknown", failed_ra_count=None)
+    assert not build_research_memory(store)["promising_to_iterate"]
+    record("strong", sharpe=2.5, failed_ra_count=2)
+    record("better", sharpe=2, failed_ra_count=0)
+    assert build_research_memory(store)["promising_to_iterate"][0]["best_sim"]["alpha_id"] == "better"

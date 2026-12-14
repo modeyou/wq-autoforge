@@ -249,12 +249,21 @@ def test_get_retries_are_bounded_and_long_retry_after_is_respected(tmp_path, mon
     ({"detail": "Rate limit exceeded"}, False),
     ({"detail": "Daily quota not reached"}, False),
 ])
-def test_explicit_platform_daily_limit_only(tmp_path, body, exhausted):
+def test_explicit_platform_daily_limit_only(tmp_path, body, exhausted, monkeypatch):
+    sleep = Mock()
+    monkeypatch.setattr("wq_autoforge.brain.client.time.sleep", sleep)
     probe = client(tmp_path, auth(), ("POST", "/simulations", response(429, body)))
     with pytest.raises(BrainHTTPError) as error:
         probe.submit_single_simulation("rank(close)", {})
     assert error.value.daily_sim_limit_reached is exhausted
+    sleep.assert_not_called()
     assert str(error.value) == "BRAIN POST returned HTTP 429"
+
+
+def test_submission_check_uses_read_only_endpoint(tmp_path):
+    payload = {"is": {"checks": [{"name": "REGULAR_SUBMISSION", "result": "PENDING"}]}}
+    probe = client(tmp_path, auth(), ("GET", "/alphas/a/check", response(200, payload)))
+    assert probe.get_submission_check("a") == payload
 
 
 @pytest.mark.parametrize("status", [401, 429, 502])

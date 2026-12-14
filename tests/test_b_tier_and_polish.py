@@ -91,7 +91,7 @@ def test_theme_b_tier_captures_low_fitness_submittable_alpha_and_polishes(tmp_pa
     assert out["status"] == "DONE" and out["candidates"] == ["a1_0"]
     cand = store.get_candidate("a1_0")
     assert cand["tier"] == "B" and cand["status"] == "REVIEW_B" and brain.tagging[0][1]["color"] == "YELLOW"
-    assert cand["theme_multiplier"] == 3 and cand["atom_status"] == "PASS"
+    assert cand["theme_multiplier"] == 3 and cand["atom_status"] == "UNKNOWN"
     with store._connection() as db:
         assert db.execute("""SELECT json_extract(raw_json, '$.themes[0].multiplier') FROM checks
                              WHERE check_name='MATCHES_THEMES'""").fetchone()[0] == 3
@@ -134,6 +134,8 @@ def test_worker_recovers_remote_complete_full_batch_and_enqueues_polish(root):
     pending = store.list_idea_seeds("PENDING", "pyramid")
     assert len(pending) == 1 and pending[0]["stop_criteria_json"]["polish_of"] == "N1L75Mee"
     assert store.list_events(event_type="INTERRUPTED_BATCH_RECOVERED")
+    worker._recover_completed_full_batch(brain, store.get_batch("b1"))
+    assert store.list_idea_seeds("PENDING", "pyramid") == pending and not store.list_candidates()
 
 
 def test_manual_polish_endpoint_enqueues_seed(root):
@@ -183,7 +185,7 @@ def test_full_strong_negative_sharpe_triggers_auto_sign_flip_batch(tmp_path):
             alpha["is"].update(sharpe=-3.89, fitness=-1.71, margin=-0.000385)
             alpha["is"]["checks"] = [
                 {"name": "LOW_SHARPE", "result": "FAIL", "value": -3.89, "limit": 1.58},
-                {"name": "LOW_2Y_SHARPE", "result": "FAIL", "value": 0.25, "limit": 1.58},
+                {"name": "LOW_2Y_SHARPE", "result": "FAIL", "value": -1.8, "limit": 1.58},
             ]
         else:
             alpha["is"].update(sharpe=3.89, fitness=1.71, margin=0.0007)
@@ -203,6 +205,7 @@ def test_quick_negative_sharpe_promotes_without_double_negation(tmp_path):
         code = (alpha.get("regular") or {}).get("code") or ""
         if code.startswith("-"):
             alpha["is"].update(sharpe=-2.40, fitness=-1.20, margin=-0.0005)
+            alpha["is"]["checks"][-1].update(value=-1.8, result="FAIL")
         else:
             alpha["is"].update(sharpe=2.40, fitness=1.35, margin=0.0008)
 

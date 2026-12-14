@@ -76,6 +76,14 @@ def _scorecard(results, *, limit=6):
     return rows
 
 
+def _axis_variants(settings, neuts, decays):
+    from itertools import zip_longest
+
+    neutral = ({**settings, "neutralization": n} for n in neuts if n != settings["neutralization"])
+    decay = ({**settings, "decay": d} for d in decays if d != settings["decay"])
+    return [v for pair in zip_longest(neutral, decay) for v in pair if v is not None]
+
+
 def _flip_sign(expr: str) -> str:
     """Deterministically invert an expression's sign without adding redundant double negation."""
     text = expr.strip()
@@ -209,7 +217,7 @@ def _enqueue_polish_seed(store, parent_seed: dict, *, alpha_id: str, expr: str, 
                          source: str = "auto_polish", priority: int = 78) -> str | None:
     """Enqueue at most one follow-up FULL polish seed (with up to 3 diverse prototypes) for a near-pass or B-tier alpha."""
     parent_criteria = parent_seed.get("stop_criteria_json") or {}
-    if parent_criteria.get("polish_of"):
+    if parent_criteria.get("polish_of") or store.research_blocked(alpha_id):
         return None
     for row in store.list_idea_seeds(limit=200):
         if (row.get("stop_criteria_json") or {}).get("polish_of") == alpha_id:
@@ -301,11 +309,77 @@ class RegularTrackRunner:
     def _init_seed(self):
         pass
 
+    def _promoted_full_jobs(self, promoted, scores):
+        valid = self._valid(promoted, "FULL", allow_tuning=True)
+        if not valid:
+            return [], self.settings
+        if len(valid) >= 6:
+            return valid, self.settings
+        jobs = [(expr, dict(self.settings)) for expr in valid]
+        anchors = []
+        for expr, sharpe in sorted(scores, key=lambda item: -abs(item[1])):
+            fixed = self._valid(
+                [_flip_sign(expr) if sharpe < 0 else expr], "FULL", allow_tuning=True,
+            )
+            if fixed and fixed[0] not in anchors:
+                anchors.append(fixed[0])
+            if len(anchors) == 2:
+                break
+        controls = _axis_variants(self.settings, self.neuts, (2, 4, 8, 16, 20))
+        for variant in controls[:6]:
+            jobs.extend((expr, variant) for expr in anchors)
+        packed, seen = [], set()
+        for expr, settings in jobs:
+            key = (expr, settings.get("decay"), settings.get("neutralization"))
+            if key not in seen:
+                seen.add(key)
+                packed.append((expr, settings))
+            if len(packed) == 10:
+                break
+        return [item[0] for item in packed], [item[1] for item in packed]
+
+    def _submission_check(self, alpha, parsed, theme_id=None):
+        aid = alpha["id"]
+        evidence = parsed.qualification(alpha, theme_id)
+        try:
+            receipt = self._brain("get_submission_check", aid)
+        except CaptchaRequiredError:
+            raise
+        except BrainError as exc:
+            receipt = {"result": "PENDING", "unavailable": type(exc).__name__,
+                       "http_status": getattr(exc, "status_code", None)}
+        if not isinstance(receipt, dict) or receipt.get("id", aid) != aid:
+            raise BrainError("Invalid submission check response")
+        section = receipt.get("is") or {}
+        if not isinstance(section, dict):
+            raise BrainError("Invalid submission check section")
+        rows = section.get("checks", receipt.get("checks", []))
+        final = parse_alpha_checks({"is": {"checks": rows}})
+        states = {r.get("result") for r in rows or []}
+        states.update(receipt[k] for k in ("status", "result") if k in receipt)
+        if states & {"FAIL", "FAILED", "REJECTED"} or final.warning_traps:
+            state = "FAIL"
+        elif states == {"PASS"}:
+            state = "PASS"
+        elif states and states <= {"PASS", "PENDING"}:
+            state = "PENDING"
+        else:
+            state = "UNKNOWN"
+        self.store.record_check(alpha_id=aid, check_name="SUBMISSION_CHECK", result=state,
+                                raw_json=receipt)
+        if state in {"FAIL", "UNKNOWN"}:
+            self._event("CANDIDATE_REJECTED", {"alpha_id": aid, "gate": "submission_check"})
+            return None
+        for key in ("regular_status", "atom_status", "powerpool_status"):
+            if getattr(final, key) != "UNKNOWN":
+                evidence[key] = getattr(final, key)
+        return evidence, {"submission_check_pending": state != "PASS", "submission_check": state}
+
     def _audit_b(self, results, expensive_audited):
         eligible, seen, skipped = [], set(), []
         for row in results:
             aid = row[2]["id"]
-            if aid in seen:
+            if aid in seen or self.store.research_blocked(aid):
                 continue
             seen.add(aid)
             if aid in expensive_audited:

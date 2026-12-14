@@ -175,6 +175,8 @@ class AutoforgeWorker:
             return
         try:
             children = brain.fetch_multi_simulation_result(location)
+        except CaptchaRequiredError:
+            raise
         except (BrainError, ValueError, TypeError):
             return
         if not isinstance(children, list):
@@ -211,6 +213,10 @@ class AutoforgeWorker:
                     self.store.record_check(**row)
             elif existing["status"] != "COMPLETE":
                 self.store.finish_simulation(fp, payload, check_rows)
+            else:
+                continue
+            if self.store.research_blocked(aid) or self.store.get_candidate(aid):
+                continue
             if summary["signal_anomalies"]:
                 self.store.log_event("ANOMALOUS_SIGNAL_VETOED", {
                     "alpha_id": aid, "phase": "RECOVERY", "triggers": summary["signal_anomalies"],
@@ -231,7 +237,7 @@ class AutoforgeWorker:
                 )
         review_ids = []
         for aid, expr, alpha, checks in recovered:
-            if not checks.checks_available or checks.hard_fail_ra_count != 0:
+            if not checks.ra_available or checks.ra_pending or checks.hard_fail_ra_count != 0:
                 continue
             failed = [row for row in checks.failed_items if row.get("failed_ra") or row.get("failed_ppa")]
             if failed:

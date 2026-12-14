@@ -143,7 +143,26 @@ def _fields(rows, *, limit=6):
     return [public_field_profile(profile) for profile in ranked_field_profiles(rows, limit=limit)]
 
 
-def _theme_datasets(brain, themes, dead, field_meta_by_scope=None):
+def _new_operators(catalog, used, banned, day):
+    from itertools import zip_longest
+
+    available = catalog.valid_names() - set(used) - set(banned) - PYRAMID_BANNED_OPERATORS
+    families = [[], [], [], []]
+    for name in sorted(available):
+        if re.search(r"(^|_)(a?(sin|cos|tan)h?|arc(sin|cos|tan)|bit\w*|xor|[lr]shift|left_shift|right_shift)($|_)", name):
+            continue
+        group = (0 if name.startswith("ts_") else 1 if name.startswith("group_") else
+                 2 if name in {"rank", "zscore", "normalize", "scale", "quantile", "winsorize"} else 3)
+        families[group].append(name)
+    for family in families:
+        start = day.toordinal() % (len(family) or 1)
+        family[:] = family[start:] + family[:start]
+    priority = [op for group in zip_longest(*families[:3]) for op in group if op]
+    return (priority + families[3])[:12]
+
+
+def _theme_datasets(brain, themes, dead, field_meta_by_scope=None, *, existing_pending=(), store=None):
+    pending = {tuple(key[-2:]) for key in existing_pending}
     scopes = defaultdict(list)
     recommendations = defaultdict(set)
     for theme in themes:
@@ -167,14 +186,18 @@ def _theme_datasets(brain, themes, dead, field_meta_by_scope=None):
         for did in recommendations[scope]:
             options.setdefault(did, {"id": did})
         for did, row in options.items():
-            if (region, did) in dead:
+            if (region, did) in dead or (region, did) in pending:
                 continue
             recent = max(str(row.get(k) or "")[:10] for k in
                          ("dateCreated", "dateUpdated", "lastUpdated", "dateModified"))
             ranked.append((did in recommendations[scope], recent, number(row.get("coverage")) or 0,
                            scope, did))
     datasets = []
-    for _, _, _, scope, did in sorted(ranked, reverse=True)[:10]:
+    cursor = store.get_runtime_kv("theme_dataset_cursor", 0) if store else 0
+    ranked.sort(reverse=True)
+    start = cursor % (len(ranked) or 1)
+    page = (ranked[start:] + ranked[:start])[:10]
+    for _, _, _, scope, did in page:
         region, universe = scope
         rows = _rows(brain.get_datafields(region=region, universe=universe, delay=1, theme=True,
                                           dataset_id=did, limit=50), "results")
@@ -187,6 +210,8 @@ def _theme_datasets(brain, themes, dead, field_meta_by_scope=None):
                 }
             datasets.append({"region": region, "universe": universe, "delay": 1, "dataset_id": did,
                              "theme_ids": scopes[scope], "fields": fields})
+    if store and page:
+        store.set_runtime_kv("theme_dataset_cursor", (start + len(page)) % len(ranked))
     return datasets
 
 
@@ -549,13 +574,14 @@ class CommanderRefiller:
         memory = build_research_memory(self.store, limit_runs=50)
         dead = {(row["region"], row["dataset_id"]) for row in memory["dead_datasets_cooldown"]}
         existing_pending = {(s["track"], s["region"], s["dataset_id"])
-                            for s in self.store.list_idea_seeds("PENDING", limit=200)}
+                            for s in self.store.list_idea_seeds("PENDING", limit=None)}
         field_meta_by_scope = {}
         self._check_captcha()
         with self.brain_factory(data_dir=self.data) as client:
             brain = CaptchaReadGuard(self.store, client)
             themes = sorted(list_active_themes(brain), key=lambda t: -(number(t.get("multiplier")) or 0))[:2]
-            theme_data = _theme_datasets(brain, themes, dead, field_meta_by_scope)
+            theme_data = _theme_datasets(brain, themes, dead, field_meta_by_scope,
+                                         existing_pending=existing_pending, store=self.store)
             targets = pyramid_targets(brain, current_ny_season(), tracks.pyramid.pyramid_complete_count)
             pyramid_data = _pyramid_datasets(brain, targets, dead, field_meta_by_scope)
             catalog = OperatorCatalog.from_platform_json(brain.get_operators())
@@ -563,8 +589,8 @@ class CommanderRefiller:
             if "pyramid" in plan.active_focus:
                 inventory = _inventory(brain, current_ny_season())
                 if not inventory["issues"]:
-                    new_operators = sorted(catalog.valid_names() - set(inventory["operators"])
-                                           - set(tracks.pyramid.banned_operators) - PYRAMID_BANNED_OPERATORS)[:12]
+                    new_operators = _new_operators(catalog, inventory["operators"],
+                                                   tracks.pyramid.banned_operators, ny_now().date())
                 if not new_operators:
                     self.store.log_event("PYRAMID_NEW_OPERATORS_UNAVAILABLE",
                                          {"issues": inventory["issues"]}, level="WARNING")

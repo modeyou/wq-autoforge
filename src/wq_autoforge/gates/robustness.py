@@ -8,7 +8,7 @@ from datetime import date
 from statistics import fmean, pstdev
 from typing import TYPE_CHECKING, Any, Literal
 
-from .checks import _number
+from .checks import _number, yearly_rows
 from .correlation import pnl_to_daily_returns
 
 if TYPE_CHECKING:
@@ -34,26 +34,8 @@ class RobustnessReport:
 
 
 def _recent_sharpes(yearly_stats: Any) -> tuple[list[int], list[float]]:
-    """Accept named rows or the BRAIN schema and positional records."""
-    columns = None
-    rows = yearly_stats
-    if isinstance(yearly_stats, dict):
-        rows = yearly_stats.get("records")
-        properties = (yearly_stats.get("schema") or {}).get("properties")
-        if properties is not None:
-            columns = [prop["name"] for prop in properties]
-            if len(columns) != len(set(columns)):
-                raise ValueError("yearly schema has duplicate columns")
-    if not isinstance(rows, list):
-        raise ValueError("yearly records are missing")
     years = {}
-    for row in rows:
-        if isinstance(row, (list, tuple)) and columns is not None and len(row) == len(columns):
-            row = dict(zip(columns, row))
-        if not isinstance(row, dict):
-            raise ValueError("yearly record does not match its schema")
-        if str(row.get("stage", "IS")).upper() != "IS":
-            continue
+    for row in yearly_rows(yearly_stats):
         year_label = str(row.get("year"))
         if not year_label.isascii() or not year_label.isdigit() or len(year_label) != 4:
             raise ValueError("IS record is missing a calendar year")

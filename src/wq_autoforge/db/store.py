@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any, Literal, get_args
 
 from ..config import Track
+from ..gates.checks import parse_alpha_checks, pure_ppa_evidence
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _TRACKS = get_args(Track)
 RuntimeStatus = Literal["RUNNING", "PAUSED", "PAUSED_CAPTCHA", "STOPPED"]
 SEED_STATUSES = {"PENDING", "RUNNING", "DONE", "STUCK", "EXHAUSTED", "CANCELLED"}
@@ -190,42 +191,56 @@ def _ny_date_key(ny_date: str) -> str:
     return f"daily_sim_count:{ny_date}"
 
 
-def _upgrade_candidates(db):
-    from ..gates.checks import parse_alpha_checks
-
+def _upgrade_candidates(db, previous):
+    if previous:
+        # Preserve the source table for rollback. No other table references candidates.
+        old = "candidates_before_v3"
+        db.execute(f"ALTER TABLE candidates RENAME TO {old}")
+        db.execute(next(s for s in _SCHEMA.split(";") if "CREATE TABLE IF NOT EXISTS candidates" in s))
     for column in (
         "alpha_type TEXT NOT NULL DEFAULT 'REGULAR' CHECK(alpha_type IN ('REGULAR','SUPER','REGION_AGNOSTIC'))",
-        "atom_status TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK(atom_status IN ('PASS','FAIL','UNKNOWN'))",
+        "atom_status TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK(atom_status IN ('PASS','FAIL','PENDING','UNKNOWN'))",
         "regular_status TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK(regular_status IN ('PASS','FAIL','PENDING','UNKNOWN'))",
         "powerpool_status TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK(powerpool_status IN ('PASS','FAIL','PENDING','UNKNOWN'))",
         "theme_multiplier REAL",
         "research_status TEXT NOT NULL DEFAULT 'UNKNOWN'",
     ):
         db.execute(f"ALTER TABLE candidates ADD COLUMN {column}")
+    if previous:
+        previous_columns = {c["name"] for c in db.execute("PRAGMA table_info(candidates_before_v3)")}
+        columns = ", ".join(r["name"] for r in db.execute("PRAGMA table_info(candidates)")
+                            if r["name"] in previous_columns)
+        db.execute(f"INSERT INTO candidates ({columns}) SELECT {columns} FROM {old}")
     for row in db.execute("SELECT * FROM candidates").fetchall():
         aid = row["alpha_id"]
-        sim = db.execute("SELECT single_dataset FROM simulations WHERE alpha_id=? ORDER BY sim_id DESC LIMIT 1",
+        sim = db.execute("SELECT single_dataset,operator_count,sharpe FROM simulations WHERE alpha_id=? ORDER BY sim_id DESC LIMIT 1",
                          (aid,)).fetchone()
         checks = []
         for c in db.execute("SELECT * FROM checks WHERE alpha_id=? ORDER BY id", (aid,)):
             checks.append(json.loads(c["raw_json"]) if c["raw_json"] and c["check_name"] == "MATCHES_THEMES"
                           else dict(name=c["check_name"], result=c["result"], value=c["actual_val"]))
-        alpha = {"is": {"checks": checks}, "classifications": ["SINGLE_DATASET"] if sim and sim[0] else [],
-                 "type": "SUPER" if row["track"] == "super_alpha" else "REGULAR"}
+        metrics = json.loads(row["metrics_json"])
+        alpha = {"is": {"checks": checks, "sharpe": metrics.get("sharpe", sim[2] if sim else None)},
+                 "regular": {"operatorCount": sim[1] if sim else metrics.get("operator_count")},
+                 "classifications": ["SINGLE_DATASET"] if sim and sim[0] else [],
+                 "type": "SUPER" if row["track"] == "super_alpha" else row["alpha_type"]}
         parsed = parse_alpha_checks(alpha)
         evidence = parsed.qualification(alpha, row["theme_id"])
         status = row["status"]
-        research = status
-        if status == "READY":
-            if row["tier"] == "B":
-                status = "REVIEW_B"
+        if evidence["theme_multiplier"] is None:
+            evidence["theme_multiplier"] = row["theme_multiplier"]
+        research = row["research_status"]
+        if status in {"READY", "REVIEW_B", "PURE_PPA"}:
+            if row["robustness_verdict"] == "REJECT" or research == "REJECTED":
+                status = "REJECTED"
             elif parsed.pure_ppa:
                 status = "PURE_PPA"
-            elif row["robustness_verdict"] == "REJECT" or not parsed.ra_available or parsed.ra_pending or (
-                parsed.failed_ra_count or not _eligible_tier(dict(row), evidence)
-            ):
+            elif row["tier"] == "B" or status != "READY":
+                status = "REVIEW_B"
+            elif (not parsed.ra_available or parsed.ra_pending or parsed.failed_ra_count
+                  or not _eligible_tier(dict(row), evidence)):
                 status = "REJECTED"
-            research = "REJECTED" if row["robustness_verdict"] == "REJECT" else status
+            research = status
         db.execute("""UPDATE candidates SET alpha_type=:alpha_type, atom_status=:atom_status,
                       regular_status=:regular_status, powerpool_status=:powerpool_status,
                       theme_multiplier=:theme_multiplier, research_status=:research, status=:status
@@ -235,8 +250,15 @@ def _upgrade_candidates(db):
 def _eligible_tier(row, evidence):
     if row["track"] == "super_alpha":
         return row["tier"] in {"35", "36"} and evidence.get("alpha_type") == "SUPER"
-    return row["tier"] in {"S+", "S", "A"} and "PASS" in (
-        evidence.get("atom_status"), evidence.get("regular_status"))
+    report = row["robustness_json"]
+    if isinstance(report, str):
+        report = json.loads(report)
+    if evidence.get("regular_status") == "FAIL" and evidence.get("atom_status") != "PASS":
+        return False
+    return row["tier"] in {"S+", "S", "A"} and (
+        "PASS" in (evidence.get("atom_status"), evidence.get("regular_status"))
+        or report.get("submission_check") in {"PASS", "PENDING"}
+        and row.get("prod_corr") is not None and row.get("self_corr") is not None)
 
 
 class DuplicateSimulation(Exception):
@@ -258,8 +280,8 @@ class AutoforgeStore:
                     if statement.strip():
                         db.execute(statement)
             db.execute("CREATE INDEX IF NOT EXISTS checks_by_alpha ON checks(alpha_id)")
-            if version is None or version[0] == "1":
-                _upgrade_candidates(db)
+            if version is None or version[0] in {"1", "2"}:
+                _upgrade_candidates(db, version[0] if version else None)
                 db.execute("INSERT OR REPLACE INTO schema_meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
             elif version[0] != str(SCHEMA_VERSION):
                 raise RuntimeError(f"Unsupported SQLite schema version: {version[0]}")
@@ -341,10 +363,12 @@ class AutoforgeStore:
         if status not in CANDIDATE_STATUSES:
             raise ValueError(f"Invalid candidate status: {status}")
         if status in {"READY", "REVIEW_B", "PURE_PPA"}:
-            if fields["robustness_verdict"] == "REJECT":
+            if fields["robustness_verdict"] == "REJECT" or self.research_blocked(fields["alpha_id"]):
                 raise ValueError("Robustness REJECT cannot enter the candidate pool")
-            pure = (fields.get("powerpool_status") == "PASS" and fields.get("regular_status") == "FAIL"
-                    and fields.get("atom_status") == "FAIL")
+            report = fields["robustness_json"]
+            pure = pure_ppa_evidence(fields.get("regular_status"), fields.get("atom_status"),
+                                     fields.get("powerpool_status"), local_ppa=report.get("local_ppa") is True,
+                                     ra_failed=report.get("ra_failed") is True)
             if pure:
                 status = "PURE_PPA"
             elif status == "PURE_PPA":
@@ -476,7 +500,20 @@ class AutoforgeStore:
             counts.pop(seed_id, None)
             self._set_state(db, "seed_transient_retries", counts)
 
+    def research_blocked(self, alpha_id):
+        with self._connection() as db:
+            return bool(db.execute("""
+                SELECT 1 FROM candidates WHERE alpha_id=? AND
+                   (robustness_verdict='REJECT' OR research_status='REJECTED' OR status='DISCARDED')
+                UNION ALL SELECT 1 FROM events WHERE event_type IN ('CANDIDATE_REJECTED','B_TIER_SKIPPED')
+                  AND json_extract(payload_json,'$.alpha_id')=?
+                  AND (json_extract(payload_json,'$.report.verdict')='REJECT'
+                       OR json_extract(payload_json,'$.gate')='submission_check') LIMIT 1
+            """, (alpha_id, alpha_id)).fetchone())
+
     def update_candidate_status(self, alpha_id: str, status: str) -> None:
+        if status in {"READY", "REVIEW_B", "PURE_PPA"} and self.research_blocked(alpha_id):
+            raise ValueError("Rejected candidate")
         if status not in {"SUBMITTED", "DISCARDED"}:
             candidate = self.get_candidate(alpha_id)
             if candidate and status != candidate["research_status"]:

@@ -721,7 +721,7 @@ def test_scout_field_meta_preflight_repairs_unwrapped_vector(root, setup, monkey
         {"name": "vec_avg", "scope": ["REGULAR"], "level": "ALL", "definition": "vec_avg(x)"},
     ]
 
-    def theme_with_meta(_brain, _themes, _dead, field_meta_by_scope):
+    def theme_with_meta(_brain, _themes, _dead, field_meta_by_scope, **kwargs):
         field_meta_by_scope[("USA", "TOP1000", 1, "fresh")] = {
             "vector_field": {"id": "vector_field", "type": "VECTOR", "dataset": {"id": "fresh"}},
         }

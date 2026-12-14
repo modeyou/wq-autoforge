@@ -39,7 +39,13 @@ def _alpha(alpha_id, *, sharpe, fitness, hard_fail=False, risk=None):
 
 def test_signal_boundaries_and_progress_on_one_candidate(tmp_path):
     assert signal_anomalies({"turnover": .9}, 0, quick=True)
-    assert not signal_anomalies({"turnover": .89}, 0, quick=True)
+    assert "ZERO_2Y_SHARPE" in signal_anomalies({"turnover": .89}, 0, quick=True)
+    assert "REVERSED_2Y_DIRECTION" in signal_anomalies({"sharpe": -3.89}, .25)
+    assert not signal_anomalies({"sharpe": -2.2}, -1.8)
+    assert "NONPOSITIVE_2Y_SHARPE" in signal_anomalies({"sharpe": 2.2}, -1.8)
+    assert "RECENT_YEARS_FLAT" in signal_anomalies({"yearlyStats": {
+        "schema": {"properties": [{"name": k} for k in ("year", "returns", "shortCount", "longCount")]},
+        "records": [[2025, 0, 0, 0]]}}, 1)
     assert signal_anomalies({}, -1)
     assert signal_anomalies({"longCount": 25, "shortCount": 24}, 1)
     assert signal_anomalies({"turnover": .95, "checks": [

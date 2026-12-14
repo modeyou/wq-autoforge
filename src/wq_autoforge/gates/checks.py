@@ -28,6 +28,13 @@ _WARNING_TRAPS = frozenset({"CONCENTRATED_WEIGHT", "LOW_2Y_SHARPE", "LOW_SHARPE"
 _NON_FAILURE_STATES = {"PASS", "PENDING"}
 
 
+def pure_ppa_evidence(regular, atom, powerpool, *, local_ppa=False, ra_failed=False):
+    if atom == "PASS" or regular == "PASS" or powerpool == "FAIL":
+        return False
+    return ((regular == "FAIL" or ra_failed) and
+            (local_ppa or (powerpool == "PASS" and atom == "FAIL")))
+
+
 @dataclass(frozen=True)
 class ParsedChecks:
     failed_ra_count: int
@@ -49,6 +56,7 @@ class ParsedChecks:
     powerpool_status: str = "UNKNOWN"
     ra_pending: bool = False
     ra_available: bool = False
+    local_ppa: bool = False
 
     @property
     def matched_themes(self):
@@ -56,7 +64,8 @@ class ParsedChecks:
 
     @property
     def pure_ppa(self):
-        return self.powerpool_status == "PASS" and self.regular_status == self.atom_status == "FAIL"
+        return pure_ppa_evidence(self.regular_status, self.atom_status, self.powerpool_status,
+                                 local_ppa=self.local_ppa, ra_failed=self.hard_fail_ra_count > 0)
 
     def qualification(self, alpha, theme_id=None, *, default_type="REGULAR"):
         multipliers = [_number(t.get("multiplier")) for t in self.themes
@@ -143,15 +152,22 @@ def parse_alpha_checks(alpha_details: dict[str, Any]) -> ParsedChecks:
     atom = _status(checks or [], {"ATOM", "ATOM_SUBMISSION"})
     if labels & {"MULTIDATASET", "MULTIPLEDATASETS", "MULTIDATASETS"}:
         atom = "FAIL"
-    elif single_dataset and atom == "UNKNOWN":
-        atom = "PASS"
-    powerpool = _status(checks or [], {"POWER_POOL_CORRELATION", "POWER_POOL_SUBMISSION"})
-    if ppa_count and powerpool != "PENDING":
+    if any(r["name"] in {"CONCENTRATED_WEIGHT", "LOW_2Y_SHARPE", "LOW_SHARPE"}
+           and r.get("result") == "FAIL" for r in checks or []):
+        atom = "FAIL"
+    powerpool = _status(checks or [], {"POWER_POOL_SUBMISSION", "POWERPOOL_SUBMISSION"})
+    correlation = _status(checks or [], {"POWER_POOL_CORRELATION"})
+    if correlation == "FAIL" or (ppa_count and powerpool != "PENDING"):
         powerpool = "FAIL"
-    elif powerpool == "PASS" and any(r["name"] in PPA_CHECK_NAMES and r.get("result") == "PENDING"
-                                     for r in checks or []):
+    elif powerpool != "FAIL" and (correlation == "PENDING" or any(
+            r["name"] in PPA_CHECK_NAMES and r.get("result") == "PENDING" for r in checks or [])):
         powerpool = "PENDING"
     operators = (alpha_details.get("regular") or {}).get("operatorCount")
+    ppa_rows = [r for r in checks or [] if r["name"] in PPA_CHECK_NAMES]
+    local_ppa = (not ppa_count and (_number(is_metrics.get("sharpe")) or 0) >= 1
+                 and type(operators) is int and 0 <= operators <= 8
+                 and powerpool != "FAIL" and (ppa_rows or correlation == "PASS" or powerpool == "PASS")
+                 and all(r.get("result") == "PASS" for r in ppa_rows))
     risk_neutralized = is_metrics.get("riskNeutralized")
     return ParsedChecks(
         failed_ra_count=ra_count, failed_ppa_count=ppa_count, failed_items=failed_items,
@@ -160,7 +176,7 @@ def parse_alpha_checks(alpha_details: dict[str, Any]) -> ParsedChecks:
         two_year_sharpe=min(two_year_sharpes) if two_year_sharpes else None,
         risk_neutralized=risk_neutralized if isinstance(risk_neutralized, dict) else None,
         themes=theme_matches, checks_available=bool(checks),
-        unmatched_themes=unmatched, atom_status=atom if atom != "PENDING" else "UNKNOWN",
+        unmatched_themes=unmatched, atom_status=atom, local_ppa=local_ppa,
         regular_status=_status(checks or [], {"REGULAR_SUBMISSION"}), powerpool_status=powerpool,
         ra_available=any(r["name"] in RA_CHECK_NAMES for r in checks or []),
         ra_pending=any(r["name"] in RA_CHECK_NAMES and r.get("result") == "PENDING" for r in checks or []),
@@ -172,6 +188,29 @@ def max_reachable_fitness(sharpe, returns) -> float | None:
     if _number(sharpe) is None or _number(returns) is None:
         return None
     return abs(sharpe) * math.sqrt(abs(returns) / 0.125)
+
+
+def yearly_rows(yearly_stats):
+    """Accept named rows or the BRAIN schema and positional records."""
+    columns = None
+    rows = yearly_stats
+    if isinstance(yearly_stats, dict):
+        rows = yearly_stats.get("records")
+        properties = (yearly_stats.get("schema") or {}).get("properties")
+        if properties is not None:
+            columns = [prop["name"] for prop in properties]
+            if len(columns) != len(set(columns)):
+                raise ValueError("yearly schema has duplicate columns")
+    if not isinstance(rows, list):
+        raise ValueError("yearly records are missing")
+    for row in rows:
+        if isinstance(row, (list, tuple)) and columns is not None and len(row) == len(columns):
+            row = dict(zip(columns, row))
+        if not isinstance(row, dict):
+            raise ValueError("yearly record does not match its schema")
+        if str(row.get("stage", "IS")).upper() != "IS":
+            continue
+        yield row
 
 
 def signal_anomalies(metrics: dict, two_year_sharpe, *, quick=False) -> list[str]:
@@ -186,20 +225,20 @@ def signal_anomalies(metrics: dict, two_year_sharpe, *, quick=False) -> list[str
     if sparse:
         reasons.append("HOLDINGS_BELOW_50")
     yearly = metrics.get("yearlyStats") or metrics.get("yearly") or []
-    if isinstance(yearly, dict):
-        yearly = yearly.get("records")
-    if isinstance(yearly, list):
-        years = [row for row in yearly if isinstance(row, dict) and row.get("stage", "IS") == "IS"]
+    if yearly:
+        years = yearly_rows(yearly)
         recent = sorted(years, key=lambda row: str(row.get("year", "")))[-3:]
         if recent and all(_number(row.get("longCount")) == _number(row.get("shortCount")) == 0
                           and _number(row.get("returns")) == 0 for row in recent):
             reasons.append("RECENT_YEARS_FLAT")
     turnover = _number(metrics.get("turnover"))
-    if quick:
-        if two_year_sharpe == 0 and turnover is not None and turnover >= 0.90:
-            reasons.append("QUICK_ZERO_2Y_HIGH_TURNOVER")
-    elif two_year_sharpe is not None and two_year_sharpe <= 0:
+    sharpe = _number(metrics.get("sharpe"))
+    if two_year_sharpe == 0:
+        reasons.append("ZERO_2Y_SHARPE")
+    elif two_year_sharpe is not None and two_year_sharpe < 0 and (sharpe is None or sharpe >= 0):
         reasons.append("NONPOSITIVE_2Y_SHARPE")
+    elif two_year_sharpe is not None and two_year_sharpe > 0 and sharpe is not None and sharpe < 0:
+        reasons.append("REVERSED_2Y_DIRECTION")
     if turnover is not None and turnover >= 0.95 and (sparse or concentration & {"FAIL", "WARNING"}):
         reasons.append("HIGH_TURNOVER_CONCENTRATION")
     return reasons
@@ -241,8 +280,8 @@ def _check_ra(reasons, checks: ParsedChecks, require_zero: bool) -> None:
         reasons.append("RA checks are missing")
     if require_zero and checks.ra_pending:
         reasons.append("RA checks are pending")
-    if checks.atom_status != "PASS" and checks.regular_status != "PASS":
-        reasons.append("Regular or Atom eligibility unconfirmed")
+    if checks.regular_status == "FAIL" and checks.atom_status != "PASS":
+        reasons.append("Regular submission failed")
     if require_zero and checks.failed_ra_count:
         reasons.append(f"Failed RA: {checks.failed_ra_count}")
     if checks.warning_traps:
@@ -361,7 +400,7 @@ def evaluate_pyramid_candidate(
         return False, "REJECT", reasons
     if fallback and parsed.operator_count > policy.max_operators:
         return True, "A", [*warnings, "PPA HTTP 403: extended operator allowance"]
-    return True, "S", warnings
+    return True, "A" if warnings else "S", warnings
 
 
 def is_platform_submittable_ra(
@@ -373,10 +412,12 @@ def is_platform_submittable_ra(
     reasons: list[str] = []
     if not parsed.ra_available:
         reasons.append("RA checks are missing")
-    if parsed.hard_fail_ra_count and not parsed.pure_ppa:
+    if (parsed.hard_fail_ra_count or parsed.regular_status == "FAIL" and parsed.atom_status != "PASS") and not parsed.pure_ppa:
         reasons.append(f"Hard Failed RA: {parsed.hard_fail_ra_count}")
     if any(row["name"] in RA_CHECK_NAMES and row.get("result") == "PENDING" for row in checks):
         reasons.append("RA checks are pending")
+    if parsed.pure_ppa:
+        return not reasons, reasons
     _check_bounds(reasons, "Sharpe", metrics.get("sharpe"), lo=min_sharpe, strict_lo=True)
     _check_bounds(reasons, "fitness", metrics.get("fitness"), lo=min_fitness)
     return not reasons, reasons

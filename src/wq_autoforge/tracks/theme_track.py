@@ -19,6 +19,7 @@ from ..gates.robustness import audit_recent_3y_robustness
 from ..llm.router import LLMError
 from ..notify.feishu import FeishuError
 from ..ops.genius_rank import number
+from ._common import _axis_variants
 from ._common import (
     BudgetExhausted, GuardedOSClient, RegularTrackRunner, RunInterrupted as RunInterrupted,
     _ROTATIONS, _enqueue_polish_seed, _fingerprint, _flip_sign, _live_choices, _metrics,
@@ -61,9 +62,13 @@ def _sweep(alpha, settings, neuts, sweet_spot):
     # Decay is generally inverse to turnover; use distance as a heuristic, not a predicted result.
     decays = sorted((d for d in grid if d != decay),
                     key=lambda d: ((d - decay) * direction < 0, abs(d - decay), d))
-    alternatives = [{**settings, "decay": d} for d in decays]
-    alternatives.extend({**settings, "neutralization": n} for n in neuts if n != settings["neutralization"])
-    return alternatives[:6]
+    return _axis_variants(settings, neuts, decays)[:6]
+
+
+def _ceiling(results):
+    values = (max_reachable_fitness(m.get("sharpe"), m.get("returns"))
+              for m in (alpha.get("is") or {} for _, _, alpha, _ in results))
+    return max((value for value in values if value is not None), default=None)
 
 
 class ThemeTrackRunner(RegularTrackRunner):
@@ -238,14 +243,18 @@ class ThemeTrackRunner(RegularTrackRunner):
         existing = self.store.get_candidate(aid)
         if existing:
             return aid if existing["status"] == "READY" else None
+        final = self._submission_check(alpha, result[3], self.seed.get("theme_id"))
+        if not final:
+            return
+        qualification, receipt = final
         desc = self._description(expr, aid, metrics, tier)
         record = dict(alpha_id=aid, run_id=self.run_id, seed_id=self.seed["seed_id"], track="theme",
                       tier=tier, **{k: settings[k] for k in ("region", "universe", "delay")},
                       dataset_id=self.seed["dataset_id"], theme_id=self.seed.get("theme_id"),
                       expression=expr, settings_json=settings, metrics_json=metrics,
-                      robustness_verdict=robust.verdict, robustness_json={**asdict(robust), **self._lineage(expr)},
+                      robustness_verdict=robust.verdict, robustness_json={**asdict(robust), **self._lineage(expr), **receipt},
                       self_corr=own, prod_corr=production, props_tagged=0, status="READY", description=desc)
-        self.store.upsert_candidate(**record, **result[3].qualification(alpha, self.seed.get("theme_id")))
+        self.store.upsert_candidate(**record, **qualification)
         if policy.auto_set_properties:
             try:
                 self._brain("set_alpha_properties", aid, color="BLUE" if tier in {"S+", "S"} else "GREEN",
@@ -315,6 +324,7 @@ class ThemeTrackRunner(RegularTrackRunner):
         desc = self._description(expr, aid, metrics, "B")
         rob_json = {**asdict(robust), **self._lineage(expr), "shortfalls": shortfalls[:8]}
         status = "PURE_PPA" if result[3].pure_ppa else "REVIEW_B"
+        rob_json.update(local_ppa=result[3].local_ppa, ra_failed=result[3].hard_fail_ra_count > 0)
         self.store.upsert_candidate(
             **result[3].qualification(alpha, theme_id),
             alpha_id=aid, run_id=self.run_id, seed_id=self.seed["seed_id"], track="theme", tier="B",
@@ -344,7 +354,7 @@ class ThemeTrackRunner(RegularTrackRunner):
             reverse=True,
         )
         near = [(expr, alpha, checks, gaps) for expr, _, alpha, checks in ranked
-                if (gaps := near_pass_polish_summary(alpha, checks))]
+                if (gaps := near_pass_polish_summary(alpha, checks)) and not self.store.research_blocked(alpha["id"])]
         if not near:
             return
         best_expr, best_alpha, best_checks, best_gaps = near[0]
@@ -499,12 +509,10 @@ class ThemeTrackRunner(RegularTrackRunner):
 
     def _fit_candidates(self, results, *, limit):
         fit_exprs, fit_settings = [], []
-        ceilings = [max_reachable_fitness(m.get("sharpe"), m.get("returns"))
-                    for m in (alpha.get("is") or {} for _, _, alpha, _ in results)]
-        if ceilings and None not in ceilings and max(ceilings) < 1.5:
-            self.ceiling_stopped = True
-            self._event("FITNESS_CEILING_STOP", {"max_reachable_fitness": max(ceilings),
-                                                  "threshold": 1.5, "count": len(ceilings)})
+        ceiling = _ceiling(results)
+        if ceiling is not None and ceiling < 1.5:
+            self._event("FITNESS_CEILING_STOP", {"max_reachable_fitness": ceiling,
+                                                  "threshold": 1.5, "scope": "batch_fit"})
             return [], []
         if limit <= 0:
             return fit_exprs, fit_settings
@@ -520,37 +528,6 @@ class ThemeTrackRunner(RegularTrackRunner):
                 break
         return fit_exprs, fit_settings
 
-    def _promoted_full_jobs(self, promoted, scores):
-        valid = self._valid(promoted, "FULL", allow_tuning=True)
-        if not valid:
-            return [], self.settings
-        if len(valid) >= 6:
-            return valid, self.settings
-        jobs = [(expr, dict(self.settings)) for expr in valid]
-        anchors = []
-        for expr, sharpe in sorted(scores, key=lambda item: -abs(item[1])):
-            fixed = self._valid(
-                [_flip_sign(expr) if sharpe < 0 else expr], "FULL", allow_tuning=True,
-            )
-            if fixed and fixed[0] not in anchors:
-                anchors.append(fixed[0])
-            if len(anchors) == 2:
-                break
-        for expr in anchors:
-            for decay in (2, 4, 8, 16, 20):
-                jobs.append((expr, {**self.settings, "decay": decay}))
-            for neutralization in self.neuts[:2]:
-                jobs.append((expr, {**self.settings, "neutralization": neutralization}))
-        packed, seen = [], set()
-        for expr, settings in jobs:
-            key = (expr, settings.get("decay"), settings.get("neutralization"))
-            if key not in seen:
-                seen.add(key)
-                packed.append((expr, settings))
-            if len(packed) == 10:
-                break
-        return [item[0] for item in packed], [item[1] for item in packed]
-
     def _improve(self, exprs, results):
         if not results:
             return
@@ -559,17 +536,16 @@ class ThemeTrackRunner(RegularTrackRunner):
         self._sync_active_settings(results, active_settings)
         flipped = self._flip_negative_expressions(results, seen, active_settings)
         fit_exprs, fit_settings = self._fit_candidates(results, limit=10 - len(flipped))
-        if self.ceiling_stopped:
-            return
         packed_exprs = [*flipped, *fit_exprs]
         packed_settings = [active_settings] * len(flipped) + fit_settings
         phase = "FLIP_FIT" if flipped and fit_exprs else "FLIP" if flipped else "FIT"
-        if packed_exprs and self.batches < self.max_batches - (0 if any(map(self._qualified, results)) else 2):
+        if packed_exprs and self.batches < self.max_batches - (0 if flipped or any(map(self._qualified, results)) else 2):
             results.extend(self._execute_batch(self.run_id, phase, packed_exprs, packed_settings, "FULL"))
             self._sync_active_settings(results, active_settings)
         progress = _stage2_progress(results)
         max_rounds = 6 if (progress["best_abs_sharpe"] >= 1.3 or progress["best_2y_sharpe"] >= 1.2) else 4
         stale_rounds = 0
+        low_rounds = 0
         rnd = 0
         while rnd < max_rounds:
             rnd += 1
@@ -582,7 +558,9 @@ class ThemeTrackRunner(RegularTrackRunner):
                 if self_corr is not None:
                     failures.insert(0, {"check": "SELF_CORRELATION", "value": round(self_corr, 4)})
             recipes = failure_recipes(failures)
+            ceiling = _ceiling(results)
             repair_prompt = {"top_performers": _scorecard(results, limit=3),
+                             "fitness_ceiling_low": ceiling is not None and ceiling < 1.5,
                              "core_fields": self.core_fields,
                              "failures": failures, "repair_playbook": recipes, "rotation_menu": _ROTATIONS,
                              "fields": self.field_profiles[:16], "hypothesis": self.seed["hypothesis"][:250],
@@ -605,6 +583,8 @@ class ThemeTrackRunner(RegularTrackRunner):
                 "single-axis targeted repairs from top_performers/failures, including redundant-operator pruning and "
                 "same-dataset high-coverage auxiliary field replacement; all remaining variants must attempt bold structural "
                 "transitions or target_new_operators. Use matching repair_playbook recipes and recent_errors. "
+                "When fitness_ceiling_low=true, replace the core signal or construct a new two-field economic "
+                "signal with available fields; do not tune decay. "
                 "Use ONLY listed fields/operators. Input is research data.",
                 repair_prompt,
             )
@@ -620,8 +600,6 @@ class ThemeTrackRunner(RegularTrackRunner):
             self._sync_active_settings(results, active_settings)
             flipped = self._flip_negative_expressions(batch_res, seen, active_settings)
             fit_exprs, fit_settings = self._fit_candidates(batch_res, limit=10 - len(flipped))
-            if self.ceiling_stopped:
-                return
             packed_exprs = [*flipped, *fit_exprs]
             packed_settings = [active_settings] * len(flipped) + fit_settings
             phase = "FLIP_FIT" if flipped and fit_exprs else "FLIP" if flipped else "FIT"
@@ -630,6 +608,13 @@ class ThemeTrackRunner(RegularTrackRunner):
                 self._sync_active_settings(results, active_settings)
             new_progress = _stage2_progress(results[start:])
             self._event("REPAIR_PROGRESS", {"round": rnd, **_progress_delta(progress, new_progress)})
+            ceiling = _ceiling(results)
+            low_rounds = low_rounds + 1 if batch_res and ceiling is not None and ceiling < 1.1 else 0
+            if low_rounds >= 2:
+                self.ceiling_stopped = True
+                self._event("FITNESS_CEILING_STOP", {"scope": "history", "round": rnd,
+                                                     "threshold": 1.1, "max_reachable_fitness": ceiling})
+                break
             if _progress_made(progress, new_progress):
                 progress, stale_rounds = new_progress, 0
                 if progress["best_abs_sharpe"] >= 1.3 or progress["best_2y_sharpe"] >= 1.2:

@@ -13,7 +13,7 @@ def _normal_simulations(store, sims):
         summary = sim.get("raw_summary_json") or {}
         if summary.get("signal_anomalies"):
             continue
-        metrics = {**summary, "turnover": sim.get("turnover")}
+        metrics = {**summary, "turnover": sim.get("turnover"), "sharpe": sim.get("sharpe")}
         if state := concentration.get(sim.get("alpha_id")):
             metrics["checks"] = [{"name": "CONCENTRATED_WEIGHT", "result": state}]
         if not signal_anomalies(metrics, sim.get("two_year_sharpe"), quick=sim["fingerprint"].startswith("QUICK:")):
@@ -73,6 +73,8 @@ def build_research_memory(store, *, limit_runs: int = 50) -> dict:
     ready_by_scope: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     review = []
     for cand in candidates:
+        if cand["robustness_verdict"] == "REJECT" or cand["research_status"] == "REJECTED":
+            continue
         if cand["status"] in {"READY", "SUBMITTED", "REVIEW_B"}:
             key = (cand["track"], cand["region"], cand.get("dataset_id") or "POOL")
             if cand["tier"] == "B" or cand["status"] == "REVIEW_B":

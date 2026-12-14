@@ -357,6 +357,8 @@ class ControlService:
         return self.store.get_candidate(alpha_id)
 
     def polish_alpha(self, alpha_id: str, *, track: Track | None = None, dataset_id: str = "") -> dict:
+        if self.store.research_blocked(alpha_id):
+            raise ValueError("Rejected candidate cannot be polished")
         candidate = self.store.get_candidate(alpha_id)
         with self.read_brain() as brain:
             alpha = brain.get_alpha_details(alpha_id)

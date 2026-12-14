@@ -418,6 +418,13 @@ class BrainClient:
                     renewed = True
                     continue
             wait = _retry_after(response)
+            if method == "POST" and path == "/simulations" and 400 <= response.status_code < 500:
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = response.text
+                if _daily_sim_rejection(body):
+                    raise BrainHTTPError(method, response.status_code, wait, daily_sim_limit_reached=True)
             if read_request and response.status_code == 429 and wait is not None and wait <= 30:
                 self._extend_read_backoff(wait)
             pending = pending_json and 200 <= response.status_code < 300 and not response.content and wait is not None
@@ -427,13 +434,6 @@ class BrainClient:
                     retries += 1
                     time.sleep(wait)
                     continue
-            if method == "POST" and path == "/simulations" and 400 <= response.status_code < 500:
-                try:
-                    body = response.json()
-                except ValueError:
-                    body = response.text
-                if _daily_sim_rejection(body):
-                    raise BrainHTTPError(method, response.status_code, wait, daily_sim_limit_reached=True)
             self._ensure_success(method, response)
             return response
 
@@ -536,6 +536,9 @@ class BrainClient:
 
     def get_alpha_details(self, alpha_id: str):
         return self._get(f"/alphas/{_segment(alpha_id)}")
+
+    def get_submission_check(self, alpha_id: str):
+        return self._get(f"/alphas/{_segment(alpha_id)}/check", pending_json=True)
 
     def get_alpha_yearly_stats(self, alpha_id: str):
         return self._get(f"/alphas/{_segment(alpha_id)}/recordsets/yearly-stats", pending_json=True)

@@ -93,6 +93,10 @@ def _enrich(row, base):
         row[key] = row["settings_json"].get(key)
     warnings = row.setdefault("warnings", [])
     warnings.extend((row.get("raw_summary_json") or {}).get("warnings", []))
+    if rb.get("submission_check_pending"):
+        warnings.append("提交检查待核验")
+    if "RN_UNAVAILABLE" in rb.get("warnings", []) and "RN_UNAVAILABLE" not in warnings:
+        warnings.append("RN_UNAVAILABLE")
     if row["robustness_verdict"] == "REJECT":
         warnings.append("3Y 拒绝")
     if row["two_year"] is not None and row["two_year"] <= 0:

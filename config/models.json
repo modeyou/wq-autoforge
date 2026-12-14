@@ -32,27 +32,27 @@
         {
           "provider": "tianxi",
           "model": "gpt-6.3-astra",
-          "reasoning_effort": "high"
+          "reasoning_effort": "medium"
         },
         {
           "provider": "tianxi",
           "model": "gpt-6.2-astra",
-          "reasoning_effort": "high"
+          "reasoning_effort": "medium"
         },
         {
           "provider": "tianxi",
           "model": "gpt-6.2-sol",
-          "reasoning_effort": "high"
+          "reasoning_effort": "medium"
         },
         {
           "provider": "tianxi",
           "model": "deepseek-flash",
-          "reasoning_effort": "high"
+          "reasoning_effort": "medium"
         },
         {
           "provider": "tianxi",
           "model": "qwen4-max",
-          "reasoning_effort": "high"
+          "reasoning_effort": "medium"
         }
       ]
     },
@@ -94,27 +94,27 @@
         {
           "provider": "tianxi",
           "model": "gpt-6.3-astra",
-          "reasoning_effort": "high"
+          "reasoning_effort": "low"
         },
         {
           "provider": "tianxi",
           "model": "gpt-6.2-astra",
-          "reasoning_effort": "high"
+          "reasoning_effort": "low"
         },
         {
           "provider": "tianxi",
           "model": "gpt-6.2-sol",
-          "reasoning_effort": "high"
+          "reasoning_effort": "low"
         },
         {
           "provider": "tianxi",
           "model": "qwen4-max",
-          "reasoning_effort": "high"
+          "reasoning_effort": "low"
         },
         {
           "provider": "tianxi",
           "model": "deepseek-flash",
-          "reasoning_effort": "high"
+          "reasoning_effort": "low"
         }
       ]
     }

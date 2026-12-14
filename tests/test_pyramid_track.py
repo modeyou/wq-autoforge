@@ -44,6 +44,8 @@ class MixedSignPyramidBrain(PyramidBrain):
         children = super().fetch_multi_simulation_result(location)
         for index, child in enumerate(children):
             child["alpha"]["is"]["sharpe"] = -2.2 if index == 0 else 2.2
+            if index == 0:
+                child["alpha"]["is"]["checks"][-1].update(value=-1.8, result="FAIL")
             child["alpha"]["is"]["turnover"] = 0.32
         return children
 
@@ -175,7 +177,7 @@ def test_zero_2y_vetoes_high_scoring_full_before_tuning(tmp_path):
     out = run(runner, seed, max_batches=5)
     assert not out["candidates"] and not store.list_idea_seeds("PENDING")
     assert [row["phase"] for row in store.list_batches()] == ["FULL"]
-    assert "NONPOSITIVE_2Y_SHARPE" in store.list_events(event_type="ANOMALOUS_SIGNAL_VETOED")[0]["payload_json"]["triggers"]
+    assert "ZERO_2Y_SHARPE" in store.list_events(event_type="ANOMALOUS_SIGNAL_VETOED")[0]["payload_json"]["triggers"]
 
 
 def test_pure_ppa_has_separate_status_and_zero_ready_count(tmp_path):
@@ -199,6 +201,7 @@ def test_absent_risk_neutralized_warns_without_downgrading(tmp_path):
     brain.change = lambda alpha: alpha["is"].pop("riskNeutralized")
     run(runner, seed)
     assert store.get_candidate("a1_0")["status"] == "READY"
+    assert store.get_candidate("a1_0")["tier"] == "A"
     assert store.list_events(event_type="RN_UNAVAILABLE")
 
 
@@ -273,7 +276,8 @@ def test_setting_sweep_honors_batch_quota_and_diversity_alert(tmp_path):
     assert out["status"] == "DONE" and out["batches"] == 2
     assert store.get_candidate(out["candidates"][0])["tier"] == "B"
     assert {batch["phase"] for batch in store.list_batches()} == {"FULL", "FIT"}
-    assert brain.submissions[1][1]["decay"] == 2
+    assert brain.submissions[1][1]["neutralization"] != brain.submissions[0][1]["neutralization"]
+    assert brain.submissions[1][1]["decay"] == brain.submissions[0][1]["decay"]
     event = store.list_events(event_type="PYRAMID_DIVERSITY_REVIEW")[0]
     assert event["level"] == "WARNING" and event["payload_json"]["batch_counter"] == 10
     assert event["payload_json"]["scorecard"]["near_duplicate_pair_count"] == 1

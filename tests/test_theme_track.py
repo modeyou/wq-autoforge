@@ -85,8 +85,11 @@ class Brain:
             "classifications": [{"id": "DATA_USAGE:SINGLE_DATA_SET"}],
             "is": {"sharpe": self.quick_sharpe if mode == "QUICK" else 2.2,
                    "fitness": self.fitness, "turnover": self.turnover, "margin": 0.0005,
-                   "returns": 0.10, "checks": checks},
+                   "returns": 0.10, "checks": [dict(c) for c in checks]},
         }} for i, expr in enumerate(exprs)]
+
+    def get_submission_check(self, aid):
+        return {"is": {"checks": [{"name": "REGULAR_SUBMISSION", "result": "PASS"}]}}
 
     def get_alpha_yearly_stats(self, aid):
         self.audit.append(("year", aid))
@@ -429,9 +432,12 @@ def test_fit_optimizer_is_deterministic_and_bounded(tmp_path):
     assert all(mode is None for _, _, mode in brain.submissions)
     fit_variants = brain.submissions[1][1]
     assert isinstance(fit_variants, list) and len(fit_variants) == 10
-    assert [brain.submissions[0][1]["decay"], *[s["decay"] for s in fit_variants[:4]]] == [0, 2, 4, 8, 12]
+    base = brain.submissions[0][1]
+    assert fit_variants[0]["neutralization"] != base["neutralization"]
+    assert [s["decay"] for s in fit_variants[:6] if s["decay"]][:3] == [2, 4, 8]
     assert {variant["decay"] for variant in fit_variants} <= {0, 2, 4, 8, 12, 16, 20}
-    assert {16, 20}.intersection(variant["decay"] for variant in fit_variants)
+    from wq_autoforge.tracks.theme_track import _sweep
+    assert [v["decay"] for v in _sweep({"is": {"turnover": .22, "sharpe": 2}}, base, [], (.125, .14))] == [2, 4, 8, 12, 16, 20]
     assert router.roles[0] == "expand_variants"
     assert router.roles[1:] == ["describe_and_summarize"] * 12
     assert len(store.list_simulations(out["run_id"])) == 12

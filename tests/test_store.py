@@ -23,7 +23,8 @@ def test_upgrade_legacy_b_candidates_once(tmp_path):
     assert store.get_candidate("a")["theme_multiplier"] is None
     assert store.get_candidate("b")["research_status"] == "REJECTED"
     assert store.get_candidate("c")["status"] == "SUBMITTED"
-    assert len(store.list_candidates(status="REVIEW_B")) == 2
+    assert len(store.list_candidates(status="REVIEW_B")) == 1
+    assert store.get_candidate("b")["status"] == "REJECTED"
     assert store.get_candidate("a")["updated_at"] == "updated"
     assert AutoforgeStore(path).list_candidates() == store.list_candidates()
     with pytest.raises(ValueError):

@@ -21,6 +21,7 @@ from ..gates.robustness import audit_recent_3y_robustness
 from ..llm.router import LLMError
 from ..notify.feishu import FeishuError
 from ..ops.genius_rank import number
+from ._common import _axis_variants
 from ._common import (BudgetExhausted, GuardedOSClient, RegularTrackRunner, _ROTATIONS,
                       _enqueue_polish_seed, _fingerprint, _flip_sign, _live_choices, _metrics,
                       _progress_delta, _progress_made, _rank_results, _regional_lessons, _scorecard, _stage2_progress,
@@ -197,16 +198,13 @@ class PyramidTrackRunner(RegularTrackRunner):
         direction = 1 if turnover is not None and turnover > 0.22 else -1 if turnover is not None and turnover < 0.08 else 0
         grid = sorted((d for d in (0, 2, 4, 8, 12, 16, 20) if d != decay),
                       key=lambda d: ((d - decay) * direction < 0, abs(d - decay), d))
-        decays = [{**settings, "decay": d} for d in grid]
         risk_order = ("STATISTICAL", "SLOW_AND_FAST", "FAST", "CROWDING", "REVERSION_AND_MOMENTUM")
         margin_order = ("FAST", "CROWDING")
         margin = metrics["margin"]
         preferred = margin_order if margin is not None and margin < 0.0005 else risk_order
         neutral_order = [n for n in preferred if n in self.neuts]
         neutral_order.extend(n for n in self.neuts if n not in neutral_order)
-        neuts = [{**settings, "neutralization": n} for n in neutral_order
-                 if n != settings["neutralization"] and n != "NONE"]
-        return (neuts[:2] + decays + neuts[2:] if borderline else decays + neuts)[:6]
+        return _axis_variants(settings, [n for n in neutral_order if n != "NONE"], grid)[:6]
 
     def _precheck(self, result):
         expr, settings, alpha, _ = result
@@ -355,37 +353,6 @@ class PyramidTrackRunner(RegularTrackRunner):
                 break
         return fit_exprs, fit_settings
 
-    def _promoted_full_jobs(self, promoted, scores):
-        valid = self._valid(promoted, "FULL", allow_tuning=True)
-        if not valid:
-            return [], self.settings
-        if len(valid) >= 6:
-            return valid, self.settings
-        jobs = [(expr, dict(self.settings)) for expr in valid]
-        anchors = []
-        for expr, sharpe in sorted(scores, key=lambda item: -abs(item[1])):
-            fixed = self._valid(
-                [_flip_sign(expr) if sharpe < 0 else expr], "FULL", allow_tuning=True,
-            )
-            if fixed and fixed[0] not in anchors:
-                anchors.append(fixed[0])
-            if len(anchors) == 2:
-                break
-        for expr in anchors:
-            for decay in (2, 4, 8, 16, 20):
-                jobs.append((expr, {**self.settings, "decay": decay}))
-            for neutralization in self.neuts[:2]:
-                jobs.append((expr, {**self.settings, "neutralization": neutralization}))
-        packed, seen = [], set()
-        for expr, settings in jobs:
-            key = (expr, settings.get("decay"), settings.get("neutralization"))
-            if key not in seen:
-                seen.add(key)
-                packed.append((expr, settings))
-            if len(packed) == 10:
-                break
-        return [item[0] for item in packed], [item[1] for item in packed]
-
     def _improve(self, expressions, results):
         if not results:
             return
@@ -397,7 +364,7 @@ class PyramidTrackRunner(RegularTrackRunner):
         packed_exprs = [*flipped, *fit_exprs]
         packed_settings = [active_settings] * len(flipped) + fit_settings
         phase = "FLIP_FIT" if flipped and fit_exprs else "FLIP" if flipped else "FIT"
-        if packed_exprs and self.batches < self.max_batches - (0 if any(map(self._qualified, results)) else 2):
+        if packed_exprs and self.batches < self.max_batches - (0 if flipped or any(map(self._qualified, results)) else 2):
             results.extend(self._execute_batch(self.run_id, phase, packed_exprs, packed_settings, "FULL"))
             self._sync_active_settings(results, active_settings)
         progress = _stage2_progress(results)
@@ -556,13 +523,18 @@ class PyramidTrackRunner(RegularTrackRunner):
         if not ok:
             return reject("pyramid_checks", reasons=reasons)
         metrics = _metrics(alpha)
+        final = self._submission_check(alpha, result[3])
+        if not final:
+            return
+        qualification, receipt = final
         description = self._description(expr, aid, metrics, tier)
         self.store.upsert_candidate(
-            **result[3].qualification(alpha),
+            **qualification,
             alpha_id=aid, run_id=self.run_id, seed_id=self.seed["seed_id"], track=self.track, tier=tier,
             **{k: settings[k] for k in ("region", "universe", "delay")}, dataset_id=self.seed["dataset_id"],
             pyramid_key=self.seed.get("pyramid_key") or None, expression=expr, settings_json=settings,
-            metrics_json=metrics, robustness_verdict=robust.verdict, robustness_json={**asdict(robust), **self._lineage(expr)},
+            metrics_json=metrics, robustness_verdict=robust.verdict,
+            robustness_json={**asdict(robust), **self._lineage(expr), **receipt, "warnings": reasons},
             self_corr=own, mutual_corr=mutual, prod_corr=production, status="READY", description=description)
         self.basket_pnl[aid] = daily
         if policy.auto_set_properties:
@@ -643,6 +615,7 @@ class PyramidTrackRunner(RegularTrackRunner):
         description = self._description(expr, aid, metrics, "B")
         rob_json = {**asdict(robust), **self._lineage(expr), "shortfalls": shortfalls[:8]}
         status = "PURE_PPA" if result[3].pure_ppa else "REVIEW_B"
+        rob_json.update(local_ppa=result[3].local_ppa, ra_failed=result[3].hard_fail_ra_count > 0)
         self.store.upsert_candidate(
             **result[3].qualification(alpha),
             alpha_id=aid, run_id=self.run_id, seed_id=self.seed["seed_id"], track=self.track, tier="B",
@@ -671,7 +644,8 @@ class PyramidTrackRunner(RegularTrackRunner):
             reverse=True,
         )
         near = [(expr, alpha, checks, gaps) for expr, _, alpha, checks in ranked
-                if (gaps := near_pass_polish_summary(alpha, checks, policy=self.cfg.pyramid))]
+                if (gaps := near_pass_polish_summary(alpha, checks, policy=self.cfg.pyramid))
+                and not self.store.research_blocked(alpha["id"])]
         if not near:
             return
         best_expr, best_alpha, best_checks, best_gaps = near[0]
