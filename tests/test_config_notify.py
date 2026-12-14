@@ -30,11 +30,11 @@ def test_missing_notification_config_is_disabled(tmp_path):
     assert not load_notify_config(tmp_path / "notify.json").enabled
 
 
-def test_research_roles_use_tiered_reasoning_effort():
+def test_all_research_roles_use_high_reasoning_effort():
     models = load_models_config()
-    for role, effort in {"commander_scout": "high", "expand_variants": "medium",
-                         "repair_candidate": "high", "describe_and_summarize": "low"}.items():
-        assert {candidate.reasoning_effort for candidate in models.roles[role].candidates} == {effort}
+    assert {"commander_scout", "expand_variants", "repair_candidate", "describe_and_summarize"} <= models.roles.keys()
+    for role in models.roles.values():
+        assert {candidate.reasoning_effort for candidate in role.candidates} == {"high"}
 
 
 def test_feishu_disabled_keeps_network_idle_and_enabled_signs(monkeypatch):
